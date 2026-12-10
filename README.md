@@ -1,28 +1,37 @@
-# Spinel — Apple Silicon Linux LLM Inference (Asahi Linux, Omarchy Mac AI & Mesa Honeykrisp)
+# Spinel — Fast Local AI on Apple Silicon Linux
 
-**Apple Silicon Linux LLM inference engine for Asahi Linux and Omarchy Mac local AI — `llama.cpp` Vulkan + Mesa Honeykrisp `VK_KHR_cooperative_matrix` driving live Apple AGX `0x6f` matrix cores.**
+**Run local LLMs, vision models, and embeddings on M1–M4 Macs running Asahi or Omarchy Linux at near-macOS speeds — without crashing 16 GB Macs or modifying your system graphics drivers.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Asahi & Omarchy Linux ARM64](https://img.shields.io/badge/Platform-Asahi%20%2F%20Omarchy%20Linux%20ARM64-informational.svg)](#quick-start)
-[![Backend: Mesa Honeykrisp Vulkan 1.4](https://img.shields.io/badge/Vulkan-Mesa%20Honeykrisp%20%2B%20AGX%200x6f-brightgreen.svg)](#mesa-honeykrisp-agx-0x6f-isolated-icd)
-[![Backend Ops: 15,268/15,268 PASS](https://img.shields.io/badge/test--backend--ops-15%2C268%2F15%2C268%20PASS-success.svg)](#verification--formal-proofs)
-[![Formal Proofs: 8/8 PASS](https://img.shields.io/badge/Formal%20Proofs-8%2F8%20PASS%20(0%20counterexamples)-success.svg)](#verification--formal-proofs)
-[![Architectures: 192](https://img.shields.io/badge/Architectures-192%20GGUF%20Families-blue.svg)](#supported-quantizations--runtime-scaling)
+[![Backend: Mesa Honeykrisp Vulkan 1.4](https://img.shields.io/badge/Vulkan-Mesa%20Honeykrisp%20%2B%20AGX%200x6f-brightgreen.svg)](#mesa-honeykrisp-agx-0x6f-separate-prefix-icd)
+[![test-backend-ops: 15,268/15,268 (16 ops)](https://img.shields.io/badge/test--backend--ops-15%2C268%2F15%2C268%20(16%20ops)-success.svg)](#verification--honest-scope)
+[![Verification Suite: 8/8 Checks](https://img.shields.io/badge/Verification%20Suite-8%2F8%20Checks%20PASS-success.svg)](#verification--honest-scope)
+[![Architectures: 185](https://img.shields.io/badge/Architectures-185%20GGUF%20Families-blue.svg)](#supported-quantizations--runtime-scaling)
 
-Spinel (`KyaniteLabs/spinel`, `v0.4`, commit `3ffd14c6`) brings macOS-class local AI inference to Apple Silicon (`M1` / `M2` / `M3` / `M4`) running Asahi Linux and Omarchy Linux. It pairs a tuned Asahi Linux `llama.cpp` Vulkan backend (185 model architectures, `Q1_0` 1-bit Vulkan popcount, MoE `MUL_MAT_ID` batching and warp-tile scheduling, Zero-Bounce UMA loading, self-healing disk `VkPipelineCache`) with an isolated Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` patch (`13` files, `+543/-5` LOC) that runs Apple AGX `0x6f` matrix cores on Linux from userspace without modifying system `/usr` Mesa.
+### What Spinel Is (10-Second Summary)
+
+On macOS, local AI tools like `llama.cpp` use Apple's Metal GPU and matrix hardware out of the box. On Asahi and Omarchy Linux, Apple GPUs run on Vulkan instead — which leaves Apple's matrix hardware unused, runs 1-bit and Mixture-of-Experts models slowly, and often double-loads large model files into Linux's file cache until a 16 GB MacBook runs out of memory.
+
+**Spinel fixes those three bottlenecks on top of `llama.cpp`:**
+- **Faster on Apple Silicon GPUs:** Tuned Vulkan compute kernels deliver up to **5.75x** faster 1-bit (`Q1_0`) matvec (**2.33x** real-model decode on `Bonsai-27B`) and **1.9x–3.4x** faster MoE prefill on M1–M4 Macs, plus an optional userspace Mesa patch (`--coopmat`) that drives Apple's hardware matrix units (**+46% to +80%** faster prompt processing) from a separate user prefix without modifying `/usr`.
+- **No duplicate RAM bloat on 16 GB Macs:** Streams weights directly into GPU-accessible buffers and evicts duplicate Linux page-cache copies (`0` pinned pages left behind vs `115.6–819.0 MiB` in stock loaders).
+- **Built for Omarchy & desktop Linux:** Ships the `spinel` CLI, a zero-dependency `curses` dashboard (`spinel-tui`), a Waybar status widget, and AC/battery `systemd --user` service presets with per-service memory limits.
+
+*Status: `v0.4` (`3ffd14c6`, 185 model architectures). Verified on Apple M1 Pro (`15,268 / 15,268` supported `test-backend-ops` cases across 16 of 100 GGML op families); the optional Mesa matrix-core patch remains opt-in until full Khronos Vulkan CTS (`dEQP-VK.compute.cooperative_matrix.*`) passes. `llama-server` runs unauthenticated without TLS — keep it bound to `127.0.0.1` unless firewalled/authenticated.*
 
 ---
 
-## 30-Second TL;DR
+## Benchmark & Technical Summary
 
 | Area | Spinel Implementation | Verified Result (Apple M1 Pro `Vulkan0`) |
 | :--- | :--- | :--- |
-| **AGX `0x6f` Matrix Cores** | Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` (`HK_ENABLE_COOPMAT=1`, isolated ICD) | **`+48.0%` to `+49.2%`** dense `MUL_MAT` (`1.45 TFLOPS` `q8_0`, `1.41 TFLOPS` `q4_K`); **`+46.5%` to `+79.8%`** real-model `-fa 1` prefill |
+| **AGX `0x6f` Matrix Cores** | Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` (`HK_ENABLE_COOPMAT=1`, separate-prefix ICD) | **`+48.0%` to `+49.2%`** dense `MUL_MAT` (`1.45 TFLOPS` `q8_0`, `1.41 TFLOPS` `q4_K`); **`+46.5%` to `+79.8%`** real-model `-fa 1` prefill |
 | **1-Bit `Q1_0` Decode** | Zero-`pcw` Two's-Complement Bit-Plane Popcount + 8-block Superblock SoA (`144 B`) | **`5.75x`** matvec speedup at `B=4` (`1.01 TFLOPS`, `116.14 us` vs `667.32 us`); **`2.33x`** real-model decode (`Bonsai-27B-Q1_0`: `14.35` vs `6.17 t/s`) |
 | **MoE `MUL_MAT_ID`** | `MMID_BATCH` + `tpe` tile fix + 4-warp `64x16` `0x6f` `s_warptile` + `prefer_f16_b` (`+6.3%`) | **`3.43x`** at `n_mats=32, n=8` (`2,964.6 -> 863.7 us`); **`1.88x`** at `n_mats=128, n=128` (`23.79 -> 12.62 ms`); **`566.1 GFLOPS`** at `n=512` |
 | **Zero-Bounce UMA** | `posix_fadvise(POSIX_FADV_DONTNEED)` on `mmap` & `read()` + `--load-mode dio` | **`0 / 67,117` pages (`0.0 MiB`)** left pinned in Linux page cache (`mincore()` verified) vs `115.6–819.0 MiB` on stock |
-| **Correctness** | `test-backend-ops` under live `HK_ENABLE_COOPMAT=1` + 4-method formal suite | **`15,268 / 15,268` (`100.00%`)** ops across 16 families & all 30 GGUF types; **`8 / 8`** formal proofs (`0` counterexamples) |
-| **Omarchy Control Plane** | `spinel` CLI + `spinel-tui` + Waybar JSON + cgroup-safe systemd units | Automatic `MemoryHigh`/`MemoryMax` guardrails, AC/Battery `macsmc_hwmon` profiles, `--moe-k`, `.kloop`, `.keng`, `--coopmat` |
+| **Correctness** | `test-backend-ops` (`HK_ENABLE_COOPMAT=1`) + Python verification/fuzzing suite | **`15,268 / 15,268`** cases across 16 supported op families (of 100 GGML ops); **`8 / 8`** checks (5 Z3 equation models, 1 abstract BFS model, 1 SymPy check, 1 Hypothesis CLI fuzzer) |
+| **Omarchy Control Plane** | `spinel` CLI + `spinel-tui` + Waybar JSON + per-unit systemd cgroup limits | Automatic `MemoryHigh`/`MemoryMax` caps per service, AC/Battery `macsmc_hwmon` profiles, `--moe-k`, `.kloop`, `.keng`, `--coopmat` |
 
 ---
 
@@ -32,7 +41,7 @@ Spinel (`KyaniteLabs/spinel`, `v0.4`, commit `3ffd14c6`) brings macOS-class loca
 +-----------------------------------------------------------------------------+
 |  User / Agent Surface (Omarchy & Asahi Linux ARM64)                         |
 |  spinel CLI (doctor | models | advise | bench | prof | serve | waybar)      |
-|  spinel-tui (curses)  |  llama-server (HTTP/SSE/Embeddings/VLM)             |
+|  spinel-tui (curses)  |  llama-server (unauthenticated HTTP/SSE/VLM)        |
 +--------------------------------------+--------------------------------------+
                                        |
                                        v
@@ -46,17 +55,17 @@ Spinel (`KyaniteLabs/spinel`, `v0.4`, commit `3ffd14c6`) brings macOS-class loca
 +--------------------------------------------+  +-----------------------------+
 |  Spinel GGML Vulkan Engine                 |  |  Firestorm/Icestorm CPU     |
 |  (ggml/src/ggml-vulkan/ggml-vulkan.cpp)    |  |  (NEON dotprod/fhm + L2)    |
-|  - 185 architectures, all 30 GGUF types    |  |  - Zero-VRAM .keng Engram   |
+|  - 185 architectures, 30 GGUF types        |  |  - Zero-VRAM .keng Engram   |
 |  - Q1_0 Zero-pcw Popcount + SB8 (144 B)    |  |    v2 lookup tables         |
 |  - MoE MMID_BATCH + tpe fix + prefer_f16_b |  |  - Tokenization & mtmd      |
 |  - agx_sg_mult=4 across all quant types    |  |    vision/audio preproc     |
-|  - VK_KHR_push_descriptor + SPINEL_PROF=1  |  |  - cgroup v2 OOM guardrails |
-|  - Self-healing atomic VkPipelineCache     |  +-----------------------------+
-+--------------------+-----------------------+
+|  - VK_KHR_push_descriptor + SPINEL_PROF=1  |  |  - Per-unit systemd cgroup  |
+|  - Disk VkPipelineCache (.tmp + rename)    |  |    MemoryHigh/MemoryMax     |
++--------------------+-----------------------+  +-----------------------------+
                      |
                      v
 +-----------------------------------------------------------------------------+
-|  Mesa 27.0 Honeykrisp Vulkan 1.4 ICD (Isolated Prefix, HK_ENABLE_COOPMAT=1) |
+|  Mesa 27.0 Honeykrisp Vulkan 1.4 ICD (Separate Prefix, HK_ENABLE_COOPMAT=1) |
 |  - 13-file (+543/-5 LOC) VK_KHR_cooperative_matrix implementation           |
 |  - Native 8x8x8 & tiled 16x16x16 NIR lowering -> AGX opcode 0x6f            |
 |  - agx_ra non-overlap guard (D disjoint from A/B, preserves D == C)         |
@@ -73,7 +82,7 @@ Spinel (`KyaniteLabs/spinel`, `v0.4`, commit `3ffd14c6`) brings macOS-class loca
 
 ## Verified Benchmarks
 
-**Test Hardware & Instruments:** Apple MacBook Pro M1 Pro (`G13S C0`, `15.3 GiB` coherent UMA, `168.6 GB/s` measured sustained DRAM bandwidth, `16 KiB` pages), Asahi / Omarchy Linux ARM64 (`linux-asahi 7.2.12`), Mesa 27.0 Honeykrisp isolated ICD (`HK_ENABLE_COOPMAT=1`, zero changes to system `/usr` Mesa), Spinel `v0.4` (`3ffd14c6`).
+**Test Hardware & Instruments:** Apple MacBook Pro M1 Pro (`G13S C0`, `15.3 GiB` coherent UMA, `168.6 GB/s` measured sustained DRAM bandwidth, `16 KiB` pages), Asahi / Omarchy Linux ARM64 (`linux-asahi 7.2.12`), Mesa 27.0 Honeykrisp separate-prefix ICD (`HK_ENABLE_COOPMAT=1`, zero changes to system `/usr` Mesa), Spinel `v0.4` (`3ffd14c6`).
 
 ### 1. Apple AGX `0x6f` Hardware Matrix Cores (`VK_KHR_cooperative_matrix`)
 
@@ -148,9 +157,9 @@ Measured on `LFM3-Omni-2B-Q4_K_M.gguf` (`1,048.7 MiB`, `67,117` 16 KiB pages) im
 
 ## Supported Quantizations & Runtime Scaling
 
-### All 30 Verified GGUF Data Types (`100.00%` PASS under `HK_ENABLE_COOPMAT=1`)
+### 30 Tested GGUF Data Types (`test-backend-ops` `MUL_MAT` under `HK_ENABLE_COOPMAT=1`)
 
-| Family | Supported & Verified Types |
+| Family | Tested GGUF Types |
 | :--- | :--- |
 | **Floating Point** | `F32`, `F16`, `BF16`, `F8_E4M3` |
 | **1-Bit & Ternary** | `Q1_0` (SB8 + Zero-`pcw` Popcount), `TQ1_0`, `TQ2_0` (BitNet b1.58) |
@@ -159,16 +168,16 @@ Measured on `LFM3-Omni-2B-Q4_K_M.gguf` (`1,048.7 MiB`, `67,117` 16 KiB pages) im
 | **I-Quants** | `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS` |
 | **Legacy & Integer** | `Q2_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0` |
 
-### Runtime Scaling & Model Capabilities (192 Architectures)
+### Runtime Scaling & Model Capabilities (185 Model Architectures)
 
 | Capability | CLI / Env Flag | What It Does |
 | :--- | :--- | :--- |
 | **MoE Width Scaling** | `spinel serve --moe-k <k>` (emits `--override-kv <arch>.expert_used_count=int:<k>`) | Adjusts active experts per token at runtime — zero retraining, zero extra RAM. |
 | **Looped Depth (`.kloop` v2)** | `--loop <file.kloop> --loop-passes <T>` (`LFM2_LOOP_ADAPTER` / `LFM2_LOOP_PASSES`) | Runs `T=1..16` recurrent core passes (`T=2` default escalation) with zero extra VRAM weight copies. |
-| **Engram v2 Memory (`.keng`)** | `--engram <file.keng>` (`KYANITE_KYANITE_ENGRAM_PATH` / `KYANITE_ENGRAM_PATH`) | Attaches CPU-resident Q8 lookup memory tables served from Firestorm L2/UMA with zero GPU VRAM overhead. |
+| **Engram v2 Memory (`.keng`)** | `--engram <file.keng>` (`KYANITE_ENGRAM_PATH`) | Attaches CPU-resident Q8 lookup memory tables served from Firestorm L2/UMA with zero GPU VRAM overhead. |
 | **Multimodal VLM & Omni** | `--mmproj <mmproj.gguf>` (`llama-mtmd-cli` / `llama-server`) | Vision & omni models (e.g., `LFM3-VL-2B`, `LFM3-Omni-2B`, `Qwen3-VL`, `Gemma4-VL`). |
-| **Audio, TTS & Embeddings** | 192 compiled architectures (`Kokoro`, `Moshi`, `Zonos3`, `embeddinggemma-2`, `MiniCPM5_MOE`, `LFM3`) | Single engine serves dense, sparse MoE, hybrid SSM/GDN, VLM, TTS, and OpenAI `/v1/embeddings`. |
-| **Drop-In `libggml-vulkan.so`** | `spinel preload [--coopmat] -- <cmd>` | Runs any dynamically linked GGML app (`whisper.cpp`, `stable-diffusion.cpp`) on Spinel's Vulkan backend. |
+| **Audio, TTS & Embeddings** | 185 model architectures in `src/llama-arch.cpp` (`Kokoro`, `Moshi`, `Zonos3`, `embeddinggemma-2`, `MiniCPM5_MOE`, `LFM3`) | Single engine serves dense, sparse MoE, hybrid SSM/GDN, VLM, TTS, and OpenAI `/v1/embeddings`. |
+| **Drop-In `libggml-vulkan.so`** | `spinel preload [--coopmat] -- <cmd>` | Prepends Spinel's `libggml-vulkan.so` via `LD_LIBRARY_PATH`/`LD_PRELOAD` for dynamically linked GGML apps (`whisper.cpp`, `stable-diffusion.cpp`). Packaging convenience only, not a sandbox. |
 
 ---
 
@@ -222,9 +231,11 @@ spinel prof --coopmat --filter mul_mat ~/models/LFM3-Omni-2B-Q4_K_M.gguf
 spinel-tui
 ```
 
-### 4. Serve with Cgroup v2 OOM Guardrails & Omarchy Waybar HUD
+### 4. Serve with Per-Unit Cgroup Limits & Omarchy Waybar HUD
 
-`spinel serve` generates a user systemd unit (`~/.config/systemd/user/spinel-<alias>.service`) with `--load-mode dio`, automatic `AC` vs `Battery` thread/batch profiles via `macsmc_hwmon`, and formally proven cgroup bounds (`1 <= MemoryHigh < MemoryMax < MemTotal`, `MemorySwapMax=256M`):
+`spinel serve` writes a user systemd unit (`~/.config/systemd/user/spinel-<alias>.service`) with `--load-mode dio`, automatic `AC` vs `Battery` thread/batch profiles via `macsmc_hwmon`, and per-unit cgroup limits (`MemoryHigh`/`MemoryMax`/`MemorySwapMax=256M`, `OOMScoreAdjust=500`) to contain a single server's RAM.
+
+> **Security & OOM boundary notes:** Per-unit cgroup limits do **not** prevent combined UMA exhaustion if co-resident apps or multiple `spinel-*` services exceed system RAM together. Generated user units do not enable systemd sandboxing directives (`NoNewPrivileges`, `ProtectSystem`, `PrivateTmp`), and `llama-server` serves **unauthenticated HTTP without TLS** — keep `--host 127.0.0.1` (default) unless placed behind an authenticated TLS reverse proxy or firewall.
 
 ```bash
 # Preview the generated systemd unit without writing
@@ -236,7 +247,7 @@ spinel serve ~/models/LFM3-Omni-2B-Q4_K_M.gguf \
   --coopmat \
   --dry-run
 
-# Write and start the cgroup-guarded service
+# Write and start the user systemd service
 spinel serve ~/models/LFM3-Omni-2B-Q4_K_M.gguf \
   --alias lfm3 \
   --port 8080 \
@@ -260,11 +271,11 @@ Output example: `◆ 0x6f spinel-lfm3 11.4G 14W` (with full UMA, service, fan RP
 
 ---
 
-## Mesa Honeykrisp AGX `0x6f` Isolated ICD
+## Mesa Honeykrisp AGX `0x6f` Separate-Prefix ICD
 
-Spinel's `VK_KHR_cooperative_matrix` patch (`docs/spinel/patches/mesa-honeykrisp-coopmat-rfc.patch`, `13` files, `+543/-5` LOC on Mesa 27.0 `main`) runs **100% in userspace** with zero kernel/DRM modifications and zero changes to system `/usr` Mesa.
+Spinel's `VK_KHR_cooperative_matrix` patch (`docs/spinel/patches/mesa-honeykrisp-coopmat-rfc.patch`, `13` files, `+543/-5` LOC on Mesa 27.0 `main`) runs in userspace with zero kernel/DRM modifications and installs into a separate user prefix via `VK_DRIVER_FILES` without modifying `/usr` (filesystem/packaging separation only — not a security sandbox; both stock and patched ICDs run in the same user UID and `/dev/dri/renderD*` trust domain).
 
-It implements native `8x8x8` (`FP16xFP16+FP16->FP16` and `FP16xFP16+FP32->FP32`) via AGX hardware opcode `0x6f` plus NIR tiling for `16x16x16` (`2x2x2 = 8` native `0x6f` ops per subgroup) for direct `llama.cpp` `coopmat1` compatibility.
+It implements native `8x8x8` (`FP16xFP16+FP16->FP16` and `FP16xFP16+FP32->FP32`) via AGX hardware opcode `0x6f` plus NIR tiling for `16x16x16` (`2x2x2 = 8` native `0x6f` ops per subgroup) for direct `llama.cpp` `coopmat1` compatibility. `F32xF32+F32->F32` hardware semantics remain unverified against silicon.
 
 ```bash
 # 1. Clone Mesa main and apply the 13-file RFC patch
@@ -272,7 +283,7 @@ git clone --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git ~/src/mesa-coop
 cd ~/src/mesa-coopmat
 git apply /path/to/spinel/docs/spinel/patches/mesa-honeykrisp-coopmat-rfc.patch
 
-# 2. Build ONLY the Honeykrisp Vulkan driver into an isolated local prefix
+# 2. Build ONLY the Honeykrisp Vulkan driver into a separate local prefix
 meson setup build-hk \
   -Dplatforms=wayland \
   -Dgallium-drivers= \
@@ -282,7 +293,7 @@ meson setup build-hk \
 ninja -C build-hk -j 4
 ninja -C build-hk install
 
-# 3. Point Spinel at the isolated ICD (never touches /usr/lib)
+# 3. Point Spinel at the separate-prefix ICD (never touches /usr/lib)
 export SPINEL_COOPMAT_ICD="$HOME/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json"
 spinel doctor --coopmat
 spinel bench --coopmat ~/models/LFM3-Omni-2B-Q4_K_M.gguf
@@ -300,19 +311,23 @@ See [MESA-HONEYKRISP-COOPMAT-RFC.md](docs/spinel/MESA-HONEYKRISP-COOPMAT-RFC.md)
 
 ---
 
-## Verification & Formal Proofs
+## Verification & Honest Scope
 
-### 1. Exhaustive Backend Operator Matrix (`test-backend-ops` under `HK_ENABLE_COOPMAT=1`)
+Every check below states **exactly what it tests and what it does not cover** — no hidden caveats.
+
+### 1. Backend Operator Sweep (`test-backend-ops` on M1 Pro `Vulkan0`, `HK_ENABLE_COOPMAT=1`)
+
+Covers **16 supported op families** (out of 100 `GGML_OP_*` operations defined in `ggml/include/ggml.h`) and 30 GGUF types where applicable. This is **not** the Khronos Vulkan CTS (`dEQP-VK.compute.cooperative_matrix.*`), which has not yet been run.
 
 | Operator Suite | Passed / Total | Coverage |
 | :--- | ---: | :--- |
-| **`MUL_MAT`** | **`2,830 / 2,830`** | All 30 GGUF data types, dense & `0x6f` coopmat |
+| **`MUL_MAT`** | **`2,830 / 2,830`** | 30 GGUF data types, dense & `0x6f` coopmat |
 | **`MUL_MAT_ID`** | **`1,456 / 1,456`** | MoE `MMID_BATCH`, `tpe` tile paths, `s_warptile`, `prefer_f16_b` |
-| **`FLASH_ATTN_EXT`** | **`6,030 / 6,030`** | `f32`/`f16`/`q8_0`/`q5_0`/`q4_1`/`q4_0`/`iq4_nl`, masks, sinks, `0x6f` |
-| **13 Non-Coopmat Op Families** | **`4,952 / 4,952`** | `GET_ROWS`, `RMS_NORM`, `GATED_DELTA_NET`, `CPY`, and remaining ops |
-| **Total** | **`15,268 / 15,268` (`100.00%`)** | **16 operator families & 30 verified GGUF quantization & float types** |
+| **`FLASH_ATTN_EXT`** | **`6,030 / 6,030`** | 7 KV types (`f32`/`f16`/`q8_0`/`q5_0`/`q4_1`/`q4_0`/`iq4_nl`), masks, sinks, `0x6f` |
+| **13 Non-Coopmat Op Families** | **`4,952 / 4,952`** | `GET_ROWS`, `RMS_NORM`, `GATED_DELTA_NET`, `CPY`, and 9 other supported Vulkan ops |
+| **Total** | **`15,268 / 15,268`** | **16 op families tested on M1 Pro `Vulkan0` (full Khronos Vulkan CTS still pending)** |
 
-### 2. Four-Method Formal Verification Suite (`8 / 8` PASSED, `0` Counterexamples)
+### 2. Verification & Property-Testing Suite (`8 / 8` Checks PASS)
 
 Reproduce locally in ~3 seconds:
 
@@ -320,23 +335,25 @@ Reproduce locally in ~3 seconds:
 uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/spinel/verify_formal.py
 ```
 
-| Method | Property Proven | Result |
+**Scope transparency:** Checks 1–7 verify **hand-transcribed Python mathematical/protocol models** of the equations implemented in C/C++/GLSL/Python — they do **not** formally verify C/C++ compiler code, GLSL shaders, or Apple silicon ISA behavior. Check 8 directly imports and fuzzes production `tools/spinel/spinel`.
+
+| Method | Exact Scope & Explicit Limits | Result |
 | :--- | :--- | :--- |
-| **Z3 SMT (Bit-Vector)** | AGX `0x6f` 32-lane -> `8x8` tile total bijection (`64/64` unique, coalesced even `vec2`) | **PASS (`unsat`)** |
-| **Z3 SMT (Bit-Vector)** | AGX `0x6f` 64-bit opcode encoder: `0` bitfield overlap & bijective round-trip across all 256 regs | **PASS (`unsat`)** |
-| **Z3 SMT (Bit-Vector)** | `Q1_0` Zero-`pcw` Two's-Complement Bit-Plane Popcount exact identity `forall N in N` (`0` error) | **PASS (`unsat`)** |
-| **Z3 SMT (LIA)** | `agx_register_allocate.c` `0x6f` early-kill guard: `D` never overlaps `A` or `B`, preserves `D == C` | **PASS (`unsat`)** |
-| **Z3 SMT (LIA)** | `spinel serve` cgroup bounds: `1 <= MemoryHigh < MemoryMax < MemTotal` for `3..1024 GiB` | **PASS (`unsat`)** |
-| **Explicit-State BFS** | `VkPipelineCache` atomic `.tmp.<pid>` + `rename()` + dirty-flag exchange (`51` states / `104` interleavings) | **PASS (`0` torn / `0` leaks)** |
-| **SymPy Symbolic** | `Q1_0` SB8 `144 B` stride (`144n mod 16 == 0`) & Higham FP32 `0x6f` bound `gamma_256 = 1.53e-5` | **PASS** |
-| **Hypothesis Fuzzing** | `1,200` adversarial inputs against systemd `ExecStart=` quoting, control-char rejection, `--host` validation | **PASS (`1,200 / 1,200`)** |
+| **Z3 SMT (Bit-Vector Model)** | Python model of `hk_nir_lower_cooperative_matrix.c` 32-lane -> `8x8` equations (`64/64` bijection & even `col0` parity; does not verify C NIR lowering, `16x16x16` tiling, or col-major access) | **PASS (`unsat`)** |
+| **Z3 SMT (Bit-Vector Model)** | Python model of `agx_pack.c` 64-bit `0x6f` bitfield packing (`0` overlap; round-trips opcode, F32 flag & even regs `0..254`; omits hint/cache/`ab_f32` fields; does not verify C compiler or silicon ISA) | **PASS (`unsat`)** |
+| **Z3 SMT (Bit-Vector Proof)** | 1-element 8-bit two's-complement bit-plane popcount identity (extends to arbitrary block length by linearity in exact integer math; does not verify GLSL shaders, float scaling, or `B=4`/`B=6` quant error) | **PASS (`unsat`)** |
+| **Z3 SMT (LIA Model)** | Abstract model of `agx_register_allocate.c` `s < 2` / `agx_is_equiv` guard (assumes `agx_is_equiv` captures overlap; does not verify C RA or SSA live-range interference) | **PASS (`unsat`)** |
+| **Z3 SMT (LIA Model)** | Integer-GiB model of per-unit cgroup bounds (`1 <= MemoryHigh < MemoryMax < MemTotal` for `3..1024 GiB`; does not model `float -> int` truncation or multi-app UMA exhaustion) | **PASS (`unsat`)** |
+| **Explicit-State BFS Model** | Abstract 55-state Python protocol model (`90` interleavings, `55` concurrent reader checks) of mutex + `.tmp` + `rename()` + post-rename `dirty=false` (excludes `SIGKILL` mid-write and OS `fsync`/power-loss) | **PASS (`0` torn reads)** |
+| **SymPy Analytical Check** | Verifies `144n mod 16 == 0` for SB8 stride and textbook IEEE-754 FP32 Higham `gamma_256 = 1.53e-5` (`K=256`, F32-acc only; does not verify GLSL struct layout, `F16` acc, `K > 256`, or hardware rounding) | **PASS** |
+| **Hypothesis CLI Fuzzer** | `1,700` inputs directly fuzzing `tools/spinel/spinel` (`systemd_quote_arg`, `systemd_env_line`, control-char rejection, `validate_host`, `ALIAS_RE`) for unit-file escaping hygiene — not a security sandbox | **PASS (`1,700 / 1,700`)** |
 
 ### 3. Live End-to-End Integration Receipts (`--coopmat`)
 
-- **`llama-server` lifecycle:** Verified HTTP `/v1/chat/completions` + SSE streaming + mid-stream client disconnect/cancel + clean `SIGTERM` shutdown.
+- **`llama-server` lifecycle:** Verified HTTP `/v1/chat/completions` + SSE streaming + mid-stream client disconnect/cancel + clean `SIGTERM` shutdown on `127.0.0.1`.
 - **OpenAI `/v1/embeddings`:** Verified live on `embeddinggemma-2-Q8_0` (`dim=768`, L2 `norm=1.0000`).
-- **Multimodal Vision:** Verified live on `LFM3-VL-2B` (`--mmproj --image`).
-- **Hostile Cache Recovery:** Verified 0-byte, corrupted, and unwritable `VkPipelineCache` paths self-heal cleanly (log warning, reset to empty cache, continue without crash).
+- **Multimodal Vision (Smoke):** Verified `LFM3-VL-2B` + `mmproj` (`--mmproj --image` via `libmtmd.so`) loads and generates tokens without crashing (`42.8 t/s` prompt, `20.7 t/s` gen); output accuracy not asserted.
+- **Corrupt Cache Fallback:** Verified 0-byte cache files are silently ignored, corrupted blobs rejected by `vkCreatePipelineCache` log a warning and reset to an empty cache, and unwritable cache paths warn and continue uncached (no cryptographic HMAC verification and no `O_NOFOLLOW`/`fsync`; trusts Mesa's driver parser).
 
 ---
 
@@ -355,12 +372,12 @@ Every rejected optimization we benchmarked on real Apple M1 Pro silicon is docum
 
 ---
 
-## Upstream Contribution Policy  & Attribution
+## Upstream Contribution Policy & Attribution
 
-Spinel maintains a strict upstream contribution policy (**upstream**):
+Spinel maintains a strict upstream contribution policy:
 
 1. **Narrow, human-reviewed submissions only:** Every change destined for upstream `ggml-org/llama.cpp` or `gitlab.freedesktop.org/mesa/mesa` is split into a single logical patch, reviewed line-by-line by a human maintainer, and follows the target repository's own style, disclosure, and commit conventions.
-2. **CTS & empirical gates before upstreaming:** The Mesa Honeykrisp `VK_KHR_cooperative_matrix` RFC remains behind an opt-in isolated ICD (`HK_ENABLE_COOPMAT=1`) until full `dEQP-VK.compute.cooperative_matrix.*` VK-GL-CTS conformance passes cleanly across M1 / M1 Pro / M2 hardware with zero GPU hangs.
+2. **CTS & empirical gates before upstreaming:** The Mesa Honeykrisp `VK_KHR_cooperative_matrix` RFC remains behind an opt-in separate-prefix ICD (`HK_ENABLE_COOPMAT=1`) until full `dEQP-VK.compute.cooperative_matrix.*` VK-GL-CTS conformance passes cleanly across M1 / M1 Pro / M2 hardware with zero GPU hangs.
 3. **Full credit to upstream authors:**
    - **[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)** — Core GGML tensor library, `ggml-vulkan` backend architecture, `llama-server`, and `llama-bench` (MIT License).
    - **[PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp)** — `Q1_0` 1-bit quantization format and ecosystem foundations.
@@ -375,13 +392,13 @@ Spinel maintains a strict upstream contribution policy (**upstream**):
 No. Spinel's `ggml-vulkan` engine works out-of-the-box on stock Mesa Honeykrisp. To enable Apple AGX `0x6f` hardware matrix cores (`--coopmat`), you build the 13-file Mesa patch into a separate user prefix and pass `VK_DRIVER_FILES` + `HK_ENABLE_COOPMAT=1` per process — `/usr` is never touched.
 
 **Why does Zero-Bounce UMA matter on 15–16 GiB Apple Silicon Macs?**
-Without `VK_EXT_external_memory_host`, loading a 9–11 GiB GGUF via `mmap` or `read()` fills both the Linux page cache and Vulkan GEM buffers, doubling RAM pressure and triggering zram thrashing or OOM kills. Spinel calls `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()` paths and pairs it with `--load-mode dio` and systemd cgroup limits (`MemoryHigh`/`MemoryMax`), leaving `0 / 67,117` duplicate pages in page cache.
+Without `VK_EXT_external_memory_host`, loading a 9–11 GiB GGUF via `mmap` or `read()` fills both the Linux page cache and Vulkan GEM buffers, doubling RAM pressure and triggering zram thrashing or OOM kills. Spinel calls `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()` paths and pairs it with `--load-mode dio` and per-unit systemd cgroup limits (`MemoryHigh`/`MemoryMax`), leaving `0 / 67,117` duplicate pages in page cache.
 
 **When should I change `GGML_VK_Q1_0_BITS` from `8` to `6` or `4`?**
-`B=8` (default) is bit-exact against signed 8-bit activations (proven by Z3 for all block sizes) and runs `5.22x` faster than stock (`127.72 us`). `B=6` (`5.54x`, `120.43 us`) and `B=4` (`5.75x`, `116.14 us`, `1.01 TFLOPS`) trade activation bit precision for additional matvec throughput — benchmark perplexity/KL-divergence on your target model before lowering `B`.
+`B=8` (default) uses all 8 signed activation bit-planes (the integer bit-plane popcount identity is exact in Z3 for 1-element signed 8-bit arithmetic and extends by linearity; float scaling in the GLSL shader still uses FP32) and runs `5.22x` faster than stock (`127.72 us`). `B=6` (`5.54x`, `120.43 us`) and `B=4` (`5.75x`, `116.14 us`, `1.01 TFLOPS`) trade activation bit precision for additional matvec throughput — benchmark perplexity/KL-divergence on your target model before lowering `B`.
 
 **Can I accelerate `whisper.cpp` or `stable-diffusion.cpp` with Spinel?**
-Yes, for dynamically linked builds: run `spinel preload [--coopmat] -- <binary> [args...]`, which prepends Spinel's `libggml-vulkan.so` via `LD_LIBRARY_PATH` / `LD_PRELOAD` and optionally activates the isolated AGX `0x6f` ICD. Statically linked binaries cannot be intercepted by `LD_PRELOAD`.
+Yes, for dynamically linked builds: run `spinel preload [--coopmat] -- <binary> [args...]`, which prepends Spinel's `libggml-vulkan.so` via `LD_LIBRARY_PATH` / `LD_PRELOAD` and optionally activates the separate-prefix AGX `0x6f` ICD. Statically linked binaries cannot be intercepted by `LD_PRELOAD`.
 
 **Where should AI coding agents start?**
 Read [AGENTS.md](AGENTS.md) for hardware invariants, environment variables, and verification gates, or [llms.txt](llms.txt) for a single-hop map of the repository.

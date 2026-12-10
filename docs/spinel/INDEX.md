@@ -21,7 +21,7 @@ Canonical documentation, driver RFC patches, formal verification proofs, CLI/TUI
 | **How do I profile AGX registers, spills & GPU timestamps?** | [`tools/spinel/spinel`](../../tools/spinel/spinel) | `spinel prof <model.gguf> --coopmat` (`SPINEL_PROF=1`) |
 | **How do I accelerate `whisper.cpp` / `sd.cpp` with Spinel?** | [`tools/spinel/spinel`](../../tools/spinel/spinel) | `spinel preload [--coopmat] -- <command> [args...]` |
 | **How do I package Spinel on Arch / Omarchy ARM64?** | [`tools/spinel/omarchy/PKGBUILD`](../../tools/spinel/omarchy/PKGBUILD) | `makepkg -si` inside [`tools/spinel/omarchy/`](../../tools/spinel/omarchy) |
-| **Where are the live M1 Pro benchmarks & Multi-Pass Audit receipts?** | [`MAC-PARITY-BLUEPRINT.md`](MAC-PARITY-BLUEPRINT.md) | See §7 (Phase 1–2), §8 (AGX `0x6f` + MoE `MUL_MAT_ID`), and §9 (`15,268/15,268`, 8/8 formal proofs, `end-to-end QA`, `code cleanup`) |
+| **Where are the live M1 Pro benchmarks & Multi-Pass Audit receipts?** | [`MAC-PARITY-BLUEPRINT.md`](MAC-PARITY-BLUEPRINT.md) | See §7 (Phase 1–2), §8 (AGX `0x6f` + MoE `MUL_MAT_ID`), and §9 (`15,268/15,268` across 16 op families, 8/8 verification/fuzz checks, `end-to-end QA`, `code cleanup`) |
 | **Where is the Spinel C++/GLSL Vulkan backend source?** | [`ggml-vulkan.cpp`](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp) | Repo `the Spinel repo root` (`branch v0.4.0`, `HEAD = 3ffd14c6`) |
 
 ---
@@ -47,7 +47,7 @@ Canonical documentation, driver RFC patches, formal verification proofs, CLI/TUI
 ## Key Verified Milestones (`v0.4.0` / `HEAD = 3ffd14c6`)
 
 - **Backend Op Correctness:** `15,268 / 15,268` `test-backend-ops` PASS (`0` failures) across `16` ops and `30` GGUF dtypes on Apple M1 Pro `Vulkan0` (`HK_ENABLE_COOPMAT=1`).
-- **Formal Proofs:** `8 / 8` suites PASS (`0` counterexamples) in [`verify_formal.py`](../../tools/spinel/verify_formal.py).
+- **Verification & Fuzz Suite:** `8 / 8` checks PASS (5 Z3 equation models, 1 abstract BFS model, 1 SymPy check, 1,700-case Hypothesis CLI fuzzer) in [`verify_formal.py`](../../tools/spinel/verify_formal.py).
 - **AGX `0x6f` Matrix Cores (`VK_KHR_cooperative_matrix`):** `1.45 TFLOPS` `q8_0` (`+49.2%`), `1.41 TFLOPS` `q4_K` (`+48.0%`), `+57.6%` `LFM3-Omni-2B` `pp512`, `+79.8%` `embeddinggemma-2` `pp512`.
 - **MoE `MUL_MAT_ID` (`prefer_f16_b` + `MMID_BATCH` + 4-warp `64×16` `s_warptile`):** `3.43×` on `n=8` verify (`863.7 us`), `1.88×` on `n_mats=128, n_used=8, n=128`, and `+6.3%` (`566.1 GFLOPS`) from `prefer_f16_b` (`3ffd14c6`).
 - **1-Bit `Q1_0` Zero-`pcw` Bit-Plane Popcount + SB8 (`144 B`):** `5.75×` (`B=4`, `1.01 TFLOPS`) / `5.22×` (`B=8`, `919.5 GFLOPS`) matvec speedup; `2.33×` `tg64` (`14.35 t/s`) & `7.16×` `pp16` (`40.45 t/s`) on `Bonsai-27B-Q1_0`.

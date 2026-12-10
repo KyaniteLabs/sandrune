@@ -1,6 +1,6 @@
 # Spinel
 
-> Local AI inference stack for Apple Silicon (`M1`–`M4`) on Omarchy / Asahi Linux over Mesa Honeykrisp Vulkan, featuring AGX `0x6f` hardware cooperative matrix (`VK_KHR_cooperative_matrix`), Zero-`pcw` 1-bit `Q1_0` popcount + `144 B` SB8 kernels, MoE `MUL_MAT_ID` `prefer_f16_b`, Zero-Bounce UMA loading, self-healing `vk_pipeline_cache_*.bin`, and a cgroup-safe CLI/TUI control plane.
+> Local AI inference stack for Apple Silicon (`M1`–`M4`) on Omarchy / Asahi Linux over Mesa Honeykrisp Vulkan, featuring AGX `0x6f` hardware cooperative matrix (`VK_KHR_cooperative_matrix`), Zero-`pcw` 1-bit `Q1_0` popcount + `144 B` SB8 kernels, MoE `MUL_MAT_ID` `prefer_f16_b`, Zero-Bounce UMA loading, corrupt-cache fallback on `vk_pipeline_cache_*.bin`, and a CLI/TUI control plane with per-unit systemd cgroup limits.
 
 ## Documentation
 
@@ -16,7 +16,7 @@
 
 - [Spinel CLI (`spinel`)](../../tools/spinel/spinel): Python control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` with `--moe-k`/`--loop`/`--loop-passes`/`--engram`/`--coopmat`/`--profile`, and `preload`).
 - [Spinel Terminal UI (`spinel-tui`)](../../tools/spinel/spinel-tui): Zero-dependency `curses` dashboard inheriting the Omarchy 16-color palette (`--once` headless mode, UMA bar, `macsmc_hwmon` telemetry, systemd unit status, model inventory).
-- [Formal Verification Suite (`verify_formal.py`)](../../tools/spinel/verify_formal.py): 8/8 formal proofs & checks (`Z3` Theorems 1.1–1.5, BFS `VkPipelineCache` model check 2.1, `SymPy` 3.1 SB8/Higham error bounds, `Hypothesis` 4.1 1,200-case fuzzer).
+- [Verification & Property-Testing Suite (`verify_formal.py`)](../../tools/spinel/verify_formal.py): 8/8 checks PASS (5 `Z3` equation models, 1 abstract BFS `VkPipelineCache` protocol model, 1 `SymPy` analytical check, 1 `Hypothesis` 1,700-case CLI input-hygiene fuzzer).
 
 ## Omarchy Desktop & Packaging
 

@@ -29,7 +29,7 @@ spinel doctor --coopmat && spinel-tui --once
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp` | Multi-subgroup BitNet b1.58 `TQ1_0` matvec shader |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp` | Multi-subgroup BitNet `TQ2_0` matvec shader |
 | `src/llama-model-loader.cpp` | Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()` paths |
-| `src/models/kyanite_engram_v2.hpp` | Zero-VRAM CPU-resident `.keng` Engram v2 lookup runtime (`KYANITE_KYANITE_ENGRAM_PATH`) |
+| `src/models/kyanite_engram_v2.hpp` | Zero-VRAM CPU-resident `.keng` Engram v2 lookup runtime (`KYANITE_ENGRAM_PATH`) |
 | `src/models/lfm2moe.cpp`, `src/models/minicpm5-moe.cpp` & `src/models/models.h` | `.kloop` v2 recurrent loop state (`LFM2_LOOP_ADAPTER`, `LFM2_LOOP_PASSES`, `MINICPM5_LOOP_ADAPTER`) |
 | `tools/spinel/spinel` | Control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`) |
 | `tools/spinel/spinel-tui` | Zero-dependency Python `curses` TUI (`--once` headless mode supported) |
@@ -135,7 +135,7 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 | `GGML_VK_Q1_0_MM_MIN_N` | `4` | Minimum `n` threshold for `mul_mm_q1_0_pc.comp` |
 | `LFM2_LOOP_ADAPTER` / `MINICPM5_LOOP_ADAPTER` | unset | Path to `.kloop` v2 recurrent loop adapter |
 | `LFM2_LOOP_PASSES` | model default | Number of recurrent loop passes `T` (`1..16`) |
-| `KYANITE_KYANITE_ENGRAM_PATH` / `KYANITE_ENGRAM_PATH` | unset | Path to zero-VRAM CPU-resident `.keng` Engram v2 table |
+| `KYANITE_ENGRAM_PATH` | unset | Path to zero-VRAM CPU-resident `.keng` Engram v2 table |
 | `KYANITE_ENGRAM_THREADS` | auto | Worker thread count for CPU Engram v2 lookups |
 
 ---

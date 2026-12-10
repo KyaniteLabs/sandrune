@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
 """
-Spinel & Mesa Honeykrisp 0x6f — Multi-Method Formal Verification Suite.
+Spinel & Mesa Honeykrisp 0x6f — Verification & Property-Testing Suite.
 
-Combines FOUR complementary formal verification methods beyond Lean 4:
-  1. SMT Bit-Vector & Real Proofs (Z3):
-     - AGX 0x6f 8x8 lane-to-(row,col) bijection & coalesced vec2 contiguity
-     - AGX 0x6f 64-bit opcode bitfield non-interference & round-trip bijectivity
-     - Spinel Q1_0 Two's-Complement Zero-pcw Bit-Plane Popcount exact algebraic identity
-     - agx_register_allocate.c 0x6f early-kill non-overlap safety invariant
-     - spinel CLI cgroup OOM safety bounds (1 <= mem_high < mem_max < total)
-  2. Explicit-State Concurrency & Crash-Atomicity Model Checking (BFS over all interleavings):
-     - VkPipelineCache atomic .tmp.<pid> + rename() + dirty-flag exchange + crash-recovery
-  3. Symbolic & Floating-Point Error Bound Analysis (SymPy):
-     - Q1_0 8-block Superblock SoA (SB8) 144-byte stride & 16-byte uvec4 alignment
-     - Higham FP16xFP16+FP32 0x6f worst-case accumulation error bound
-  4. Property-Based Adversarial Fuzzing (Hypothesis):
-     - Systemd ExecStart=/Environment= escaping, host/alias validation, cgroup math
+Combines FOUR complementary verification methods (clearly separating abstract
+equation/protocol models from direct CLI property fuzzing):
+  1. SMT Bit-Vector & Linear Integer Arithmetic Equation Models (Z3):
+     - Model 1.1: hk_nir_lower_cooperative_matrix.c 32-lane -> 8x8 mapping
+                  equations (64/64 bijection & even col0 parity; not C NIR code)
+     - Model 1.2: agx_pack.c 64-bit 0x6f bitfield packing equations (0 overlap;
+                  round-trips opcode, F32 flag & even regs 0..254; not C/ISA)
+     - Model 1.3: 1-element 8-bit two's-complement bit-plane popcount identity
+                  (extends to arbitrary block length by linearity in exact int
+                  arithmetic; does not verify GLSL shaders or FP32 scaling)
+     - Model 1.4: Abstract LIA model of agx_register_allocate.c s < 2 / equiv
+                  early-kill guard (assumes agx_is_equiv captures overlap)
+     - Model 1.5: Integer-GiB LIA model of spinel serve per-unit cgroup bounds
+                  (1 <= mem_high < mem_max < total for 3..1024 GiB)
+  2. Explicit-State Protocol Model Checking (abstract in-memory BFS):
+     - Model 2.1: Mutex-serialized 2-writer + concurrent-reader model of
+                  ggml_vk_save_pipeline_cache() (.tmp.<pid>.<seq> + rename() +
+                  post-rename dirty=false; excludes SIGKILL and OS fsync)
+  3. Symbolic & Floating-Point Analytical Checks (SymPy):
+     - Check 3.1: Q1_0 SB8 144-byte stride (144n mod 16 == 0) & textbook
+                  IEEE-754 FP32 Higham bound gamma_256 = 1.53e-5 (K=256 F32-acc)
+  4. Property-Based CLI Input-Hygiene Fuzzing (Hypothesis on real tools/spinel/spinel):
+     - Fuzz 4.1: 1,700 inputs against systemd_quote_arg, systemd_env_line,
+                 control-char rejection, validate_host, and ALIAS_RE
 
 Run with:
-  uv run --with z3-solver --with hypothesis --with sympy python3 tools/spinel/verify_formal.py
+  uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/spinel/verify_formal.py
 """
 
 from __future__ import annotations
@@ -335,39 +345,41 @@ def z3_prove_cgroup_oom_bounds():
 
 def model_check_pipeline_cache_protocol():
     """
-    Exhaustively explore ALL interleavings + crash points of:
-      - Writer thread 1 (ggml_backend_vk_free -> ggml_vk_save_pipeline_cache)
-      - Writer thread 2 (~vk_device_struct -> ggml_vk_save_pipeline_cache)
-      - Concurrent Reader process (createPipelineCache loading pipeline_cache_path)
+    Abstract explicit-state BFS model matching ggml_vk_save_pipeline_cache():
+      - Writer 1 & Writer 2 contend on pipeline_cache_mutex (`lock_owner` in 0,1,2)
+      - Holding the mutex: check dirty -> open .tmp.<pid>.<seq> -> write -> rename()
+        -> clear dirty=False -> release mutex (error paths unlink .tmp & keep dirty=True)
+      - Concurrent Reader process observes `file_state` at EVERY reachable state
+        without holding the mutex.
+    Explicit scope limits: does NOT model SIGKILL mid-write or OS fsync/power-loss.
     State tuple:
-      (dirty, w1_pc, w2_pc, tmp1_state, tmp2_state, file_state)
-      tmp states: 'absent' | 'partial' | 'complete'
-      file states: 'absent' | 'valid_old' | 'valid_new' | 'corrupt_initial'
+      (lock_owner, dirty, w1_pc, w2_pc, tmp1_state, tmp2_state, file_state)
     """
-    # Program counters for each writer:
-    # 0=start, 1=exchanged_dirty(acquired), 2=opened_tmp, 3=wrote_tmp, 4=done_or_aborted
+    # Program counters:
+    # 0=start, 1=locked_checked_dirty, 2=opened_tmp, 3=wrote_tmp, 4=renamed, 5=done_or_aborted
     start_states = [
-        (True, 0, 0, "absent", "absent", "absent"),
-        (True, 0, 0, "absent", "absent", "valid_old"),
-        (True, 0, 0, "absent", "absent", "corrupt_initial"),
+        (0, True, 0, 0, "absent", "absent", "absent"),
+        (0, True, 0, 0, "absent", "absent", "valid_old"),
+        (0, True, 0, 0, "absent", "absent", "corrupt_initial"),
     ]
     visited = set()
     q = deque(start_states)
     transitions = 0
+    reader_observations = 0
 
     while q:
         st_cur = q.popleft()
         if st_cur in visited:
             continue
         visited.add(st_cur)
-        dirty, w1, w2, t1, t2, fstate = st_cur
+        lock, dirty, w1, w2, t1, t2, fstate = st_cur
 
-        # INVARIANT 1: Main cache file is NEVER partial/half-written!
-        assert fstate in ("absent", "valid_old", "valid_new", "corrupt_initial"), f"Torn file observed: {st_cur}"
-        # INVARIANT 2: At most ONE writer can ever be past atomic exchange(false)!
-        assert not (w1 in (1, 2, 3) and w2 in (1, 2, 3)), f"Double-save race: {st_cur}"
-        # INVARIANT 3: If both writers finished cleanly (4,4) without process SIGKILL, no orphan tmp files remain
-        # (handled by tracking error-cleanup transitions below)
+        # CONCURRENT READER OBSERVATION at every reachable state:
+        # Main cache file is NEVER partial/half-written!
+        reader_observations += 1
+        assert fstate in ("absent", "valid_old", "valid_new", "corrupt_initial"), f"Reader saw torn file: {st_cur}"
+        # MUTUAL EXCLUSION INVARIANT: At most ONE writer can hold the mutex!
+        assert not (w1 in (1, 2, 3, 4) and w2 in (1, 2, 3, 4)), f"Double-save race: {st_cur}"
 
         def step_writer(idx):
             nonlocal transitions
@@ -375,45 +387,52 @@ def model_check_pipeline_cache_protocol():
             t = t1 if idx == 1 else t2
             nexts = []
             if pc == 0:
-                if dirty:
-                    nexts.append((False, 1, t, fstate))
-                else:
-                    nexts.append((False, 4, t, fstate))
+                if lock == 0:
+                    if dirty:
+                        nexts.append((idx, dirty, 1, t, fstate))
+                    else:
+                        nexts.append((0, dirty, 5, t, fstate))
             elif pc == 1:
-                # Open tmp fails -> returns cleanly with tmp absent
-                nexts.append((dirty, 4, "absent", fstate))
-                # Open tmp succeeds
-                nexts.append((dirty, 2, "partial", fstate))
+                # Open tmp fails -> release lock, dirty stays True, tmp absent
+                nexts.append((0, dirty, 5, "absent", fstate))
+                # Open tmp succeeds -> tmp is partial
+                nexts.append((idx, dirty, 2, "partial", fstate))
             elif pc == 2:
-                # Write fails -> remove(tmp) -> absent!
-                nexts.append((dirty, 4, "absent", fstate))
-                # Write succeeds
-                nexts.append((dirty, 3, "complete", fstate))
+                # Write fails -> remove(tmp), release lock, dirty stays True
+                nexts.append((0, dirty, 5, "absent", fstate))
+                # Write succeeds -> tmp complete
+                nexts.append((idx, dirty, 3, "complete", fstate))
             elif pc == 3:
-                # Rename fails -> remove(tmp) -> absent, file untouched!
-                nexts.append((dirty, 4, "absent", fstate))
-                # Rename succeeds atomically -> tmp gone, file is valid_new!
-                nexts.append((dirty, 4, "absent", "valid_new"))
+                # Rename fails -> remove(tmp), release lock, file untouched, dirty stays True
+                nexts.append((0, dirty, 5, "absent", fstate))
+                # Rename succeeds atomically -> tmp gone, file is valid_new
+                nexts.append((idx, dirty, 4, "absent", "valid_new"))
+            elif pc == 4:
+                # Post-rename dirty.store(false) + unlock (matches ggml-vulkan.cpp:15989)
+                nexts.append((0, False, 5, "absent", fstate))
 
-            for nd, npc, nt, nf in nexts:
+            for nl, nd, npc, nt, nf in nexts:
                 transitions += 1
-                ns = (nd, npc, w2, nt, t2, nf) if idx == 1 else (nd, w1, npc, t1, nt, nf)
+                ns = (nl, nd, npc, w2, nt, t2, nf) if idx == 1 else (nl, nd, w1, npc, t1, nt, nf)
                 if ns not in visited:
                     q.append(ns)
 
         step_writer(1)
         step_writer(2)
 
-    # Verify terminal states have zero orphan tmp files
+    # Verify terminal states: mutex released, zero orphan .tmp files, and if file became valid_new then dirty is False
     for st_cur in visited:
-        dirty, w1, w2, t1, t2, fstate = st_cur
-        if w1 == 4 and w2 == 4:
+        lock, dirty, w1, w2, t1, t2, fstate = st_cur
+        if w1 == 5 and w2 == 5:
+            assert lock == 0, f"Mutex leaked in terminal state: {st_cur}"
             assert t1 == "absent" and t2 == "absent", f"Orphan tmp file leaked in terminal state: {st_cur}"
-            assert not dirty, f"Dirty flag still true after completion: {st_cur}"
+            if fstate == "valid_new":
+                assert not dirty, f"Dirty flag still true after successful save: {st_cur}"
 
     print(
-        f"[PASS] Model Check 2.1: VkPipelineCache protocol verified across {len(visited)} reachable states "
-        f"& {transitions} interleavings (0 torn publishes, 0 double-writes, 0 orphan .tmp leaks)"
+        f"[PASS] Model Check 2.1: Abstract VkPipelineCache mutex + post-rename model verified across "
+        f"{len(visited)} reachable states, {transitions} interleavings & {reader_observations} concurrent reader checks "
+        f"(0 torn reads, 0 double-writes, 0 orphan .tmp in clean error exits; excludes SIGKILL/fsync)"
     )
 
 
@@ -502,14 +521,45 @@ def run_hypothesis_fuzz():
         except SystemExit:
             pass
 
+    # 4.4 Systemd Environment= escaping: never contains control chars, unescaped single %, or unescaped "
+    @settings(max_examples=300, suppress_health_check=[HealthCheck.too_slow])
+    @given(st.text(alphabet=st.characters(min_codepoint=32, max_codepoint=0x2600, exclude_characters="\x7f"), max_size=80))
+    def prop_systemd_env_line(val: str):
+        line = cli.systemd_env_line("TEST_KEY", val)
+        assert line.startswith('Environment="TEST_KEY=') and line.endswith('"')
+        inner = line[len('Environment="TEST_KEY='):-1]
+        assert "\n" not in inner and "\r" not in inner and "\x00" not in inner
+        i = 0
+        while i < len(inner):
+            if inner[i] == "%":
+                assert i + 1 < len(inner) and inner[i + 1] == "%", f"Unescaped % in {line!r}"
+                i += 2
+            elif inner[i] == "\\":
+                assert i + 1 < len(inner) and inner[i + 1] in ("\\", '"'), f"Bad escape in {line!r}"
+                i += 2
+            else:
+                assert inner[i] != '"', f"Unescaped quote in {line!r}"
+                i += 1
+
+    # 4.5 ALIAS_RE rejects path traversal, leading dots/dashes, spaces, and control chars
+    @settings(max_examples=200)
+    @given(st.text(max_size=40))
+    def prop_alias_regex(a: str):
+        if cli.ALIAS_RE.match(a):
+            assert "/" not in a and "\\" not in a and ".." not in a
+            assert not a.startswith("-") and not a.startswith(".")
+            assert all(ord(c) >= 32 and ord(c) != 127 for c in a)
+
     prop_systemd_exec_quote()
     prop_control_chars_rejected()
     prop_host_validation()
-    print("[PASS] Hypothesis 4.1: 1,200 adversarial fuzz cases passed (systemd quoting, control-char rejection, host validation)")
+    prop_systemd_env_line()
+    prop_alias_regex()
+    print("[PASS] Hypothesis 4.1: 1,700 CLI input-hygiene fuzz cases passed (ExecStart quoting, Environment= quoting, control-char rejection, --host, ALIAS_RE)")
 
 
 def main():
-    print("=== SPINEL & MESA HONEYKRISP 0x6f FORMAL VERIFICATION SUITE ===")
+    print("=== SPINEL & MESA HONEYKRISP 0x6f VERIFICATION & PROPERTY-TESTING SUITE ===")
     z3_prove_agx_lane_bijection()
     z3_prove_agx_0x6f_encoder()
     z3_prove_q1_0_twos_complement_popcnt()
@@ -518,7 +568,7 @@ def main():
     model_check_pipeline_cache_protocol()
     sympy_verify_sb8_and_fp_bounds()
     run_hypothesis_fuzz()
-    print("=== ALL 8 FORMAL PROOFS / MODEL CHECKS / PROPERTY SUITES PASSED (0 COUNTEREXAMPLES) ===")
+    print("=== ALL 8 CHECKS PASSED (5 Z3 equation models, 1 abstract BFS model, 1 SymPy check, 1 Hypothesis CLI fuzzer) ===")
 
 
 if __name__ == "__main__":
