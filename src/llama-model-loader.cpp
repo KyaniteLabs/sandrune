@@ -7,6 +7,9 @@
 #include "llama.h"
 
 #include <algorithm>
+#if defined(__linux__)
+#include <fcntl.h>
+#endif
 #include <array>
 #include <cinttypes>
 #include <cstdint>
@@ -2050,6 +2053,14 @@ bool llama_model_loader::load_all_data(
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
                 }
+#if defined(__linux__)
+                // Spinel Zero-Bounce UMA: drop duplicate Linux page-cache copy of GPU-uploaded GGUF
+                // so 15-16 GiB Apple Silicon Macs never pin 2x RAM (GEM + page cache).
+                static const bool disable_fadvise = getenv("SPINEL_DISABLE_UMA_FADVISE") && atoi(getenv("SPINEL_DISABLE_UMA_FADVISE")) != 0;
+                if (!disable_fadvise && !use_mlock && idx < files.size() && files[idx]) {
+                    posix_fadvise(files[idx]->file_id(), 0, 0, POSIX_FADV_DONTNEED);
+                }
+#endif
             }
         }
         if (progress_callback) {

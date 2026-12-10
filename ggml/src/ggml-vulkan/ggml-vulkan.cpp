@@ -4020,6 +4020,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_mul_mm_q1_0_pc_16[sb8], (std::string("mul_mm_q1_0_pc_16") + suf).c_str(), mul_mm_q1_0_pc_len, mul_mm_q1_0_pc_data, "main", 3, 12 * sizeof(uint32_t), {64, 16, 1}, {2u, sb8, q1_bits}, 1, true);
             ggml_vk_create_pipeline(device, device->pipeline_mul_mm_q1_0_pc_32[sb8], (std::string("mul_mm_q1_0_pc_32") + suf).c_str(), mul_mm_q1_0_pc_len, mul_mm_q1_0_pc_data, "main", 3, 12 * sizeof(uint32_t), {64, 32, 1}, {4u, sb8, q1_bits}, 1, true);
         }
+        for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
+            const uint32_t rm_lut = 4u;
+            ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q1_0_lut4[i], "mul_mat_vec_q1_0_lut4",
+                mul_mat_vec_q1_0_lut4_f32_f32_subgroup_no_shmem_len, mul_mat_vec_q1_0_lut4_f32_f32_subgroup_no_shmem_data,
+                "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants),
+                {pc_sg_mult * rm_lut, 1, 1}, {pc_wg_size, rm_lut, i + 1}, 1, true, true, 32);
+        }
         ggml_vk_create_pipeline(device, device->pipeline_get_rows_q1_0_sb8,     "get_rows_q1_0_sb8",     get_rows_q1_0_sb8_len,     get_rows_q1_0_sb8_data,     "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_get_rows_q1_0_sb8_f32, "get_rows_q1_0_sb8_f32", get_rows_q1_0_sb8_f32_len, get_rows_q1_0_sb8_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
     }
@@ -8280,10 +8287,26 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
                        ctx->device->pipeline_quantize_q1_0_planes != nullptr &&
                        ctx->device->pipeline_mul_mat_vec_q1_0_pc[ggml_vk_q1_0_is_sb8(src0) ? 1 : 0][ne11 - 1] != nullptr;
 
+    // Optional T-MAC 4-bit LUT 1-bit kernel in AGX 32 KiB TG SRAM (GGML_VK_Q1_0_LUT4=1)
+    static const bool enable_q1_0_lut4 = getenv("GGML_VK_Q1_0_LUT4") && atoi(getenv("GGML_VK_Q1_0_LUT4")) != 0;
+    const bool use_q1_0_lut4 = enable_q1_0_lut4 &&
+                               src0->type == GGML_TYPE_Q1_0 &&
+                               src1->type == GGML_TYPE_F32 &&
+                               !x_non_contig && !y_non_contig && !swap_inputs &&
+                               ggml_is_contiguous(src1) &&
+                               ggml_vk_q1_0_is_sb8(src0) &&
+                               (ne11 >= 1 && ne11 <= mul_mat_vec_max_cols) &&
+                               ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange &&
+                               ctx->device->pipeline_mul_mat_vec_q1_0_lut4[ne11 - 1] != nullptr;
+
     // Check for mmq first
     vk_pipeline dmmv = nullptr;
     vk_pipeline to_q8_1 = nullptr;
-    if (q1_0_planes) {
+    if (use_q1_0_lut4) {
+        dmmv = ctx->device->pipeline_mul_mat_vec_q1_0_lut4[ne11 - 1];
+        q1_0_planes = false;
+        quantize_y = false;
+    } else if (q1_0_planes) {
         const uint32_t sb8 = ggml_vk_q1_0_is_sb8(src0) ? 1u : 0u;
         if (ne01 <= 1024) {
             dmmv = ctx->device->pipeline_mul_mat_vec_q1_0_pc_small[sb8][ne11 - 1];
@@ -15859,10 +15882,36 @@ static const char * ggml_backend_vk_name(ggml_backend_t backend) {
     return ctx->name.c_str();
 }
 
+static void ggml_vk_save_pipeline_cache(vk_device_struct * dev) {
+    if (!dev || !dev->pipeline_cache || dev->pipeline_cache_path.empty()) {
+        return;
+    }
+    if (!dev->pipeline_cache_dirty.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    try {
+        auto data = dev->device.getPipelineCacheData(dev->pipeline_cache);
+        if (!data.empty()) {
+            std::filesystem::path p(dev->pipeline_cache_path);
+            std::error_code ec;
+            std::filesystem::create_directories(p.parent_path(), ec);
+            std::string tmp_path = dev->pipeline_cache_path + ".tmp." + std::to_string((unsigned long long)getpid());
+            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+            if (ofs.is_open()) {
+                ofs.write(reinterpret_cast<const char *>(data.data()), (std::streamsize)data.size());
+                ofs.close();
+                std::filesystem::rename(tmp_path, dev->pipeline_cache_path, ec);
+            }
+        }
+    } catch (...) {
+    }
+}
+
 void ggml_backend_vk_free(ggml_backend_t backend) {
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     VK_LOG_DEBUG("ggml_backend_vk_free(" << ctx->name << ")");
 
+    ggml_vk_save_pipeline_cache(ctx->device.get());
     ggml_vk_cleanup(ctx);
 
     delete ctx;

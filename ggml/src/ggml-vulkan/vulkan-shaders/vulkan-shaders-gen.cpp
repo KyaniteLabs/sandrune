@@ -1008,6 +1008,8 @@ void process_shaders() {
     string_to_spv("get_rows_q1_0_sb8_f32", "get_rows_quant.comp", {{"DATA_A_Q1_0", "1"}, {"Q1_0_SB8", "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}});
     string_to_spv("mul_mat_vec_q1_0_pc_f32_f32_subgroup_no_shmem", "mul_mat_vec_q1_0_pc.comp",
         merge_maps(base_dict, {{"DATA_A_Q1_0", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+    string_to_spv("mul_mat_vec_q1_0_lut4_f32_f32_subgroup_no_shmem", "mul_mat_vec_q1_0_lut4.comp",
+        merge_maps(base_dict, {{"DATA_A_Q1_0", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
 
     string_to_spv("mul_f32", "mul.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
 

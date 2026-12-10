@@ -1,0 +1,121 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "mul_mat_vec_base.glsl"
+
+// T-MAC 4-bit LUT 1-bit matvec for Apple AGX (32 KiB threadgroup SRAM, subgroup=32).
+// Works directly on FP32 activations (zero activation quantization pass/barrier) and
+// 144-byte SB8 superblocks (8 x Q1_0 blocks = 1024 weights, 16-byte aligned coalesced loads).
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+struct block_q1_0_sb8_u32 {
+    uint32_t  qs[32];  // 8 blocks * 4 uint32 (128 bytes)
+    float16_t d[8];    // 8 FP16 scales (16 bytes)
+};
+
+layout (binding = 0) readonly buffer ASb8U32 { block_q1_0_sb8_u32 data_a_sb8[]; };
+
+// 256 groups of 4 activations * 16 nibble sums * 2B = 8 KiB TG SRAM (fits 4x in AGX 32 KiB)
+shared float16_t lut[256][16];
+
+void build_lut_group(const uint g, const uint b_base) {
+    const float x0 = float(data_b[b_base + 0u]);
+    const float x1 = float(data_b[b_base + 1u]);
+    const float x2 = float(data_b[b_base + 2u]);
+    const float x3 = float(data_b[b_base + 3u]);
+
+    // Low 2 bits (x0, x1): 00=-x0-x1, 01=+x0-x1, 10=-x0+x1, 11=+x0+x1
+    const float l0 = -x0 - x1;
+    const float l1 =  x0 - x1;
+    const float l2 = -x0 + x1;
+    const float l3 =  x0 + x1;
+
+    // High 2 bits (x2, x3)
+    const float h0 = -x2 - x3;
+    const float h1 =  x2 - x3;
+    const float h2 = -x2 + x3;
+    const float h3 =  x2 + x3;
+
+    lut[g][ 0] = float16_t(l0 + h0);
+    lut[g][ 1] = float16_t(l1 + h0);
+    lut[g][ 2] = float16_t(l2 + h0);
+    lut[g][ 3] = float16_t(l3 + h0);
+    lut[g][ 4] = float16_t(l0 + h1);
+    lut[g][ 5] = float16_t(l1 + h1);
+    lut[g][ 6] = float16_t(l2 + h1);
+    lut[g][ 7] = float16_t(l3 + h1);
+    lut[g][ 8] = float16_t(l0 + h2);
+    lut[g][ 9] = float16_t(l1 + h2);
+    lut[g][10] = float16_t(l2 + h2);
+    lut[g][11] = float16_t(l3 + h2);
+    lut[g][12] = float16_t(l0 + h3);
+    lut[g][13] = float16_t(l1 + h3);
+    lut[g][14] = float16_t(l2 + h3);
+    lut[g][15] = float16_t(l3 + h3);
+}
+
+void main() {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint tid       = gl_LocalInvocationID.x;   // 0..127
+    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u; // 4
+    const uint sg_id     = tid >> 5u;                // 0..3
+    const uint lane      = tid & 31u;                // 0..31
+
+    const uint wg_row_base = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg;
+    const uint first_row   = wg_row_base + NUM_ROWS * sg_id;
+    const uint num_rows    = (first_row < p.stride_d) ? min(NUM_ROWS, p.stride_d - first_row) : 0u;
+
+    const uint n_sb_per_row = p.ncols >> 10u; // p.ncols / 1024 (guaranteed multiple of 1024 for SB8)
+    const uint a_sb_offset  = a_offset >> 3u;
+
+    const uint bi     = lane >> 2u;   // 0..7 block inside superblock
+    const uint wi     = lane & 3u;    // 0..3 word inside block (32 weights = 8 nibbles)
+    const uint g_base = (bi << 5u) + (wi << 3u); // 0..248
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            temp[j][r] = FLOAT_TYPE(0.0);
+        }
+    }
+
+    for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint col_b_base = b_offset + j * p.batch_stride_b;
+        for (uint sb = 0; sb < n_sb_per_row; ++sb) {
+            // Cooperative LUT build across all 128 threads (2 groups per thread = 256 groups)
+            const uint k_sb = col_b_base + (sb << 10u);
+            build_lut_group(tid,        k_sb + (tid << 2u));
+            build_lut_group(tid + 128u, k_sb + ((tid + 128u) << 2u));
+            barrier();
+
+            if (num_rows > 0u) {
+                [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                    if (r < num_rows) {
+                        const uint sb_idx = a_sb_offset + (first_row + r) * n_sb_per_row + sb;
+                        const uint w = data_a_sb8[sb_idx].qs[lane];
+                        const float d = float(data_a_sb8[sb_idx].d[bi]);
+                        const float s =
+                              float(lut[g_base + 0u][ w         & 15u])
+                            + float(lut[g_base + 1u][(w >>  4u) & 15u])
+                            + float(lut[g_base + 2u][(w >>  8u) & 15u])
+                            + float(lut[g_base + 3u][(w >> 12u) & 15u])
+                            + float(lut[g_base + 4u][(w >> 16u) & 15u])
+                            + float(lut[g_base + 5u][(w >> 20u) & 15u])
+                            + float(lut[g_base + 6u][(w >> 24u) & 15u])
+                            + float(lut[g_base + 7u][(w >> 28u) & 15u]);
+                        temp[j][r] = fma(FLOAT_TYPE(s), FLOAT_TYPE(d), temp[j][r]);
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (num_rows > 0u) {
+        reduce_result(temp, d_offset, first_row, num_rows, lane);
+    }
+}

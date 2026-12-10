@@ -888,6 +888,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_mul_mat_vec_q1_0_pc[2][mul_mat_vec_max_cols];
     vk_pipeline pipeline_mul_mat_vec_q1_0_pc_med[2][mul_mat_vec_max_cols];
     vk_pipeline pipeline_mul_mat_vec_q1_0_pc_small[2][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_q1_0_lut4[mul_mat_vec_max_cols];
     vk_pipeline pipeline_mul_mm_q1_0_pc_16[2];
     vk_pipeline pipeline_mul_mm_q1_0_pc_32[2];
     vk_pipeline pipeline_get_rows_q1_0_sb8;
