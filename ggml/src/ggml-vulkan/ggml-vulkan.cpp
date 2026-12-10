@@ -6042,10 +6042,10 @@ vk_device ggml_vk_get_device(size_t idx) {
             // Check for Honeykrisp driver and force same configuration as the VK_VENDOR_ID_APPLE case.
             if (ggml_vk_is_honeykrisp(device->driver_id)) {
                 static const bool disable_agx_s = getenv("GGML_VK_DISABLE_AGX_TUNING") && atoi(getenv("GGML_VK_DISABLE_AGX_TUNING")) != 0;
-                device->mul_mat_l[i] = false;
+                device->mul_mat_l[i] = device->coopmat_support && !disable_agx_s;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = !disable_agx_s;
-                device->mul_mat_id_l[i] = false;
+                device->mul_mat_id_l[i] = device->coopmat_support && !disable_agx_s;
                 device->mul_mat_id_m[i] = true;
                 device->mul_mat_id_s[i] = !disable_agx_s;
             }
@@ -9137,10 +9137,16 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                                   y_decode_vector_staging || y_needs_k_padding);
     const bool qy_needs_dequant = y_needs_reformat;
 
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, nei1, true));
+    // Spinel MoE tile-waste fix: select MUL_MAT_ID tile using avg tokens/expert (tpe),
+    // not raw total tokens nei1 (avoids picking bn=64/128 tiles when each expert only has ~8 tokens).
+    static const bool disable_moe_tpe_tile = getenv("GGML_VK_DISABLE_AGX_TUNING") && atoi(getenv("GGML_VK_DISABLE_AGX_TUNING")) != 0;
+    const uint32_t tile_n_eff = (!disable_moe_tpe_tile && n_as > 0 && ggml_vk_is_honeykrisp(ctx->device->driver_id))
+        ? (uint32_t)std::max<uint64_t>(1, CEIL_DIV(nei0 * nei1, n_as))
+        : (uint32_t)nei1;
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, tile_n_eff, true));
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, tile_n_eff, aligned, true);
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
@@ -9456,7 +9462,9 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         dmmv = ggml_vk_get_64b_indexing_pipeline(ctx, dmmv);
     }
-    static const bool enable_mmid_batch = std::getenv("GGML_VK_ENABLE_MMID_BATCH") != nullptr;
+    static const bool disable_mmid_batch = std::getenv("GGML_VK_DISABLE_MMID_BATCH") && atoi(std::getenv("GGML_VK_DISABLE_MMID_BATCH")) != 0;
+    static const bool force_mmid_batch = std::getenv("GGML_VK_ENABLE_MMID_BATCH") != nullptr;
+    const bool enable_mmid_batch = force_mmid_batch || (!disable_mmid_batch && ggml_vk_is_honeykrisp(ctx->device->driver_id));
     vk_pipeline batch_pipe = nullptr;
     if (enable_mmid_batch && nei1 >= 2 && nei1 <= 8 && (nei0 * nei1) <= 64 &&
         f16_f32_kernel && !quantize_y && !qx_needs_dequant && !qy_needs_dequant &&
@@ -9727,7 +9735,7 @@ static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
     if (disable_agx) return false;
     static const char * tpe_env = getenv("GGML_VK_MOE_VEC_MAX_TPE");
     static const int64_t max_tpe = tpe_env ? (int64_t)atoi(tpe_env) : 8;
-    if (max_tpe > 0 && src0->ne[2] > 0 && ids->ne[1] <= 64 && ids->view_offs == 0 && src0->view_offs == 0 && dst->src[1]->view_offs == 0) {
+    if (max_tpe > 0 && src0->ne[2] > 0 && ids->ne[1] <= 128 && ids->view_offs == 0 && src0->view_offs == 0 && dst->src[1]->view_offs == 0) {
         return (ids->ne[0] * ids->ne[1]) <= (src0->ne[2] * max_tpe);
     }
     return false;
