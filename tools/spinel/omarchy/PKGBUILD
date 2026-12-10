@@ -1,0 +1,97 @@
+# Maintainer: KyaniteLabs <maintainers@kyanitelabs.org>
+pkgname=spinel-git
+pkgver=0.4.0.r0.g0000000
+pkgrel=1
+pkgdesc='Apple Silicon Linux local AI stack (Honeykrisp Vulkan, AGX 0x6f, CLI, TUI & Omarchy integration)'
+arch=('aarch64')
+url='https://github.com/KyaniteLabs/spinel'
+license=('MIT')
+depends=(
+  'glibc'
+  'gcc-libs'
+  'openssl'
+  'python'
+  'mesa'
+  'vulkan-asahi'
+  'vulkan-icd-loader'
+  'vulkan-tools'
+  'systemd-libs'
+)
+makedepends=(
+  'git'
+  'cmake'
+  'ninja'
+  'glslang'
+  'shaderc'
+  'vulkan-headers'
+)
+optdepends=(
+  'waybar: live Spinel status HUD module'
+  'hyprland: floating spinel-tui windowrule and Super+Shift+I binding'
+  'xdg-terminal-exec: default Omarchy terminal launcher for spinel-tui'
+)
+provides=('spinel')
+conflicts=('spinel')
+source=("${pkgname}::git+https://github.com/KyaniteLabs/spinel.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "${srcdir}/${pkgname}"
+  if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+    git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    printf '0.4.0.r%s.g%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+
+build() {
+  cd "${srcdir}/${pkgname}"
+
+  # Build Spinel Vulkan-accelerated llama.cpp runtime for Apple Silicon (Honeykrisp / AGX)
+  cmake -S . -B build-spinel -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/opt/spinel \
+    -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib' \
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+    -DGGML_VULKAN=ON \
+    -DGGML_NATIVE=OFF \
+    -DBUILD_SHARED_LIBS=ON \
+    -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DLLAMA_BUILD_SERVER=ON
+
+  cmake --build build-spinel --target llama-server llama-bench llama-cli llama-mtmd-cli
+}
+
+package() {
+  cd "${srcdir}/${pkgname}"
+
+  # Runtime binaries & versioned shared libraries (preserving .so.0 symlinks)
+  install -dm755 "${pkgdir}/opt/spinel/bin" "${pkgdir}/opt/spinel/lib"
+  install -Dm755 build-spinel/bin/llama-server   "${pkgdir}/opt/spinel/bin/llama-server"
+  install -Dm755 build-spinel/bin/llama-bench    "${pkgdir}/opt/spinel/bin/llama-bench"
+  install -Dm755 build-spinel/bin/llama-cli      "${pkgdir}/opt/spinel/bin/llama-cli"
+  install -Dm755 build-spinel/bin/llama-mtmd-cli "${pkgdir}/opt/spinel/bin/llama-mtmd-cli"
+  cp -a build-spinel/bin/lib*.so* "${pkgdir}/opt/spinel/lib/"
+
+  # Spinel control plane CLI + zero-dep curses TUI
+  install -Dm755 tools/spinel/spinel     "${pkgdir}/usr/bin/spinel"
+  install -Dm755 tools/spinel/spinel-tui "${pkgdir}/usr/bin/spinel-tui"
+
+  # Omarchy Waybar & Hyprland drop-in configs
+  install -Dm644 tools/spinel/omarchy/waybar-spinel.jsonc  "${pkgdir}/usr/share/spinel/omarchy/waybar-spinel.jsonc"
+  install -Dm644 tools/spinel/omarchy/waybar-spinel.css    "${pkgdir}/usr/share/spinel/omarchy/waybar-spinel.css"
+  install -Dm644 tools/spinel/omarchy/hyprland-spinel.conf "${pkgdir}/usr/share/spinel/omarchy/hyprland-spinel.conf"
+
+  # Declarative quant / MoE-width / loop-depth recipes
+  install -dm755 "${pkgdir}/usr/share/spinel/recipes"
+  install -Dm644 tools/spinel/recipes/README.md                "${pkgdir}/usr/share/spinel/recipes/README.md"
+  install -Dm644 tools/spinel/recipes/16gb-mac-coding-moe.toml "${pkgdir}/usr/share/spinel/recipes/16gb-mac-coding-moe.toml"
+  install -Dm644 tools/spinel/recipes/16gb-mac-1bit-27b.toml   "${pkgdir}/usr/share/spinel/recipes/16gb-mac-1bit-27b.toml"
+  install -Dm644 tools/spinel/recipes/16gb-mac-longctx-64k.toml "${pkgdir}/usr/share/spinel/recipes/16gb-mac-longctx-64k.toml"
+
+  # License
+  if [[ -f LICENSE ]]; then
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  fi
+}

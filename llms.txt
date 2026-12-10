@@ -1,0 +1,55 @@
+# Spinel
+
+> Apple Silicon Linux local AI inference engine (`KyaniteLabs/spinel`) built on `llama.cpp` + Mesa Honeykrisp Vulkan 1.4 with live Apple AGX `0x6f` hardware matrix cores (`VK_KHR_cooperative_matrix`), 1-bit `Q1_0` Zero-`pcw` Bit-Plane Popcount, MoE `MUL_MAT_ID` batching, and Zero-Bounce UMA loading.
+
+Spinel `v0.4` (`3ffd14c6`) supports 192 model architectures across all 30 GGUF data types on Asahi and Omarchy Linux ARM64, verified by `15,268 / 15,268` `test-backend-ops` passes under live `HK_ENABLE_COOPMAT=1` and an 8-check formal verification suite (Z3 SMT, explicit-state BFS model checking, SymPy, and Hypothesis).
+
+## Core Documentation
+
+- [README.md](README.md): Project overview, architecture diagram, verified M1 Pro benchmarks, 30 GGUF types, Omarchy/CLI quickstart, isolated Mesa `0x6f` guide, formal proofs, honest falsifications, and FAQ.
+- [AGENTS.md](AGENTS.md): Machine-first instructions for AI coding agents — repo layout, build/test/bench/formal commands, complete environment variable table, non-negotiable AGX `0x6f` and cache invariants, and verification gates.
+- [docs/spinel/MAC-PARITY-BLUEPRINT.md](docs/spinel/MAC-PARITY-BLUEPRINT.md): Apple Silicon block inventory, phased parity roadmap, and live M1 Pro hardware execution receipts.
+- [docs/spinel/MESA-HONEYKRISP-COOPMAT-RFC.md](docs/spinel/MESA-HONEYKRISP-COOPMAT-RFC.md): Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` design, AGX `0x6f` ISA encoding, 32-lane mapping, and `drm/asahi` `VK_EXT_external_memory_host` status.
+- [docs/build.md](docs/build.md): Upstream CMake build instructions and backend options.
+- [docs/ops.md](docs/ops.md): GGML operator reference across supported backends.
+- [tools/server/README.md](tools/server/README.md): OpenAI-compatible `llama-server` REST, SSE, multimodal, and `/v1/embeddings` API documentation.
+
+## Source Code & Shaders
+
+- [ggml/src/ggml-vulkan/ggml-vulkan.cpp](ggml/src/ggml-vulkan/ggml-vulkan.cpp): Spinel GGML Vulkan backend — Honeykrisp `agx_sg_mult=4`, `mul_mat_l=false`, 4-warp `64x16` `s_warptile`, `MMID_BATCH`, `tpe` tile selection, `prefer_f16_b`, `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, and `SPINEL_PROF=1`.
+- [ggml/src/ggml-vulkan/ggml-vulkan-common.h](ggml/src/ggml-vulkan/ggml-vulkan-common.h): Shared Vulkan backend helpers, Honeykrisp driver detection, and environment variable parsers.
+- [ggml/src/ggml-vulkan/ggml-vulkan-types.h](ggml/src/ggml-vulkan/ggml-vulkan-types.h): Vulkan device capability flags, pipeline cache state, and matmul tile configuration structs.
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp): Default 1-bit `Q1_0` Zero-`pcw` Two's-Complement Bit-Plane Popcount matvec shader using 8-block Superblock SoA (`144 B`).
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_q1_0_pc.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_q1_0_pc.comp): Batched `Q1_0` bit-plane popcount matrix multiplication shader.
+- [ggml/src/ggml-vulkan/vulkan-shaders/quantize_q1_0_planes.comp](ggml/src/ggml-vulkan/vulkan-shaders/quantize_q1_0_planes.comp): Activation bit-plane quantization shader (`B=4/6/8`) feeding `Q1_0` popcount kernels.
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_lut4.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_lut4.comp): Opt-in (`GGML_VK_Q1_0_LUT4=1`) T-MAC 4-bit LUT threadgroup-SRAM shader.
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp): Multi-subgroup BitNet b1.58 `TQ1_0` matvec shader tuned for Apple AGX.
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp): Multi-subgroup BitNet `TQ2_0` matvec shader tuned for Apple AGX.
+- [src/llama-model-loader.cpp](src/llama-model-loader.cpp): Zero-Bounce UMA loader applying `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()` paths.
+- [src/models/kyanite_engram_v2.hpp](src/models/kyanite_engram_v2.hpp): Zero-VRAM CPU-resident `.keng` Engram v2 memory table runtime (`KYANITE_ENGRAM_PATH`).
+- [src/models/lfm2moe.cpp](src/models/lfm2moe.cpp): `.kloop` v2 recurrent depth-loop integration (`LFM2_LOOP_ADAPTER`, `LFM2_LOOP_PASSES`) and Engram v2 hook.
+
+## Formal Verification & Benchmarks
+
+- [tools/spinel/verify_formal.py](tools/spinel/verify_formal.py): 4-method formal verification suite — 5 Z3 SMT theorems (`0x6f` bijection, `0x6f` 64-bit encoder, `Q1_0` popcount exactness, `agx_ra` non-overlap, cgroup bounds), explicit-state BFS model check on `VkPipelineCache` (`51` states / `104` interleavings), SymPy (`SB8` `144 B` alignment & Higham FP32 bound `1.53e-5`), and `1,200` Hypothesis fuzz cases.
+- [tools/llama-bench/llama-bench.cpp](tools/llama-bench/llama-bench.cpp): End-to-end prefill (`pp`) and token generation (`tg`) benchmark harness.
+- [tests/test-backend-ops.cpp](tests/test-backend-ops.cpp): Operator correctness and kernel microbenchmark suite (`15,268 / 15,268` PASS under `HK_ENABLE_COOPMAT=1`).
+
+## Omarchy & CLI Integration
+
+- [tools/spinel/spinel](tools/spinel/spinel): Apple Silicon Linux control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`) with cgroup v2 OOM guardrails, `macsmc_hwmon` AC/battery telemetry, `--coopmat`, `--moe-k`, `--loop`, and `--engram`.
+- [tools/spinel/spinel-tui](tools/spinel/spinel-tui): Zero-dependency Python `curses` terminal UI inheriting the Omarchy ANSI palette, with `--once` headless snapshot mode.
+
+## Upstream Patches & Attribution
+
+- [docs/spinel/patches/mesa-honeykrisp-coopmat-rfc.patch](docs/spinel/patches/mesa-honeykrisp-coopmat-rfc.patch): 13-file (`+543/-5` LOC) Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` (`0x6f`) patch for isolated local ICD builds.
+- [LICENSE](LICENSE): MIT License covering Spinel and its upstream `ggml-org/llama.cpp` base.
+- [CONTRIBUTING.md](CONTRIBUTING.md): Upstream contribution guidelines and review standards.
+
+## Optional
+
+- [Omarchy Waybar Module](tools/spinel/omarchy/waybar-spinel.jsonc): Drop-in Waybar custom HUD calling `spinel waybar` and launching `spinel-tui`.
+- [Omarchy Hyprland Rules](tools/spinel/omarchy/hyprland-spinel.conf): Floating `980x640` windowrule and `Super+Shift+I` keybind.
+- [Arch AUR PKGBUILD](tools/spinel/omarchy/PKGBUILD): Arch ARM packaging template for `spinel-git` (`vulkan-asahi`, `openssl`, `llama-mtmd-cli`).
+- [Reference TOML Presets](tools/spinel/recipes/README.md): 16 GiB MacBook presets for 15B MoE, 27B 1-bit `Q1_0`, and 64K long-context.
+- [Spinel Docs Index](docs/spinel/INDEX.md): Cross-document navigation hub for humans and AI agents.

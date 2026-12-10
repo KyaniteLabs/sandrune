@@ -1,0 +1,55 @@
+/*
+ * Spinel Waybar module styling — Omarchy theme-inheriting GTK3 CSS.
+ *
+ * Inherits `@foreground` and `@background` from:
+ *   ~/.config/omarchy/current/theme/waybar.css
+ *
+ * Semantic classes emitted by `spinel waybar`:
+ *   .active  — at least one spinel-* / llama* user unit is running
+ *   .idle    — stack ready, no active inference server
+ *   .warn    — UMA free memory below 2.0 GiB safe threshold
+ */
+
+@define-color spinel-fg     @foreground;
+@define-color spinel-bg     @background;
+@define-color spinel-accent @foreground;
+@define-color spinel-warn   #e0af68;
+
+#custom-spinel {
+  color: @spinel-fg;
+  background: transparent;
+  padding: 0 10px;
+  margin: 0 2px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-weight: 500;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+#custom-spinel:hover {
+  background-color: alpha(@spinel-fg, 0.10);
+  border-color: alpha(@spinel-fg, 0.18);
+}
+
+/* Active inference server running */
+#custom-spinel.active {
+  color: @spinel-accent;
+  background-color: alpha(@spinel-fg, 0.12);
+  border-color: alpha(@spinel-fg, 0.25);
+  font-weight: 600;
+}
+
+/* Ready, no active inference unit */
+#custom-spinel.idle {
+  color: alpha(@spinel-fg, 0.68);
+  background-color: transparent;
+  border-color: transparent;
+}
+
+/* Low UMA headroom (< 2.0 GiB available) */
+#custom-spinel.warn {
+  color: @spinel-warn;
+  background-color: alpha(@spinel-warn, 0.14);
+  border-color: alpha(@spinel-warn, 0.40);
+  font-weight: 700;
+}

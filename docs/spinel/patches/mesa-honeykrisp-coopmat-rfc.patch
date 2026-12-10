@@ -1,0 +1,727 @@
+diff --git i/src/asahi/compiler/agx_compile.c w/src/asahi/compiler/agx_compile.c
+index 07f2c05..a0e9cfd 100644
+--- i/src/asahi/compiler/agx_compile.c
++++ w/src/asahi/compiler/agx_compile.c
+@@ -1666,6 +1666,26 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
+                             agx_src_index(&instr->src[1]));
+    }
+ 
++   case nir_intrinsic_cmat_muladd_agx: {
++      agx_index a = agx_recollect_vector(b, instr->src[0]);
++      agx_index b_src = agx_recollect_vector(b, instr->src[1]);
++      agx_index c = agx_recollect_vector(b, instr->src[2]);
++      if (a.type != AGX_INDEX_NORMAL)
++         a = agx_mov(b, a);
++      if (b_src.type != AGX_INDEX_NORMAL)
++         b_src = agx_mov(b, b_src);
++      if (c.type != AGX_INDEX_NORMAL)
++         c = agx_mov(b, c);
++      assert(a.size == b_src.size && a.size <= dst.size);
++      agx_instr *I;
++      if (instr->def.bit_size == 16)
++         I = agx_simd_matrix_fmadd16_to(b, dst, a, b_src, c);
++      else
++         I = agx_simd_matrix_fmadd32_to(b, dst, a, b_src, c);
++      agx_emit_cached_split(b, dst, 2);
++      return I;
++   }
++
+    case nir_intrinsic_quad_broadcast: {
+       /* TODO: Check if we're actually inside divergent control flow */
+       b->shader->any_quad_divergent_shuffle |= b->shader->any_cf;
+diff --git i/src/asahi/compiler/agx_lower_uniform_sources.c w/src/asahi/compiler/agx_lower_uniform_sources.c
+index 3aeb3a4..d5b719a 100644
+--- i/src/asahi/compiler/agx_lower_uniform_sources.c
++++ w/src/asahi/compiler/agx_lower_uniform_sources.c
+@@ -64,6 +64,8 @@ agx_instr_accepts_uniform(enum agx_opcode op, unsigned src_index,
+    case AGX_OPCODE_QUAD_BALLOT:
+    case AGX_OPCODE_FCMP_QUAD_BALLOT:
+    case AGX_OPCODE_ICMP_QUAD_BALLOT:
++   case AGX_OPCODE_SIMD_MATRIX_FMADD16:
++   case AGX_OPCODE_SIMD_MATRIX_FMADD32:
+       return false;
+    case AGX_OPCODE_EXPORT:
+    case AGX_OPCODE_PHI:
+diff --git i/src/asahi/compiler/agx_opcodes.py w/src/asahi/compiler/agx_opcodes.py
+index f5afa46..72aa339 100644
+--- i/src/asahi/compiler/agx_opcodes.py
++++ w/src/asahi/compiler/agx_opcodes.py
+@@ -219,6 +219,9 @@ op("ffma", encoding = (0x3A, 6, 8), srcs = 3, is_float = True)
+ op("fmul", encoding = (0x1A, 4, 6), srcs = 2, is_float = True)
+ op("hadd", encoding = (0x26, 4, 6), srcs = 2, is_float = True)
+ op("hfma", encoding = (0x36, 6, 8), srcs = 3, is_float = True)
++# Apple AGX 8x8x8 subgroup matrix multiply-accumulate (dougallj/applegpu PR #17)
++op("simd_matrix_fmadd16", encoding = (0x6F, 8, _), srcs = 3, can_reorder = False)
++op("simd_matrix_fmadd32", encoding = (0x6F, 8, _), srcs = 3, can_reorder = False)
+ op("hmul", encoding = (0x16, 4, 6), srcs = 2, is_float = True)
+ op("mov_imm", encoding = (0x62, 6, 8), imms = [IMM])
+ op("iadd", encoding = (0x0E, 8, _), srcs = 2, imms = [SHIFT])
+diff --git i/src/asahi/compiler/agx_optimizer.c w/src/asahi/compiler/agx_optimizer.c
+index dc4452f..eea7703 100644
+--- i/src/asahi/compiler/agx_optimizer.c
++++ w/src/asahi/compiler/agx_optimizer.c
+@@ -311,6 +311,10 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
+          continue; /* happens for phis in loops */
+       if (def->op != AGX_OPCODE_MOV)
+          continue;
++      if ((I->op == AGX_OPCODE_SIMD_MATRIX_FMADD16 ||
++           I->op == AGX_OPCODE_SIMD_MATRIX_FMADD32) &&
++          def->src[0].type != AGX_INDEX_NORMAL)
++         continue;
+ 
+       /* At the moment, not all instructions support size conversions. Notably
+        * RA pseudo instructions don't handle size conversions. This should be
+@@ -554,15 +558,19 @@ agx_optimizer_forward(agx_context *ctx)
+       /* Optimize moves */
+       agx_optimizer_copyprop(ctx, defs, I);
+ 
+-      /* Propagate fmov down */
+-      if (info.is_float || I->op == AGX_OPCODE_FCMPSEL ||
+-          I->op == AGX_OPCODE_FCMP)
++      /* Propagate fmov down (never into simd_matrix_fmadd: 0x6f does not support B/C modifiers) */
++      if ((info.is_float || I->op == AGX_OPCODE_FCMPSEL ||
++           I->op == AGX_OPCODE_FCMP) &&
++          I->op != AGX_OPCODE_SIMD_MATRIX_FMADD16 &&
++          I->op != AGX_OPCODE_SIMD_MATRIX_FMADD32)
+          agx_optimizer_fmov(defs, I);
+ 
+       /* Inline immediates if we can. TODO: systematic */
+       if (I->op != AGX_OPCODE_COLLECT && I->op != AGX_OPCODE_IMAGE_LOAD &&
+           I->op != AGX_OPCODE_TEXTURE_LOAD &&
+-          I->op != AGX_OPCODE_UNIFORM_STORE && I->op != AGX_OPCODE_EXPORT)
++          I->op != AGX_OPCODE_UNIFORM_STORE && I->op != AGX_OPCODE_EXPORT &&
++          I->op != AGX_OPCODE_SIMD_MATRIX_FMADD16 &&
++          I->op != AGX_OPCODE_SIMD_MATRIX_FMADD32)
+          agx_optimizer_inline_imm(defs, I);
+ 
+       if (I->op == AGX_OPCODE_IF_ICMP) {
+diff --git i/src/asahi/compiler/agx_pack.c w/src/asahi/compiler/agx_pack.c
+index 6236c3c..88d281a 100644
+--- i/src/asahi/compiler/agx_pack.c
++++ w/src/asahi/compiler/agx_pack.c
+@@ -558,6 +558,47 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
+                agx_instr *I, enum u_tristate needs_g13x_coherency)
+ {
+    switch (I->op) {
++   case AGX_OPCODE_SIMD_MATRIX_FMADD16:
++   case AGX_OPCODE_SIMD_MATRIX_FMADD32: {
++      /* Apple AGX 8x8x8 subgroup MMA (8-byte opcode 0x6f):
++       * bits[6:0]=0x6f, bit[15]=0, bit[26]=is_f32, bit[27]=1, bit[63]=1.
++       * Paired registers: D@7..14 + ex@60, A@16 + ex@58 + mod@52,
++       *                   B@28 + ex@56,    C@40 + ex@54.
++       */
++      const bool is_f32 = (I->op == AGX_OPCODE_SIMD_MATRIX_FMADD32);
++      pack_assert(I, !I->saturate);
++      pack_assert(I, I->dest[0].channels_m1 == 1);
++      const unsigned dv = I->dest[0].value;
++      const unsigned dn = agx_index_size_16(I->dest[0]);
++      pack_assert(I, (dv & 1) == 0);
++
++      uint64_t raw = 0x6Full | (1ull << 27) | (1ull << 63) | (is_f32 ? (1ull << 26) : 0ull);
++
++      unsigned D = agx_pack_alu_dst(I, I->dest[0]);
++      raw |= (uint64_t)(D & BITFIELD_MASK(8)) << 7;
++      raw |= (uint64_t)(D >> 8) << 60;
++
++      for (unsigned s = 0; s < 3; ++s) {
++         pack_assert(I, I->src[s].type == AGX_INDEX_REGISTER);
++         pack_assert(I, !I->src[s].abs && !I->src[s].neg);
++         pack_assert(I, I->src[s].channels_m1 == 1);
++         const unsigned sv = I->src[s].value;
++         const unsigned sn = agx_index_size_16(I->src[s]);
++         pack_assert(I, (sv & 1) == 0);
++         if (s < 2) {
++            pack_assert(I, !(dv < sv + sn && sv < dv + dn));
++         }
++         unsigned src = agx_pack_alu_src(I, I->src[s]);
++         unsigned src_short = src & BITFIELD_MASK(10);
++         unsigned src_ext   = src >> 10;
++         /* bits [53:52] stay 0 (abs/neg modifiers disallowed above) */
++         raw |= (uint64_t)src_short << (16u + 12u * s);
++         raw |= (uint64_t)src_ext   << (58u - 2u * s);
++      }
++      memcpy(util_dynarray_grow_bytes(emission, 1, 8), &raw, 8);
++      break;
++   }
++
+    case AGX_OPCODE_LD_TILE:
+    case AGX_OPCODE_ST_TILE: {
+       bool load = (I->op == AGX_OPCODE_LD_TILE);
+diff --git i/src/asahi/compiler/agx_register_allocate.c w/src/asahi/compiler/agx_register_allocate.c
+index 36ddcd5..882374f 100644
+--- i/src/asahi/compiler/agx_register_allocate.c
++++ w/src/asahi/compiler/agx_register_allocate.c
+@@ -1135,7 +1135,16 @@ agx_ra_assign_local(struct ra_ctx *rctx)
+          unsigned end = 0;
+          unsigned start = 0;
+ 
++         bool is_mma = I->op == AGX_OPCODE_SIMD_MATRIX_FMADD16 ||
++                       I->op == AGX_OPCODE_SIMD_MATRIX_FMADD32;
+          agx_foreach_ssa_src(I, s) {
++            /* Apple AGX 0x6f reads A (s=0) and B (s=1) across the 8x8x8
++             * matrix pipeline; destination D must not overlap A or B
++             * (in-place accumulation D == C for s=2 is valid).
++             */
++            if (is_mma && (s < 2 || agx_is_equiv(I->src[s], I->src[0]) ||
++                           agx_is_equiv(I->src[s], I->src[1])))
++               continue;
+             if (I->src[s].kill && !I->src[s].memory) {
+                unsigned reg = rctx->ssa_to_reg[I->src[s].value];
+ 
+diff --git i/src/asahi/vulkan/hk_nir_lower_cooperative_matrix.c w/src/asahi/vulkan/hk_nir_lower_cooperative_matrix.c
+new file mode 100644
+index 0000000..7f1bf45
+--- /dev/null
++++ w/src/asahi/vulkan/hk_nir_lower_cooperative_matrix.c
+@@ -0,0 +1,388 @@
++/*
++ * Copyright © 2026 KyaniteLabs (Spinel Project)
++ * Based on Mesa panvk/radv cooperative matrix lowering (MIT)
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "hk_shader.h"
++#include "nir_builder.h"
++#include "util/hash_table.h"
++
++/*
++ * Apple AGX simdgroup_multiply_accumulate (opcode 0x6f) operates on an 8x8x8
++ * tile across a 32-lane subgroup. Every matrix operand (A, B, C, D) uses the
++ * identical 2-elements-per-lane layout (verified in Apple MLX BaseMMAFrag<T,8,8>
++ * and proven bijective in Spinel Z3 Theorem 1.1):
++ *
++ *   qid  = lane / 4                            (0..7)
++ *   row  = (qid & 4) | ((lane / 2) & 3)        (0..7)
++ *   col0 = ((qid & 2) << 1) | ((lane & 1) << 1) ({0, 2, 4, 6})
++ *   col1 = col0 + 1
++ *
++ * Because A, B, and C/D share the exact same lane coordinates, row-major
++ * load/store emit coalesced vec2 accesses per lane, and cmat_convert / chaining
++ * D -> A or B require zero cross-lane shuffles.
++ *
++ * Logical 16x16x16 tiles (used by llama.cpp mul_mm / flash_attn_cm1) are tiled
++ * onto 8x8x8 hardware tiles via nir_lower_cooperative_matrix_flexible_dimensions.
++ */
++#define HK_CMAT_HW_DIM 8
++
++struct hk_cmat_ctx {
++   struct hash_table *type_mapping;
++   unsigned subgroup_size;
++};
++
++static unsigned
++hk_cmat_length(struct glsl_cmat_description desc, const struct hk_cmat_ctx *ctx)
++{
++   return (desc.rows * desc.cols) / ctx->subgroup_size;
++}
++
++static const struct glsl_type *
++hk_remap_matrix_type(struct hk_cmat_ctx *ctx, const struct glsl_type *orig)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->type_mapping, orig);
++   if (entry)
++      return entry->data;
++
++   const struct glsl_type *new_type = orig;
++
++   if (glsl_type_is_cmat(orig)) {
++      struct glsl_cmat_description desc = *glsl_get_cmat_description(orig);
++      new_type = glsl_vector_type(desc.element_type, hk_cmat_length(desc, ctx));
++   } else if (glsl_type_is_array(orig)) {
++      const struct glsl_type *elem = glsl_get_array_element(orig);
++      const struct glsl_type *new_elem = hk_remap_matrix_type(ctx, elem);
++      if (new_elem != elem) {
++         new_type = glsl_array_type(new_elem, glsl_get_length(orig),
++                                    glsl_get_explicit_stride(orig));
++      }
++   } else if (glsl_type_is_struct_or_ifc(orig)) {
++      unsigned n = glsl_get_length(orig);
++      bool changed = false;
++      struct glsl_struct_field *fields = ralloc_array(NULL, struct glsl_struct_field, n);
++      for (unsigned i = 0; i < n; ++i) {
++         fields[i] = *glsl_get_struct_field_data(orig, i);
++         const struct glsl_type *remapped = hk_remap_matrix_type(ctx, fields[i].type);
++         if (remapped != fields[i].type) {
++            fields[i].type = remapped;
++            changed = true;
++         }
++      }
++      if (changed) {
++         new_type = glsl_struct_type(fields, n, glsl_get_type_name(orig),
++                                     glsl_struct_type_is_packed(orig));
++      }
++      ralloc_free(fields);
++   }
++
++   _mesa_hash_table_insert(ctx->type_mapping, orig, (void *)new_type);
++   return new_type;
++}
++
++static bool
++hk_remap_type_in_place(struct hk_cmat_ctx *ctx, const struct glsl_type **type)
++{
++   const struct glsl_type *new_type = hk_remap_matrix_type(ctx, *type);
++   if (new_type == *type)
++      return false;
++
++   *type = new_type;
++   return true;
++}
++
++static struct glsl_cmat_description
++hk_cmat_src_desc(nir_src src)
++{
++   return *glsl_get_cmat_description(nir_src_as_deref(src)->type);
++}
++
++static nir_def *
++hk_load_cmat(nir_builder *b, nir_src src, const struct hk_cmat_ctx *ctx)
++{
++   nir_deref_instr *deref = nir_src_as_deref(src);
++   struct glsl_cmat_description desc = *glsl_get_cmat_description(deref->type);
++   return nir_build_load_deref(b, hk_cmat_length(desc, ctx),
++                               glsl_base_type_bit_size(desc.element_type),
++                               &deref->def, 0);
++}
++
++static void
++hk_store_cmat(nir_builder *b, nir_src dst, nir_def *val)
++{
++   nir_store_deref(b, nir_src_as_deref(dst), val, ~0);
++}
++
++static bool
++hk_lower_cmat_load_store(nir_builder *b, nir_intrinsic_instr *intr,
++                         const struct hk_cmat_ctx *ctx)
++{
++   const bool is_load = intr->intrinsic == nir_intrinsic_cmat_load;
++   const struct glsl_cmat_description desc = hk_cmat_src_desc(intr->src[!is_load]);
++   const bool row_major =
++      nir_intrinsic_matrix_layout(intr) == GLSL_MATRIX_LAYOUT_ROW_MAJOR;
++   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
++   const unsigned length = hk_cmat_length(desc, ctx);
++   assert(length == 2 && desc.rows == HK_CMAT_HW_DIM && desc.cols == HK_CMAT_HW_DIM);
++
++   nir_deref_instr *orig_deref = nir_src_as_deref(intr->src[is_load]);
++   unsigned ptr_stride_B = nir_deref_instr_array_stride(orig_deref);
++   if (ptr_stride_B == 0) {
++      ptr_stride_B = glsl_get_vector_elements(orig_deref->type) *
++                     (glsl_get_bit_size(orig_deref->type) / 8);
++   }
++   assert(ptr_stride_B > 0);
++
++   const struct glsl_type *elem_type = glsl_scalar_type(desc.element_type);
++   const unsigned elem_size_B = glsl_base_type_bit_size(desc.element_type) / 8;
++
++   /* Cast to byte pointer so Stride works for ANY pointee width (uint8/16/32, vec3, f16vec4, uvec4). */
++   nir_deref_instr *byte_deref = nir_build_deref_cast(
++      b, &orig_deref->def, orig_deref->modes, glsl_uint8_t_type(), 1);
++
++   const unsigned idx_bits = byte_deref->def.bit_size;
++   nir_def *byte_stride =
++      nir_imul_imm(b, nir_u2uN(b, intr->src[2].ssa, idx_bits), ptr_stride_B);
++
++   nir_def *lane = nir_load_subgroup_invocation(b);
++   nir_def *qid = nir_ushr_imm(b, lane, 2);
++   nir_def *row = nir_ior(b, nir_iand_imm(b, qid, 4),
++                          nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 3));
++   nir_def *col0 = nir_ior(b, nir_ishl_imm(b, nir_iand_imm(b, qid, 2), 1),
++                           nir_ishl_imm(b, nir_iand_imm(b, lane, 1), 1));
++
++   if (row_major) {
++      /* Row-major (row, col0) and (row, col0+1) are contiguous: single coalesced vec2 access */
++      nir_def *byte_off =
++         nir_iadd(b, nir_imul(b, nir_u2uN(b, row, idx_bits), byte_stride),
++                  nir_imul_imm(b, nir_u2uN(b, col0, idx_bits), elem_size_B));
++      nir_deref_instr *e0 = nir_build_deref_ptr_as_array(b, byte_deref, byte_off);
++      const struct glsl_type *vec2_type = glsl_vector_type(desc.element_type, 2);
++      nir_deref_instr *ev = nir_build_deref_cast(b, &e0->def, orig_deref->modes, vec2_type, elem_size_B * 2);
++      ev->cast.align_mul = elem_size_B;
++      ev->cast.align_offset = 0;
++      if (is_load) {
++         hk_store_cmat(b, intr->src[0], nir_load_deref_with_access(b, ev, access));
++      } else {
++         nir_def *src = hk_load_cmat(b, intr->src[!is_load], ctx);
++         nir_store_deref_with_access(b, ev, src, ~0, access);
++      }
++   } else {
++      nir_def *elems[2];
++      if (!is_load) {
++         nir_def *src = hk_load_cmat(b, intr->src[!is_load], ctx);
++         elems[0] = nir_channel(b, src, 0);
++         elems[1] = nir_channel(b, src, 1);
++      }
++
++      for (unsigned p = 0; p < 2; p++) {
++         nir_def *col = p == 0 ? col0 : nir_iadd_imm(b, col0, 1);
++         nir_def *byte_off =
++            nir_iadd(b, nir_imul(b, nir_u2uN(b, col, idx_bits), byte_stride),
++                     nir_imul_imm(b, nir_u2uN(b, row, idx_bits), elem_size_B));
++         nir_deref_instr *ep = nir_build_deref_ptr_as_array(b, byte_deref, byte_off);
++         nir_deref_instr *e = nir_build_deref_cast(b, &ep->def, orig_deref->modes, elem_type, elem_size_B);
++         e->cast.align_mul = elem_size_B;
++         e->cast.align_offset = 0;
++         if (is_load)
++            elems[p] = nir_load_deref_with_access(b, e, access);
++         else
++            nir_store_deref_with_access(b, e, elems[p], ~0, access);
++      }
++
++      if (is_load)
++         hk_store_cmat(b, intr->src[0], nir_vec2(b, elems[0], elems[1]));
++   }
++
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static bool
++hk_lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_cmat_ctx *ctx)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   b->cursor = nir_before_instr(instr);
++
++   switch (intr->intrinsic) {
++   case nir_intrinsic_cmat_construct: {
++      nir_def *r = nir_replicate(
++         b, intr->src[1].ssa, hk_cmat_length(hk_cmat_src_desc(intr->src[0]), ctx));
++      hk_store_cmat(b, intr->src[0], r);
++      nir_instr_remove(instr);
++      return true;
++   }
++
++   case nir_intrinsic_cmat_length: {
++      const unsigned length = hk_cmat_length(nir_intrinsic_cmat_desc(intr), ctx);
++      nir_def_replace(&intr->def, nir_imm_int(b, length));
++      return true;
++   }
++
++   case nir_intrinsic_cmat_extract: {
++      nir_def *mat = hk_load_cmat(b, intr->src[0], ctx);
++      nir_def *elem = nir_vector_extract(b, mat, intr->src[1].ssa);
++      nir_def_replace(&intr->def, elem);
++      return true;
++   }
++
++   case nir_intrinsic_cmat_insert: {
++      nir_def *mat = hk_load_cmat(b, intr->src[2], ctx);
++      nir_def *r = nir_vector_insert(b, mat, intr->src[1].ssa, intr->src[3].ssa);
++      hk_store_cmat(b, intr->src[0], r);
++      nir_instr_remove(instr);
++      return true;
++   }
++
++   case nir_intrinsic_cmat_copy: {
++      hk_store_cmat(b, intr->src[0], hk_load_cmat(b, intr->src[1], ctx));
++      nir_instr_remove(instr);
++      return true;
++   }
++
++   case nir_intrinsic_cmat_load:
++   case nir_intrinsic_cmat_store:
++      return hk_lower_cmat_load_store(b, intr, ctx);
++
++   case nir_intrinsic_cmat_muladd: {
++      assert(!nir_intrinsic_saturate(intr));
++      const struct glsl_cmat_description d_desc = hk_cmat_src_desc(intr->src[0]);
++      const struct glsl_cmat_description a_desc = hk_cmat_src_desc(intr->src[1]);
++      const struct glsl_cmat_description b_desc = hk_cmat_src_desc(intr->src[2]);
++      const struct glsl_cmat_description c_desc = hk_cmat_src_desc(intr->src[3]);
++      assert(glsl_base_type_is_float(d_desc.element_type) &&
++             glsl_base_type_is_float(a_desc.element_type) &&
++             glsl_base_type_is_float(b_desc.element_type) &&
++             glsl_base_type_is_float(c_desc.element_type));
++      nir_def *a = hk_load_cmat(b, intr->src[1], ctx);
++      nir_def *b_mat = hk_load_cmat(b, intr->src[2], ctx);
++      nir_def *acc = hk_load_cmat(b, intr->src[3], ctx);
++      assert(a->bit_size == b_mat->bit_size && a->bit_size <= acc->bit_size);
++      nir_def *res = nir_cmat_muladd_agx(b, acc->bit_size, a, b_mat, acc);
++      hk_store_cmat(b, intr->src[0], res);
++      nir_instr_remove(instr);
++      return true;
++   }
++
++   case nir_intrinsic_cmat_unary_op:
++   case nir_intrinsic_cmat_binary_op:
++   case nir_intrinsic_cmat_scalar_op: {
++      nir_def *a = hk_load_cmat(b, intr->src[1], ctx);
++      unsigned prev_fp_ctrl = b->fp_math_ctrl;
++      b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
++      nir_def *r;
++      if (intr->intrinsic == nir_intrinsic_cmat_unary_op) {
++         r = nir_build_alu1(b, nir_intrinsic_alu_op(intr), a);
++      } else {
++         nir_def *y = intr->intrinsic == nir_intrinsic_cmat_binary_op
++                         ? hk_load_cmat(b, intr->src[2], ctx)
++                         : intr->src[2].ssa;
++         r = nir_build_alu2(b, nir_intrinsic_alu_op(intr), a, y);
++      }
++      b->fp_math_ctrl = prev_fp_ctrl;
++      hk_store_cmat(b, intr->src[0], r);
++      nir_instr_remove(instr);
++      return true;
++   }
++
++   case nir_intrinsic_cmat_bitcast: {
++      hk_store_cmat(b, intr->src[0], hk_load_cmat(b, intr->src[1], ctx));
++      nir_instr_remove(instr);
++      return true;
++   }
++
++   case nir_intrinsic_cmat_convert: {
++      struct glsl_cmat_description dst = hk_cmat_src_desc(intr->src[0]);
++      struct glsl_cmat_description src = hk_cmat_src_desc(intr->src[1]);
++      nir_def *ret = hk_load_cmat(b, intr->src[1], ctx);
++      if (dst.element_type != src.element_type) {
++         unsigned prev_fp_ctrl = b->fp_math_ctrl;
++         b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
++         nir_alu_type src_type = nir_get_nir_type_for_glsl_base_type(src.element_type);
++         nir_alu_type dst_type = nir_get_nir_type_for_glsl_base_type(dst.element_type);
++         nir_rounding_mode rnd = nir_get_rounding_mode_from_float_controls(
++            b->shader->info.float_controls_execution_mode, dst_type);
++         nir_op op = nir_type_conversion_op(src_type, dst_type, rnd);
++         ret = nir_build_alu1(b, op, ret);
++         b->fp_math_ctrl = prev_fp_ctrl;
++      }
++      hk_store_cmat(b, intr->src[0], ret);
++      nir_instr_remove(instr);
++      return true;
++   }
++
++   default:
++      return false;
++   }
++}
++
++bool
++hk_nir_lower_cooperative_matrix(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_COMPUTE ||
++       !nir->info.cs.has_cooperative_matrix)
++      return false;
++
++   /* Split 16x16x16 logical matrices onto AGX native 8x8x8 tiles */
++   struct nir_lower_coopmat_args args = {
++      .m_gran = HK_CMAT_HW_DIM,
++      .n_gran = HK_CMAT_HW_DIM,
++      .k_gran = HK_CMAT_HW_DIM,
++   };
++   bool progress = nir_lower_cooperative_matrix_flexible_dimensions(nir, &args);
++   if (progress) {
++      NIR_PASS(_, nir, nir_opt_deref);
++      NIR_PASS(_, nir, nir_opt_dce);
++      NIR_PASS(_, nir, nir_remove_dead_variables,
++               nir_var_function_temp | nir_var_shader_temp, NULL);
++   }
++
++   struct hk_cmat_ctx ctx = {
++      .type_mapping = _mesa_pointer_hash_table_create(NULL),
++      .subgroup_size = 32,
++   };
++
++   /* Pass 1: Lower all cmat_* intrinsics while deref->type still carries glsl_cmat_description */
++   nir_foreach_function_impl(impl, nir) {
++      bool impl_progress = false;
++      nir_builder b = nir_builder_create(impl);
++      nir_foreach_block_safe(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (hk_lower_cmat_instr(&b, instr, &ctx))
++               impl_progress = true;
++         }
++      }
++      /* Pass 2: Remap all cmat variable types and deref types to vec2 */
++      nir_foreach_function_temp_variable(var, impl) {
++         if (hk_remap_type_in_place(&ctx, &var->type))
++            impl_progress = true;
++      }
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_deref) {
++               nir_deref_instr *deref = nir_instr_as_deref(instr);
++               if (hk_remap_type_in_place(&ctx, &deref->type))
++                  impl_progress = true;
++            }
++         }
++      }
++      if (nir_progress(impl_progress, impl, nir_metadata_control_flow))
++         progress = true;
++   }
++
++   nir_foreach_variable_with_modes(var, nir, nir_var_shader_temp) {
++      if (hk_remap_type_in_place(&ctx, &var->type))
++         progress = true;
++   }
++
++   _mesa_hash_table_destroy(ctx.type_mapping, NULL);
++   if (progress) {
++      NIR_PASS(_, nir, nir_lower_var_copies);
++      NIR_PASS(_, nir, nir_opt_deref);
++   }
++   return progress;
++}
+diff --git i/src/asahi/vulkan/hk_physical_device.c w/src/asahi/vulkan/hk_physical_device.c
+index c26f6fb..690cfa7 100644
+--- i/src/asahi/vulkan/hk_physical_device.c
++++ w/src/asahi/vulkan/hk_physical_device.c
+@@ -45,6 +45,12 @@ hk_get_vk_version()
+    return VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION);
+ }
+ 
++static bool
++hk_coopmat_enabled(void)
++{
++   return debug_get_bool_option("HK_ENABLE_COOPMAT", false);
++}
++
+ static void
+ hk_get_device_extensions(const struct hk_instance *instance,
+                          struct vk_device_extension_table *ext)
+@@ -55,6 +61,7 @@ hk_get_device_extensions(const struct hk_instance *instance,
+       .KHR_bind_memory2 = true,
+       .KHR_buffer_device_address = true,
+       .KHR_calibrated_timestamps = true,
++      .KHR_cooperative_matrix = hk_coopmat_enabled(),
+       .KHR_copy_commands2 = true,
+       .KHR_create_renderpass2 = true,
+       .KHR_dedicated_allocation = true,
+@@ -634,6 +641,10 @@ hk_get_device_features(
+       /* VK_EXT_shader_replicated_composites */
+       .shaderReplicatedComposites = true,
+ 
++      /* VK_KHR_cooperative_matrix */
++      .cooperativeMatrix = hk_coopmat_enabled(),
++      .cooperativeMatrixRobustBufferAccess = false,
++
+       /* VK_KHR_shader_subgroup_uniform_control_flow */
+       .shaderSubgroupUniformControlFlow = true,
+ 
+@@ -703,6 +714,7 @@ hk_get_device_properties(const struct agx_device *dev,
+       .vendorID = instance->drirc.debug.force_vk_vendor ?: VK_VENDOR_ID_MESA,
+       .deviceID = 0,
+       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
++      .cooperativeMatrixSupportedStages = hk_coopmat_enabled() ? VK_SHADER_STAGE_COMPUTE_BIT : 0,
+ 
+       /* Vulkan 1.0 limits */
+       .maxImageDimension1D = 16384,
+@@ -1532,6 +1544,50 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
+    }
+ }
+ 
++VKAPI_ATTR VkResult VKAPI_CALL
++hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
++   VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount,
++   VkCooperativeMatrixPropertiesKHR *pProperties)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR, out, pProperties,
++                          pPropertyCount);
++
++   if (!hk_coopmat_enabled())
++      return VK_SUCCESS;
++
++   const unsigned dims[2] = { 8, 16 };
++   for (unsigned di = 0; di < 2; ++di) {
++      const unsigned d = dims[di];
++      const struct {
++         VkComponentTypeKHR ab;
++         VkComponentTypeKHR cd;
++      } configs[3] = {
++         { VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR },
++         { VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR },
++         { VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR },
++      };
++      for (unsigned ci = 0; ci < 3; ++ci) {
++         vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
++            *p = (VkCooperativeMatrixPropertiesKHR){
++               .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
++               .pNext = p->pNext,
++               .MSize = d,
++               .NSize = d,
++               .KSize = d,
++               .AType = configs[ci].ab,
++               .BType = configs[ci].ab,
++               .CType = configs[ci].cd,
++               .ResultType = configs[ci].cd,
++               .saturatingAccumulation = false,
++               .scope = VK_SCOPE_SUBGROUP_KHR,
++            };
++         }
++      }
++   }
++
++   return vk_outarray_status(&out);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ hk_GetPhysicalDeviceMultisamplePropertiesEXT(
+    VkPhysicalDevice physicalDevice, VkSampleCountFlagBits samples,
+diff --git i/src/asahi/vulkan/hk_shader.c w/src/asahi/vulkan/hk_shader.c
+index 94c92b4..8ade864 100644
+--- i/src/asahi/vulkan/hk_shader.c
++++ w/src/asahi/vulkan/hk_shader.c
+@@ -173,7 +173,9 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
+ 
+    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+ 
+-   NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
++   NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp | nir_var_shader_temp);
++
++   NIR_PASS(_, nir, hk_nir_lower_cooperative_matrix);
+ 
+    /* Optimize but allow copies because we haven't lowered them yet */
+    agx_preprocess_nir(nir);
+diff --git i/src/asahi/vulkan/hk_shader.h w/src/asahi/vulkan/hk_shader.h
+index 382f7f1..d568f01 100644
+--- i/src/asahi/vulkan/hk_shader.h
++++ w/src/asahi/vulkan/hk_shader.h
+@@ -347,6 +347,8 @@ hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
+ bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
+                         unsigned nr_vbos);
+ 
++bool hk_nir_lower_cooperative_matrix(nir_shader *nir);
++
+ bool
+ hk_nir_lower_descriptors(nir_shader *nir,
+                          const struct vk_pipeline_robustness_state *rs,
+diff --git i/src/asahi/vulkan/meson.build w/src/asahi/vulkan/meson.build
+index fbdbd28..388f98d 100644
+--- i/src/asahi/vulkan/meson.build
++++ w/src/asahi/vulkan/meson.build
+@@ -32,6 +32,7 @@ hk_files = files(
+   'hk_image_view.h',
+   'hk_instance.c',
+   'hk_instance.h',
++  'hk_nir_lower_cooperative_matrix.c',
+   'hk_nir_lower_descriptors.c',
+   'hk_physical_device.c',
+   'hk_physical_device.h',
+diff --git i/src/compiler/nir/nir_divergence_analysis.c w/src/compiler/nir/nir_divergence_analysis.c
+index 3e4db16..2957fe9 100644
+--- i/src/compiler/nir/nir_divergence_analysis.c
++++ w/src/compiler/nir/nir_divergence_analysis.c
+@@ -1152,6 +1152,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_cmat_extract:
+    case nir_intrinsic_cmat_muladd_amd:
+    case nir_intrinsic_cmat_muladd_pan:
++   case nir_intrinsic_cmat_muladd_agx:
+    case nir_intrinsic_dpas_intel:
+    case nir_intrinsic_convert_cmat_intel:
+    case nir_intrinsic_load_coverage_mask_intel:
+diff --git i/src/compiler/nir/nir_intrinsics.py w/src/compiler/nir/nir_intrinsics.py
+index ad887f4..5d6250c 100644
+--- i/src/compiler/nir/nir_intrinsics.py
++++ w/src/compiler/nir/nir_intrinsics.py
+@@ -1840,6 +1840,11 @@ system_value("raw_vertex_offset", 1)
+ intrinsic("cmat_muladd_pan", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32],
+           indices=[SRC_TYPE, SUBMAT_A, SUBMAT_B], flags=SUBGROUP_FLAGS)
+ 
++# Apple AGX 8x8x8 simdgroup_multiply_accumulate (opcode 0x6f).
++# Each of the 32 lanes holds 2 horizontally adjacent elements for A, B, C, D.
++intrinsic("cmat_muladd_agx", src_comp=[2, 2, 2], dest_comp=2, bit_sizes=[16, 32],
++          flags=SUBGROUP_FLAGS)
++
+ # Intrinsics used by the Midgard/Bifrost blend pipeline. These are defined
+ # within a blend shader to read/write the raw value from the tile buffer,
+ # without applying any format conversion in the process. If the shader needs

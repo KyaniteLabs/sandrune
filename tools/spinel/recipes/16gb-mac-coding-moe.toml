@@ -1,0 +1,90 @@
+# Spinel Recipe: 16 GiB Apple Silicon — 15B Sparse MoE Coding Stack
+#
+# Combines four zero-bloat levers on a 16 GiB UMA Mac:
+#   1. 15B Sparse MoE in Q4_K_M (~9.2 GiB on disk, ~2.5-3.5B active per token)
+#   2. Mesa Honeykrisp AGX 0x6f cooperative matrix (--coopmat) for fast prefill
+#   3. MoE width escalation (--moe-k) for higher coding accuracy with zero extra RAM
+#   4. Recurrent loop-depth escalation (.kloop v2, T=2) + optional CPU-resident .keng Engram
+#
+# Run dry-run unit generation:
+#   spinel serve ~/models/coder-15b-moe-Q4_K_M.gguf \
+#     --alias coding-moe --host 127.0.0.1 --port 8080 \
+#     --ctx 16384 --kv-type q8_0 --moe-k 6 \
+#     --loop ~/models/coder-15b-moe.kloop --loop-passes 2 \
+#     --coopmat --profile auto --dry-run
+
+schema_version = 1
+
+[recipe]
+id = "16gb-mac-coding-moe"
+name = "16 GiB Mac — 15B MoE Coding (0x6f + Width k + Loop T=2)"
+target_uma_gib = 16
+fit_class = "FITS_CLEAN"
+summary = "High-throughput local coding endpoint using sparse MoE Q4_K_M, AGX 0x6f coopmat prefill, MoE k-width scaling, and T=2 .kloop depth escalation."
+
+[model]
+path = "~/models/coder-15b-moe-Q4_K_M.gguf"
+architecture = "moe"
+quant = "Q4_K_M"
+expected_size_gib = 9.2
+load_mode = "dio"           # O_DIRECT zero-bounce UMA load (avoids page-cache duplication)
+gpu_layers = 999
+
+[quant_and_kv]
+kv_cache_k = "q8_0"
+kv_cache_v = "q8_0"
+flash_attention = true
+ctx_size = 16384
+context_shift = false
+cache_ram_mib = 0           # Keep prompt cache off host RAM on 16 GiB UMA
+
+[moe_width]
+# Override active experts per token at inference time (zero retraining, zero extra RAM).
+# Raise k from model default (e.g. 4 -> 6) for harder multi-file coding & debugging tasks.
+enabled = true
+default_k = 4
+override_k = 6
+cli_flag = "--moe-k 6"
+
+[loop_depth]
+# Zero-extra-VRAM recurrent depth escalation (.kloop v2 adapter).
+# T=1 = fast autocomplete; T=2 = deeper reasoning/refactor pass on the same weights.
+enabled = true
+adapter_path = "~/models/coder-15b-moe.kloop"
+passes = 2
+env_adapter = "LFM2_LOOP_ADAPTER"
+env_passes = "LFM2_LOOP_PASSES"
+
+[engram]
+# Optional CPU-resident Q8 Engram v2 memory table (0 B GPU/VRAM overhead).
+enabled = false
+table_path = "~/models/coding-docs.keng"
+env_path = "KYANITE_ENGRAM_PATH"
+
+[vulkan]
+# Enable Mesa Honeykrisp AGX 0x6f cooperative matrix cores (+48%..+80% prefill)
+coopmat_0x6f = true
+push_descriptors = true
+pipeline_cache_dir = "$XDG_CACHE_HOME/spinel"
+coopmat_icd_override = "~/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json"
+
+[server]
+alias = "coding-moe"
+host = "127.0.0.1"
+port = 8080
+parallel_slots = 1
+jinja = true
+no_ui = true
+
+[power_and_cgroup]
+# Auto-switches threads/batch between AC and battery via macsmc_hwmon / power_supply
+profile = "auto"
+ac_threads = 6
+ac_batch = 512
+battery_threads = 4
+battery_batch = 256
+ubatch = 128
+memory_high_gib = 12
+memory_max_gib = 13
+memory_swap_max = "256M"
+oom_score_adjust = 500

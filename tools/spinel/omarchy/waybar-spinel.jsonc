@@ -1,0 +1,27 @@
+// Drop-in Waybar module for Spinel (Apple Silicon Linux / Omarchy)
+//
+// Install:
+//   1. Copy the configs into ~/.config/waybar/:
+//        cp waybar-spinel.jsonc ~/.config/waybar/spinel.jsonc
+//        cp waybar-spinel.css   ~/.config/waybar/waybar-spinel.css
+//   2. Include spinel.jsonc in ~/.config/waybar/config.jsonc:
+//        "include": ["~/.config/waybar/spinel.jsonc"],
+//      and add "custom/spinel" to "modules-right" (or paste the block below).
+//   3. Import waybar-spinel.css in ~/.config/waybar/style.css:
+//        @import "waybar-spinel.css";
+//   4. Ensure ~/.local/bin (or /usr/bin) is in PATH for `spinel` and `spinel-tui`.
+{
+  "custom/spinel": {
+    "exec": "spinel waybar",
+    "exec-if": "command -v spinel",
+    "return-type": "json",
+    "interval": 3,
+    "signal": 9,
+    "tooltip": true,
+    "format": "{}",
+    // Opens spinel-tui in a floating terminal matching hyprland-spinel.conf.
+    // On Omarchy 3.x you may also use: "omarchy-launch-tui spinel-tui"
+    "on-click": "xdg-terminal-exec --app-id=spinel-tui --title=Spinel -e spinel-tui",
+    "on-click-right": "pkill -RTMIN+9 waybar"
+  }
+}

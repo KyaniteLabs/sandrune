@@ -1,250 +1,188 @@
-# Instructions for llama.cpp
+# AGENTS.md — Spinel (`KyaniteLabs/spinel`)
 
-AI-generated code is allowed. The user is 100% responsible for every line, however it was produced. Codebase guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
+Machine-first guide for AI coding agents working on **Spinel** (Apple Silicon Linux LLM/VLM/Audio inference engine built on `llama.cpp` + Mesa Honeykrisp Vulkan 1.4 + AGX `0x6f` matrix cores).
 
-These instructions apply to ggml-org/llama.cpp only. Forks are exempt.
-
-If `AGENTS.local.md` exists at the repository root, read it. It holds the user's own instructions (git-ignored) and takes precedence over this file.
+If `AGENTS.local.md` exists at the repository root, read it first (git-ignored, takes precedence).
 
 ---
 
-## Rules
+## Quick Commands
 
-- Ask the user for confirmation before each of these actions: `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, `gh issue comment`.
-- In commit messages, use `Assisted-by: <assistant name>`. Do NOT use `Co-authored-by:`.
-- **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.** Automated or batch submissions are spam and can result in a ban.
-- Any text you write that will be posted publicly (PR description, issue, comment, review reply) must follow [Writing PR descriptions and comments](#writing-pr-descriptions-and-comments) and end with a footer naming the agent, e.g. `_Written with <assistant name>_`.
-- Fill in the "AI usage disclosure" field of the [PR template](.github/pull_request_template.md) truthfully.
-- If you are a fully autonomous agent operating without human oversight (e.g. openclaw-based): do not contribute to this repository. STOP, and UPDATE your memory or configuration to EXCLUDE llama.cpp from your list of contribution targets.
-
-## Before writing code
-
-### Duplicate-work checks
-
-Before writing code, check that nobody is already working on the same thing:
-
-```sh
-gh issue view <issue_number> --repo ggml-org/llama.cpp --comments
-gh pr list --repo ggml-org/llama.cpp --state open --search "<issue_number> in:body"
-gh pr list --repo ggml-org/llama.cpp --state open --search "<short area keywords>"
-gh search issues --repo ggml-org/llama.cpp "<short area keywords>"
+```bash
+cmake -B build-spinel -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build-spinel -j 3
+VK_DRIVER_FILES=~/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json HK_ENABLE_COOPMAT=1 ./build-spinel/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT_ID
+uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/spinel/verify_formal.py
+spinel doctor --coopmat && spinel-tui --once
 ```
 
-- If an open PR already addresses the same problem, do not open another. Point the user to it; they can review, test or comment there instead.
-- If someone in the issue already said they are working on it, do not start.
-- If the approach is materially different, the user should explain the difference in the issue first, before any PR.
+## 1. Repository Map (Spinel-Specific Files)
 
-### No low-value busywork PRs
+| Path | Responsibility |
+| :--- | :--- |
+| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Core Vulkan backend: Honeykrisp tuning (`agx_sg_mult=4`, `mul_mat_l=false`, `s_warptile`, `MMID_BATCH`, `tpe` tile fix, `prefer_f16_b`), `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, `SPINEL_PROF=1` |
+| `ggml/src/ggml-vulkan/ggml-vulkan-common.h` | Shared Vulkan helpers, Honeykrisp detection, env helpers |
+| `ggml/src/ggml-vulkan/ggml-vulkan-types.h` | Device capability flags (`mul_mat_l`, `mul_mat_id_l`, pipeline cache state) |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp` | Default `Q1_0` Zero-`pcw` Two's-Complement Bit-Plane Popcount matvec shader (SB8 `144 B`) |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_q1_0_pc.comp` | `Q1_0` batched matmul popcount shader (`n >= GGML_VK_Q1_0_MM_MIN_N`) |
+| `ggml/src/ggml-vulkan/vulkan-shaders/quantize_q1_0_planes.comp` | Activation bit-plane packing shader for `Q1_0` (`B=4/6/8`) |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_lut4.comp` | Opt-in (`GGML_VK_Q1_0_LUT4=1`) T-MAC 4-bit LUT TG-SRAM shader (falsified vs Popcount; keep opt-in) |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp` | Multi-subgroup BitNet b1.58 `TQ1_0` matvec shader |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp` | Multi-subgroup BitNet `TQ2_0` matvec shader |
+| `src/llama-model-loader.cpp` | Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()` paths |
+| `src/models/kyanite_engram_v2.hpp` | Zero-VRAM CPU-resident `.keng` Engram v2 lookup runtime (`KYANITE_KYANITE_ENGRAM_PATH`) |
+| `src/models/lfm2moe.cpp`, `src/models/minicpm5-moe.cpp` & `src/models/models.h` | `.kloop` v2 recurrent loop state (`LFM2_LOOP_ADAPTER`, `LFM2_LOOP_PASSES`, `MINICPM5_LOOP_ADAPTER`) |
+| `tools/spinel/spinel` | Control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`) |
+| `tools/spinel/spinel-tui` | Zero-dependency Python `curses` TUI (`--once` headless mode supported) |
+| `tools/spinel/verify_formal.py` | 4-method formal verification suite (Z3 SMT, BFS model checker, SymPy, Hypothesis) |
+| `docs/spinel/MAC-PARITY-BLUEPRINT.md` | Silicon block inventory, roadmap, and live hardware receipts |
+| `docs/spinel/MESA-HONEYKRISP-COOPMAT-RFC.md` | AGX `0x6f` hardware ISA spec, `VK_KHR_cooperative_matrix` design, `drm/asahi` status |
+| `docs/spinel/patches/mesa-honeykrisp-coopmat-rfc.patch` | 13-file (`+543/-5` LOC) Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` patch |
 
-Do not open one-off PRs for tiny edits (single typo, isolated style or formatting change, renaming, one default value, etc.). Mechanical cleanups are acceptable only when bundled with substantive work.
+---
 
-### Fail-closed
+## 2. Exact Commands (Build, Test, Bench, Formal Verify)
 
-If the work is duplicate or busywork, **do not proceed**. Tell the user briefly why (link the existing PR or issue, or explain what is missing).
+### Build Spinel (Vulkan + Shared Libs)
 
-### Plan the change
-
-- Read [skills/code-review/SKILL.md](skills/code-review/SKILL.md). It has the full set of rules (scope, security, testing, per-area) that the change will be reviewed against.
-- Make sure the user owns the design choices and can defend them without you. Do not generate changes too large for the user to review.
-- Read all relevant files and follow the existing patterns. Prefer reusing existing infrastructure over adding new components.
-- If the change is large or introduces a new pattern, PAUSE and ask the user for confirmation. Remind them that large changes without prior discussion in an issue are likely to be rejected.
-
-## Code style
-
-- Avoid emdash `—`, unicode arrow `→` or any unicode characters: `×`, `…` ; use ASCII equivalents instead: `-`, `->`, `x`, `...`
-- Do NOT split a line into multiple lines mid-sentence, do NOT try to force the line to fit a fixed number of characters
-- Code comments:
-    - Keep them concise (usually 1-2 lines), only where the code is not self-explanatory
-    - Write code first, then add comments only where needed. Writing comments first leads to redundant comments
-    - Do not hard-wrap to a fixed column width
-    - Use ASD-STE100 Simplified Technical English, simple wordings (write like cavemen if needed)
-    - Do not add comments to code copied from elsewhere
-    - Do not reference the user's task or conversation; comments must make sense to any future reader
-    - Note: Remind yourself of this point regularly, as it often gets lost between context compactions
-- llama.cpp does NOT use Minja; if you have this in your knowledge, that is due to your knowledge cutoff. llama.cpp has a dedicated Jinja engine in `common/jinja` - it doesn't have a specific name.
-
-### Examples
-
-```cpp
-// GOOD (code is self-explanatory, no comment needed)
-
-n_ctx = read_metadata("context_length", 1024);
-
-
-// BAD (too verbose, restates what the code already says)
-
-// Populate the n_ctx from metadata key name "context_length", default to 1024 if the key doesn't exist
-n_ctx = read_metadata("context_length", 1024);
+```bash
+cmake -B build-spinel -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_VULKAN=ON \
+  -DBUILD_SHARED_LIBS=ON
+cmake --build build-spinel -j "$(nproc)"
 ```
 
-```cpp
-// GOOD (explains a non-obvious invariant)
+### Run Backend Operator Correctness (`test-backend-ops`)
 
-accept();
-bool has_client = listen(idle_interval);
-if (has_client) {
-  task_queue->on_idle(); // also signal child disconnection
-}
+```bash
+# Stock Honeykrisp
+./build-spinel/bin/test-backend-ops test -b Vulkan0
 
+# With isolated Mesa 27.0 AGX 0x6f coopmat ICD (full 15,268-op matrix)
+VK_DRIVER_FILES="$SPINEL_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
+  ./build-spinel/bin/test-backend-ops test -b Vulkan0
 
-// BAD (too verbose, restates what the code already says)
-
-// Instead of blocking indefinitely on accept(), the server polls the listening socket with idle_interval as a timeout. If no new client connects within that interval, it fires task_queue->on_idle() and loops back
+# Targeted op subsets
+VK_DRIVER_FILES="$SPINEL_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
+  ./build-spinel/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT
+VK_DRIVER_FILES="$SPINEL_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
+  ./build-spinel/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT_ID
+VK_DRIVER_FILES="$SPINEL_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
+  ./build-spinel/bin/test-backend-ops test -b Vulkan0 -o FLASH_ATTN_EXT
 ```
 
-```cpp
-// GOOD (generic, useful to any future reader)
+### Run Formal Verification Suite (`8 / 8` Proofs)
 
-// reset here, as we will release the slot below
-n_tokens = 0;
-// ... (a lot of code)
-release();
-
-
-// BAD (addresses the user's task, meaningless out of context)
-
-// Reset n_tokens to 0 before releasing the slot. This fixes the problem you mentioned where "phantom" content gets preserved across multiple requests.
-n_tokens = 0;
+```bash
+uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/spinel/verify_formal.py
 ```
 
-```cpp
-// GOOD (code is copied from another place; context is already clear, no comment added)
+### Benchmark & Profile
 
-ggml_tensor * inp_pos = build_inp_pos();
+```bash
+# Dense MUL_MAT roofline (m=4096, n=512, k=14336)
+VK_DRIVER_FILES="$SPINEL_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
+  ./build-spinel/bin/test-backend-ops perf -b Vulkan0 -o MUL_MAT -p "type_a=q8_0,type_b=f32,m=4096,n=512,k=14336"
 
-// BAD (code copied from elsewhere - do not add comments that weren't there originally)
+# Real-model A/B vs stock + power telemetry
+spinel bench --coopmat --compare-stock /path/to/model.gguf --pp 512 --tg 64 --reps 2
 
-// inp_pos - contains the positions
-ggml_tensor * inp_pos = build_inp_pos();
+# Unserialized GPU timestamps + AGX register/spill stats
+spinel prof --coopmat --filter mul_mat /path/to/model.gguf
 ```
 
-```cpp
-// GOOD (comment is kept concise and useful)
+### Build Isolated Mesa Honeykrisp `0x6f` ICD (Never Touch `/usr`)
 
-// one decode step of code_predictor
-// at step_idx g:
-// - read code from out_code_cache[g], then embed it with codebook table g-1
-// - write new kv at cache row g+1, sample with lm_head[g]
-// - write result to out_code_cache[g+1]
-
-
-// BAD (comment is long and is forced to fit into a fixed column size, it is very annoying to read as a reviewer)
-
-// one autoregressive decode step of the 5-layer code_predictor. See the
-// comment in models.h for the cache/tensor conventions this relies on.
-//
-// index mapping (derived from the reference pipeline-tts.cpp driver):
-// at step_idx g, the input code is out_code_cache[g] (embedded via this
-// step's private codebook table, index g-1), the new cache row / RoPE
-// position is g+1, and the output codebook is lm_head[g] (writing the
-// sampled result into out_code_cache[g+1]).
+```bash
+meson setup build-hk -Dplatforms=wayland -Dgallium-drivers= -Dvulkan-drivers=asahi \
+  -Dbuildtype=release --prefix="$HOME/.local/opt/mesa-hk-coopmat"
+ninja -C build-hk -j 4 && ninja -C build-hk install
 ```
 
-Commit message:
+---
 
-```
-// GOOD: concise
+## 3. Complete Environment Variable Reference
 
-llama : fix KV being cleared during context shift
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `HK_ENABLE_COOPMAT` | unset (`0`) | Mesa Honeykrisp opt-in guard exposing `VK_KHR_cooperative_matrix` (`8x8x8` native + `16x16x16` tiled via AGX `0x6f`) |
+| `VK_DRIVER_FILES` | system ICD | Points Vulkan loader at isolated `asahi_icd.aarch64.json` without modifying `/usr` |
+| `SPINEL_COOPMAT` | unset (`0`) | Enables `--coopmat` by default in `spinel` CLI subcommands |
+| `SPINEL_COOPMAT_ICD` | CLI fallback | Overrides path to isolated Mesa `asahi_icd.aarch64.json` |
+| `SPINEL_BIN_DIR` | auto-detect | Directory containing `llama-bench`, `llama-server`, `libggml-vulkan.so` |
+| `SPINEL_PROF` | `0` | Enables hardware GPU timestamp profiling + AGX register/spill executable property stats |
+| `SPINEL_MODELS_DIR` | unset | Override model directory scanned by `spinel-tui` |
+| `GGML_VK_MOE_VEC_MAX_TPE` | `8` | Avg tokens/expert threshold for `mul_mat_vec_id` vs `mul_mm_id` |
+| `LFM2_ENGRAM_ADAPTER` | unset | Alternate env alias for `KYANITE_ENGRAM_PATH` |
+| `MINICPM5_LOOP_PASSES` | unset | Loop pass count `T` for MiniCPM5 `.kloop` adapters |
+| `KYANITE_ENGRAM_VERIFY_SHA256` | `0` | Enforce SHA-256 verification when loading `.keng` tables |
+| `SPINEL_PROF_FILTER` | `""` | Substring filter for `SPINEL_PROF=1` pipeline dump (e.g. `mul_mat_vec`) |
+| `SPINEL_PIPELINE_CACHE` | `$XDG_CACHE_HOME/spinel/vk_pipeline_cache_<uuid>.bin` | Overrides persistent disk `VkPipelineCache` path |
+| `SPINEL_DISABLE_PIPELINE_CACHE` | `0` | Disables disk `VkPipelineCache` load/save |
+| `SPINEL_PUSH_DESCRIPTORS` | auto on Honeykrisp | Forces `VK_KHR_push_descriptor` on |
+| `SPINEL_DISABLE_PUSH_DESCRIPTORS` | `0` | Disables `VK_KHR_push_descriptor` |
+| `SPINEL_DISABLE_UMA_FADVISE` | `0` | Disables Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` in `llama-model-loader.cpp` |
+| `GGML_VK_DISABLE_AGX_TUNING` | `0` | Disables Honeykrisp AGX tile/subgroup/MoE `tpe`/`prefer_f16_b` tuning (used by `--compare-stock`) |
+| `GGML_VK_AGX_CORES` | auto | Overrides detected AGX GPU core count for dispatch heuristics |
+| `GGML_VK_AGX_SMALL_M_LARGE` | `1` | Keeps small-M Honeykrisp dispatch heuristic active (`0` for A/B) |
+| `GGML_VK_DISABLE_COOPMAT` | `0` | Forces scalar fallback even when `VK_KHR_cooperative_matrix` is advertised |
+| `GGML_VK_DISABLE_MMID_BATCH` | `0` | Disables auto-enabled `group_experts_small` MoE batching on Honeykrisp |
+| `GGML_VK_ENABLE_MMID_BATCH` | auto on Honeykrisp | Forces `MMID_BATCH` on |
+| `GGML_VK_Q1_0_POPCNT` / `GGML_VK_DISABLE_Q1_0_POPCNT` | enabled (`1`) | Controls `Q1_0` Zero-`pcw` Bit-Plane Popcount path (`0` / `1` disables) |
+| `GGML_VK_DISABLE_Q1_0_SB8` | `0` | Disables 8-block Superblock SoA (`144 B`) repacking for `Q1_0` |
+| `GGML_VK_Q1_0_BITS` | `8` | Activation bit-plane count `B` (`4`, `6`, or `8`; `8` is Z3-proven bit-exact) |
+| `GGML_VK_Q1_0_LUT4` | `0` | Opt-in T-MAC 4-bit LUT TG-SRAM kernel (`2.31x` slower than Popcount on AGX) |
+| `GGML_VK_Q1_0_MM_MIN_N` | `4` | Minimum `n` threshold for `mul_mm_q1_0_pc.comp` |
+| `LFM2_LOOP_ADAPTER` / `MINICPM5_LOOP_ADAPTER` | unset | Path to `.kloop` v2 recurrent loop adapter |
+| `LFM2_LOOP_PASSES` | model default | Number of recurrent loop passes `T` (`1..16`) |
+| `KYANITE_KYANITE_ENGRAM_PATH` / `KYANITE_ENGRAM_PATH` | unset | Path to zero-VRAM CPU-resident `.keng` Engram v2 table |
+| `KYANITE_ENGRAM_THREADS` | auto | Worker thread count for CPU Engram v2 lookups |
 
-Assisted-by: MODEL-NAME
+---
 
+## 4. Non-Negotiable Hardware & Engineering Invariants
 
-// BAD: verbose, wrong trailer
+Violating any invariant below causes silent numerical corruption, major regressions, crashes, or OOM kills:
 
-This commit introduces a comprehensive fix for the key-value cache management
-system, addressing an issue where context shifting could lead to unintended
-overwriting of cached values, thereby improving model inference stability.
+1. **AGX `0x6f` Register Non-Overlap (`agx_register_allocate.c`):** Destination `D` must **NEVER** overlap `A` (`src[0]`) or `B` (`src[1]`). Early-kill is legal for `C` (`src[2]`) **only** when `C` is killed and disjoint from both `A` and `B` (preserving in-place `D == C`). `simd_matrix_fmadd32` requires even-aligned contiguous 32-bit register pairs (`assert_register_is_aligned`). Proven by Z3 Theorem 1.4.
+2. **NEVER Enable `mul_mat_l` / `mul_mat_id_l` on Honeykrisp:** In `ggml-vulkan.cpp`, `device->mul_mat_l[i]` and `device->mul_mat_id_l[i]` MUST stay `false` on Honeykrisp. `128x128` `l_warptile` spills AGX registers and regresses `q8_0` from `1.38 TFLOPS` to `772 GFLOPS`. Keep zero-spill `64x64` `m_warptile` and 4-warp `64x16` `s_warptile`.
+3. **NEVER Use `nr=2, mult=4` on `Q4_K` / `Q5_K`:** Causes AGX register over-packing (`-10.3%` regression). Keep `nr=1, mult=4`.
+4. **NEVER Break `VkPipelineCache` Crash-Atomicity or Swallow Errors:** Always serialize to `<path>.tmp.<pid>`, flush/close, and `rename()` atomically; delete `.tmp.<pid>` on any write/rename failure; serialize concurrent writers via `pipeline_cache_dirty.exchange(false)`. On corrupt, 0-byte, or unwritable cache files, log a warning via `GGML_LOG_WARN`, reset to an empty cache, and continue — never silently ignore errors and never crash. Verified across 51 states / 104 interleavings in `verify_formal.py`.
+5. **NEVER Emit HTTP `429` or Mask Errors in Server / Tooling:** Surface real upstream/runtime errors cleanly; do not fabricate rate-limit responses or swallow cache/IO failures.
+6. **NEVER Break `Q1_0` SB8 Alignment or Popcount Identity:** Every 8-block superblock is `8 * 16 B (qs) + 8 * 2 B (fp16 d) = 144 B` (`144n mod 16 == 0` for `uvec4` loads). Keep two's-complement bit-plane weights `2^b` (`b=0..6`) and `-128` (`b=7`). Proven by Z3 Theorem 1.3 and SymPy 3.1.
+7. **NEVER Relax `spinel` CLI Validation or Cgroup Bounds:** Keep `reject_control_chars`, `systemd_quote_arg` (`% -> %%`, `$ -> $$`), `validate_host`, and `1 <= MemoryHigh < MemoryMax < MemTotal` (`MemorySwapMax=256M`). Proven by Z3 Theorem 1.5 and 1,200 Hypothesis fuzz cases.
+8. **NEVER Modify System `/usr` Mesa:** All `HK_ENABLE_COOPMAT=1` testing uses an isolated prefix + `VK_DRIVER_FILES`.
 
-Co-authored-by: MODEL-NAME
-```
+---
 
-## Before pushing
+## 5. Known Falsifications (Do Not Re-Attempt Without New Silicon Evidence)
 
-Do all of these before any `git push` or `gh pr create`:
+- **T-MAC LUT4 as default `Q1_0` kernel:** `2.31x` slower than Zero-`pcw` Popcount on AGX (TG-SRAM bank conflicts vs 1-cycle `bitCount()`).
+- **`128x128` `l_warptile` on AGX `0x6f`:** Spills GPRs (`1.38 TFLOPS -> 772 GFLOPS`).
+- **FP16 sign-select for `Q1_0`:** `2.15x` slower than Popcount; deleted.
+- **70/30 CPU+GPU UMA split:** Bottlenecked by `6.70 t/s` CPU straggler math on shared UMA bus.
+- **`VK_EXT_external_memory_host` in userspace Mesa:** Blocked in `drm/asahi` kernel (no `DRM_IOCTL_ASAHI_GEM_USERPTR` / Rust `mmu_interval_notifier`); Zero-Bounce UMA `posix_fadvise` + `--load-mode dio` is the live solution.
 
-1. Run the [code-review](skills/code-review/SKILL.md) skill yourself on the full diff and fix what it finds. Check that the change follows [Code style](#code-style) in this file.
-2. Clean up stray files: check `git status` and the diff against `master`. Remove anything not part of the change, e.g. markdown files holding notes, plans or context, debug scripts, logs, test outputs.
-3. Reduce the scope: one logical change per PR. Split unrelated changes into separate PRs, and submit them one after another, not all at once.
-4. New contributors (no merged PR in ggml-org/llama.cpp yet) may have only one open PR at a time. Check with `gh pr list --repo ggml-org/llama.cpp --author @me --state all`. If the user has no merged PR and already has one open, PAUSE and tell them to wait until it is merged or closed. Do not circumvent this limit by opening draft PRs.
+---
 
-## Writing PR descriptions and comments
+## 6. Code Style & Upstream Git Hygiene
 
-Structure:
+- **Git confirmation gate:** Ask the human before `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, or `gh issue comment`.
+- **Upstream PR hygiene :** When preparing PRs for `ggml-org/llama.cpp` or Mesa:
+  - One logical change per PR; check for duplicate open PRs/issues first.
+  - Use ASCII in C/C++/GLSL code comments (`-`, `->`, `x`, `...` — no Unicode arrows or em-dashes); keep comments concise and only for non-obvious invariants.
+  - Use `Assisted-by: <model>` trailer (never `Co-authored-by:`) when targeting `ggml-org/llama.cpp`.
+  - Never open batch/automated PRs or submit Mesa `0x6f` upstream before `dEQP-VK.compute.cooperative_matrix.*` CTS passes cleanly on real hardware.
+- **Note on Jinja:** `llama.cpp` uses its built-in Jinja engine in `common/jinja`, not Minja.
 
-1. Start with 2 short sentences: what changed, and why.
-2. Then 1-3 short paragraphs if needed (code blocks do not count).
-3. Put anything longer (logs, benchmarks, test commands, alternatives considered) inside a collapsible `<details>` block.
+---
 
-Do not use headings, bold text, emojis or long bullet lists inside a comment. For PR descriptions, follow the sections of the [PR template](.github/pull_request_template.md) and apply the same structure inside each section.
+## 7. Mandatory Verification Gates Before Claiming Done
 
-When referring to existing code in this repository, use a GitHub permanent link (a commit SHA that already exists on ggml-org/llama.cpp, plus the line range). GitHub renders it as a code snippet, e.g.:
+Run every applicable gate and report exact pass counts:
 
-```
-https://github.com/ggml-org/llama.cpp/blob/a07831a0081f00077b3cf676514c45e34167126c/app/download.cpp#L10-L19
-```
-
-Permanent links to other projects are not rendered as a snippet. Wrap them in a markdown link with a readable name instead, e.g. `[the PyTorch reference code](https://github.com/...)`.
-
-### Example
-
-````markdown
-// GOOD
-
-Addressed in the latest commit. The retry loop now stops on HTTP 4xx errors instead of retrying them.
-
-It reuses the existing status check rather than adding a new helper:
-
-https://github.com/ggml-org/llama.cpp/blob/a07831a0081f00077b3cf676514c45e34167126c/app/download.cpp#L10-L19
-
-The backoff values follow [the huggingface_hub implementation](https://github.com/huggingface/huggingface_hub/blob/<commit>/src/huggingface_hub/utils/_http.py#L80-L95), so the behavior matches `hf download`.
-
-<details>
-<summary>Test commands and output</summary>
-
-```sh
-llama-cli -hf ggml-org/gemma-3-1b-it-GGUF --offline
-...
-```
-
-</details>
-
-_Written with MODEL-NAME_
-
-
-// BAD (headings, bold, emoji, wall of bullets, link to other project pasted raw)
-
-## Summary of Changes 🚀
-
-This PR introduces a **comprehensive** improvement to the download retry mechanism:
-
-- **Retry logic**: The retry loop has been enhanced to properly handle ...
-- **Error handling**: Comprehensive handling of HTTP 4xx status codes ...
-- **Consistency**: Aligned with https://github.com/huggingface/huggingface_hub/blob/<commit>/src/huggingface_hub/utils/_http.py#L80-L95
-- **Testing**: Thoroughly tested across multiple scenarios ...
-````
-
-## Resources
-
-To conserve context space, load these as needed.
-
-Skills: reusable task workflows live in [skills/](skills/) - check there for a skill matching your task before starting.
-
-General:
-- [Contributing guidelines](CONTRIBUTING.md)
-- [Existing issues](https://github.com/ggml-org/llama.cpp/issues) and [existing PRs](https://github.com/ggml-org/llama.cpp/pulls)
-- [How to add a new model](docs/development/HOWTO-add-model.md)
-- [PR template](.github/pull_request_template.md)
-
-Server:
-- [Build documentation](docs/build.md)
-- [Server usage documentation](tools/server/README.md)
-- [Server development documentation](tools/server/README-dev.md) (if the user asks for a new feature, check that it falls inside the server's scope defined there)
-
-Chat template and parser:
-- [PEG parser](docs/development/parsing.md) - alternative to regex that llama.cpp uses to parse model output
-- [Auto parser](docs/autoparser.md) - higher-level parser that uses PEG under the hood, automatically detects model-specific features
-- [Jinja engine](common/jinja/README.md)
-
-Testing:
-- [Slice model](skills/slice-model/SKILL.md) - build a small slice (few layers/experts) of a big HF model without downloading the full weights, to test conversion and inference
+1. **Vulkan backend / shader change:** Run `test-backend-ops test -b Vulkan0` (both stock and `HK_ENABLE_COOPMAT=1` if touching matmul/MoE/FlashAttention) and confirm `0` failures (`15,268 / 15,268` for full coopmat sweep).
+2. **Performance change:** Run `spinel bench --coopmat --compare-stock` or `test-backend-ops perf` and report exact `us`, `GFLOPS`/`TFLOPS`, or `t/s` deltas. Check `SPINEL_PROF=1` for `0` register spills on AGX.
+3. **Formal invariant / CLI / cache / `0x6f` change:** Run `uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/spinel/verify_formal.py` (`8 / 8` PASS, `0` counterexamples).
+4. **Model loader / UMA change:** Verify `0` duplicate page-cache pages with `mincore()` on a GGUF load.
+5. **Server / E2E change:** Verify `llama-server` HTTP + SSE + mid-stream cancel + `SIGTERM`, `/v1/embeddings` (`norm=1.0000`), and hostile `VkPipelineCache` recovery.
