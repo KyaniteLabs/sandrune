@@ -1,4 +1,9 @@
 #include "ggml-vulkan-common.h"
+#include <fstream>
+#include <filesystem>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -825,7 +830,10 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
 #endif
 
     try {
-        pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
+        pipeline->pipeline = device->device.createComputePipeline(device->pipeline_cache, compute_pipeline_create_info).value;
+        if (device->pipeline_cache) {
+            device->pipeline_cache_dirty.store(true, std::memory_order_relaxed);
+        }
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
         throw;
@@ -906,6 +914,9 @@ void ggml_pipeline_request_descriptor_sets(ggml_backend_vk_context *ctx, vk_pipe
 }
 
 void ggml_pipeline_allocate_descriptor_sets(ggml_backend_vk_context * ctx) {
+    if (ctx->device->push_descriptor) {
+        return;
+    }
 
     if (ctx->descriptor_sets.size() >= ctx->pipeline_descriptor_set_requirements) {
         // Enough descriptors are available
@@ -5140,6 +5151,8 @@ vk_device ggml_vk_get_device(size_t idx) {
                 internally_sync_support = true;
             } else if (strcmp("VK_EXT_device_fault", properties.extensionName) == 0) {
                 device->device_fault = true;
+            } else if (strcmp("VK_KHR_push_descriptor", properties.extensionName) == 0) {
+                device->push_descriptor = true;
             }
         }
 
@@ -5539,6 +5552,14 @@ vk_device ggml_vk_get_device(size_t idx) {
             last_struct = (VkBaseOutStructure *)&fault_features;
             device_extensions.push_back("VK_EXT_device_fault");
         }
+        {
+            const bool disable_push = getenv("SPINEL_DISABLE_PUSH_DESCRIPTORS") && atoi(getenv("SPINEL_DISABLE_PUSH_DESCRIPTORS")) != 0;
+            const bool force_push   = getenv("SPINEL_PUSH_DESCRIPTORS") && atoi(getenv("SPINEL_PUSH_DESCRIPTORS")) != 0;
+            device->push_descriptor = device->push_descriptor && !disable_push && (ggml_vk_is_honeykrisp(device->driver_id) || force_push);
+            if (device->push_descriptor) {
+                device_extensions.push_back("VK_KHR_push_descriptor");
+            }
+        }
 
         vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
 
@@ -5910,6 +5931,57 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
                 vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");
         }
+        if (device->push_descriptor) {
+            device->pfn_vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)
+                vkGetDeviceProcAddr(device->device, "vkCmdPushDescriptorSetKHR");
+            if (device->pfn_vkCmdPushDescriptorSetKHR == nullptr) {
+                device->push_descriptor = false;
+            }
+        }
+        {
+            const bool disable_pc = getenv("SPINEL_DISABLE_PIPELINE_CACHE") && atoi(getenv("SPINEL_DISABLE_PIPELINE_CACHE")) != 0;
+            if (!disable_pc) {
+                std::string cache_path;
+                if (const char * env_path = getenv("SPINEL_PIPELINE_CACHE"); env_path && env_path[0] != 0) {
+                    cache_path = env_path;
+                } else {
+                    std::string base_dir;
+                    if (const char * xdg = getenv("XDG_CACHE_HOME"); xdg && xdg[0] != 0) {
+                        base_dir = std::string(xdg) + "/spinel";
+                    } else if (const char * home = getenv("HOME"); home && home[0] != 0) {
+                        base_dir = std::string(home) + "/.cache/spinel";
+                    }
+                    if (!base_dir.empty()) {
+                        char uuid_hex[33] = {0};
+                        for (int ui = 0; ui < 16; ++ui) {
+                            snprintf(uuid_hex + ui * 2, 3, "%02x", (unsigned)device->properties.pipelineCacheUUID[ui]);
+                        }
+                        cache_path = base_dir + "/vk_pipeline_cache_" + uuid_hex + ".bin";
+                    }
+                }
+                std::vector<uint8_t> init_data;
+                if (!cache_path.empty()) {
+                    device->pipeline_cache_path = cache_path;
+                    std::ifstream ifs(cache_path, std::ios::binary | std::ios::ate);
+                    if (ifs.is_open()) {
+                        std::streamsize sz = ifs.tellg();
+                        if (sz > 0 && sz < (256ll * 1024ll * 1024ll)) {
+                            init_data.resize((size_t)sz);
+                            ifs.seekg(0, std::ios::beg);
+                            if (!ifs.read(reinterpret_cast<char *>(init_data.data()), sz)) {
+                                init_data.clear();
+                            }
+                        }
+                    }
+                }
+                vk::PipelineCacheCreateInfo pcci({}, init_data.size(), init_data.empty() ? nullptr : init_data.data());
+                try {
+                    device->pipeline_cache = device->device.createPipelineCache(pcci);
+                } catch (...) {
+                    device->pipeline_cache = nullptr;
+                }
+            }
+        }
 
         // Queues
         device->compute_queue = ggml_vk_create_queue(device, compute_queue_family_index, 0, { vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer }, false);
@@ -6006,8 +6078,12 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         vk::DescriptorSetLayoutBindingFlagsCreateInfo dslbfci = { dsl_binding_flags };
 
+        vk::DescriptorSetLayoutCreateFlags dsl_flags = {};
+        if (device->push_descriptor) {
+            dsl_flags |= vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+        }
         vk::DescriptorSetLayoutCreateInfo descriptor_set_layout_create_info(
-            {},
+            dsl_flags,
             dsl_binding);
         descriptor_set_layout_create_info.setPNext(&dslbfci);
         device->dsl = device->device.createDescriptorSetLayout(descriptor_set_layout_create_info);
@@ -6431,14 +6507,18 @@ void ggml_vk_instance_init() {
         vk_instance.pfn_vkCmdInsertDebugUtilsLabelEXT = (PFN_vkCmdInsertDebugUtilsLabelEXT) vkGetInstanceProcAddr(vk_instance.instance, "vkCmdInsertDebugUtilsLabelEXT");
     }
 
-    vk_perf_logger_enabled = getenv("GGML_VK_PERF_LOGGER") != nullptr;
-    vk_perf_logger_concurrent = getenv("GGML_VK_PERF_LOGGER_CONCURRENT") != nullptr;
+    const bool spinel_prof = getenv("SPINEL_PROF") != nullptr && atoi(getenv("SPINEL_PROF")) != 0;
+    vk_perf_logger_enabled = getenv("GGML_VK_PERF_LOGGER") != nullptr || spinel_prof;
+    vk_perf_logger_concurrent = getenv("GGML_VK_PERF_LOGGER_CONCURRENT") != nullptr || spinel_prof;
     vk_enable_sync_logger = getenv("GGML_VK_SYNC_LOGGER") != nullptr;
     vk_memory_logger_enabled = getenv("GGML_VK_MEMORY_LOGGER") != nullptr;
     vk_instance.allreduce_disabled = getenv("GGML_VK_DISABLE_ALLREDUCE") != nullptr;
     const char* GGML_VK_PIPELINE_STATS = getenv("GGML_VK_PIPELINE_STATS");
     if (GGML_VK_PIPELINE_STATS != nullptr) {
         vk_pipeline_stats_filter = GGML_VK_PIPELINE_STATS;
+    } else if (spinel_prof) {
+        const char * spf = getenv("SPINEL_PROF_FILTER");
+        vk_pipeline_stats_filter = (spf && spf[0] != 0) ? spf : "mul_mat";
     }
     const char* GGML_VK_PERF_LOGGER_FREQUENCY = getenv("GGML_VK_PERF_LOGGER_FREQUENCY");
 
@@ -19245,6 +19325,28 @@ vk_device_struct::~vk_device_struct() {
         ggml_vk_destroy_pipeline(device, pl);
     }
     all_pipelines.clear();
+
+    if (pipeline_cache) {
+        if (pipeline_cache_dirty.load(std::memory_order_relaxed) && !pipeline_cache_path.empty()) {
+            try {
+                auto data = device.getPipelineCacheData(pipeline_cache);
+                if (!data.empty()) {
+                    std::filesystem::path p(pipeline_cache_path);
+                    std::error_code ec;
+                    std::filesystem::create_directories(p.parent_path(), ec);
+                    std::string tmp_path = pipeline_cache_path + ".tmp." + std::to_string((unsigned long long)getpid());
+                    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+                    if (ofs.is_open()) {
+                        ofs.write(reinterpret_cast<const char *>(data.data()), (std::streamsize)data.size());
+                        ofs.close();
+                        std::filesystem::rename(tmp_path, pipeline_cache_path, ec);
+                    }
+                }
+            } catch (...) {
+            }
+        }
+        device.destroyPipelineCache(pipeline_cache);
+    }
 
     device.destroyDescriptorSetLayout(dsl);
 

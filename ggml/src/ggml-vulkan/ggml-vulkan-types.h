@@ -870,6 +870,11 @@ struct vk_device_struct {
     bool mul_mat_id_s_int[GGML_TYPE_COUNT];
 
     vk::DescriptorSetLayout dsl;
+    vk::PipelineCache pipeline_cache;
+    std::string pipeline_cache_path;
+    std::atomic<bool> pipeline_cache_dirty{false};
+    bool push_descriptor = false;
+    PFN_vkCmdPushDescriptorSetKHR pfn_vkCmdPushDescriptorSetKHR = nullptr;
 
     std::map<vk_matmul_pipeline_key, std::vector<vk_matmul_pipeline_pair>> pipeline_matmul;
     matmul_tile_selector_t matmul_tile_selector;
