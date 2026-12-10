@@ -2060,7 +2060,14 @@ bool llama_model_loader::load_all_data(
         // across BOTH mmap and read() paths so 15-16 GiB Apple Silicon Macs never hold 2x RAM.
         {
             static const bool disable_fadvise = getenv("SPINEL_DISABLE_UMA_FADVISE") && atoi(getenv("SPINEL_DISABLE_UMA_FADVISE")) != 0;
-            if (!disable_fadvise && (!lmlocks || lmlocks->empty())) {
+            bool has_gpu_buf = false;
+            for (auto * b : bufs) {
+                if (b && !ggml_backend_buffer_is_host(b)) {
+                    has_gpu_buf = true;
+                    break;
+                }
+            }
+            if (!disable_fadvise && has_gpu_buf && (!lmlocks || lmlocks->empty())) {
                 for (size_t idx = 0; idx < files.size(); idx++) {
                     if (!files[idx]) continue;
                     int fd = files[idx]->file_id();

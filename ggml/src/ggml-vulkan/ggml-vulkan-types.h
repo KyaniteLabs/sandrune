@@ -873,6 +873,7 @@ struct vk_device_struct {
     vk::PipelineCache pipeline_cache;
     std::string pipeline_cache_path;
     std::atomic<bool> pipeline_cache_dirty{false};
+    std::mutex pipeline_cache_mutex;
     bool push_descriptor = false;
     PFN_vkCmdPushDescriptorSetKHR pfn_vkCmdPushDescriptorSetKHR = nullptr;
 

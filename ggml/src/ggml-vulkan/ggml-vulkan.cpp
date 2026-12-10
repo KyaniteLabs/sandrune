@@ -868,34 +868,40 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
 
         bool print_stats = !vk_pipeline_stats_filter.empty() &&
                            pipeline->name.find(vk_pipeline_stats_filter) != std::string::npos;
+        std::ostringstream stats_oss;
         if (print_stats) {
-            std::cerr << "ggml_vulkan: pipeline stats for " << pipeline->name << ":" << std::endl;
+            stats_oss << "ggml_vulkan: pipeline stats for " << pipeline->name << ":\n";
         }
 
         for (auto & s : statistics) {
             if (print_stats) {
-                std::cerr << "ggml_vulkan:   " << s.name.data() << ": ";
+                stats_oss << "ggml_vulkan:   " << s.name.data() << ": ";
                 switch (s.format) {
                     case vk::PipelineExecutableStatisticFormatKHR::eBool32:
-                        std::cerr << (s.value.b32 ? "true" : "false");
+                        stats_oss << (s.value.b32 ? "true" : "false");
                         break;
                     case vk::PipelineExecutableStatisticFormatKHR::eInt64:
-                        std::cerr << s.value.i64;
+                        stats_oss << s.value.i64;
                         break;
                     case vk::PipelineExecutableStatisticFormatKHR::eUint64:
-                        std::cerr << s.value.u64;
+                        stats_oss << s.value.u64;
                         break;
                     case vk::PipelineExecutableStatisticFormatKHR::eFloat64:
-                        std::cerr << s.value.f64;
+                        stats_oss << s.value.f64;
                         break;
                 }
-                std::cerr << std::endl;
+                stats_oss << "\n";
             }
             // "Register Count" is reported by NVIDIA drivers.
             if (strcmp(s.name, "Register Count") == 0) {
                 VK_LOG_DEBUG(pipeline->name << " " << s.name << ": " << s.value.u64 << " registers");
                 pipeline->register_count = (uint32_t)s.value.u64;
             }
+        }
+        if (print_stats) {
+            static std::mutex stats_cerr_mutex;
+            std::lock_guard<std::mutex> lock(stats_cerr_mutex);
+            std::cerr << stats_oss.str() << std::flush;
         }
     }
 
@@ -2162,8 +2168,7 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
 static bool ggml_vk_q1_0_is_sb8(const ggml_tensor * tensor) {
     static const bool disable_sb8 =
         (getenv("GGML_VK_DISABLE_Q1_0_SB8") != nullptr && atoi(getenv("GGML_VK_DISABLE_Q1_0_SB8")) != 0) ||
-        ((getenv("GGML_VK_Q1_0_POPCNT") != nullptr && atoi(getenv("GGML_VK_Q1_0_POPCNT")) == 0) ||
-         (getenv("GGML_VK_DISABLE_Q1_0_POPCNT") != nullptr && atoi(getenv("GGML_VK_DISABLE_Q1_0_POPCNT")) != 0));
+        ggml_vk_q1_0_popcnt_disabled();
     if (disable_sb8 || !tensor) {
         return false;
     }
@@ -2171,13 +2176,21 @@ static bool ggml_vk_q1_0_is_sb8(const ggml_tensor * tensor) {
     if (base->type != GGML_TYPE_Q1_0) {
         return false;
     }
-    if (!base->buffer || !ggml_backend_buffer_is_vk(base->buffer)) {
+    if (!base->buffer || !ggml_backend_buffer_is_vk(base->buffer) || !base->buffer->context) {
         return false;
     }
-    if ((base->ne[0] % 1024) != 0) {
+    const auto * buf_ctx = static_cast<const ggml_backend_vk_buffer_context *>(base->buffer->context);
+    auto dev = buf_ctx->device.lock();
+    if (!dev || dev->pipeline_quantize_q1_0_planes == nullptr) {
         return false;
     }
-    if (base->nb[1] != (size_t)(base->ne[0] / 128) * 18) {
+    if (base->ne[2] != 1 || base->ne[3] != 1) {
+        return false;
+    }
+    if ((base->ne[0] % 1024) != 0 || (tensor->ne[0] % 1024) != 0) {
+        return false;
+    }
+    if (base->nb[1] != (size_t)(base->ne[0] / 128) * 18 || (base->nb[2] % 144) != 0) {
         return false;
     }
     if ((tensor->view_offs % 144) != 0) {
@@ -4019,7 +4032,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
                 const uint32_t rm_pc = 4u;
                 ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q1_0_pc[sb8][i],       (std::string("mul_mat_vec_q1_0_pc") + suf).c_str(),       mul_mat_vec_q1_0_pc_f32_f32_subgroup_no_shmem_len, mul_mat_vec_q1_0_pc_f32_f32_subgroup_no_shmem_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {pc_sg_mult * rm_pc, 1, 1}, {pc_wg_size, rm_pc, i + 1, sb8, q1_bits}, 1, true, true, 32);
-                ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q1_0_pc_med[sb8][i],   (std::string("mul_mat_vec_q1_0_pc_med") + suf).c_str(),   mul_mat_vec_q1_0_pc_f32_f32_subgroup_no_shmem_len, mul_mat_vec_q1_0_pc_f32_f32_subgroup_no_shmem_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {pc_sg_mult * 4u, 1, 1},    {pc_wg_size, 4u,    i + 1, sb8, q1_bits}, 1, true, true, 32);
+                device->pipeline_mul_mat_vec_q1_0_pc_med[sb8][i] = device->pipeline_mul_mat_vec_q1_0_pc[sb8][i];
                 ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_q1_0_pc_small[sb8][i], (std::string("mul_mat_vec_q1_0_pc_small") + suf).c_str(), mul_mat_vec_q1_0_pc_f32_f32_subgroup_no_shmem_len, mul_mat_vec_q1_0_pc_f32_f32_subgroup_no_shmem_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2u, 1, 1},                 {32u,        2u,    i + 1, sb8, q1_bits}, 1, true, true, 32);
             }
             ggml_vk_create_pipeline(device, device->pipeline_mul_mm_q1_0_pc_16[sb8], (std::string("mul_mm_q1_0_pc_16") + suf).c_str(), mul_mm_q1_0_pc_len, mul_mm_q1_0_pc_data, "main", 3, 12 * sizeof(uint32_t), {64, 16, 1}, {2u, sb8, q1_bits}, 1, true);
@@ -5180,6 +5193,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT subgroup_size_control_props;
         vk::PhysicalDeviceShaderIntegerDotProductPropertiesKHR shader_integer_dot_product_props;
         vk::PhysicalDeviceExternalMemoryHostPropertiesEXT external_memory_host_props;
+        vk::PhysicalDevicePushDescriptorPropertiesKHR push_desc_props;
 
         props2.pNext = &props3;
         props3.pNext = &subgroup_props;
@@ -5204,6 +5218,10 @@ vk_device ggml_vk_get_device(size_t idx) {
         if (device->subgroup_size_control) {
             last_struct->pNext = (VkBaseOutStructure *)&subgroup_size_control_props;
             last_struct = (VkBaseOutStructure *)&subgroup_size_control_props;
+        }
+        if (device->push_descriptor) {
+            last_struct->pNext = (VkBaseOutStructure *)&push_desc_props;
+            last_struct = (VkBaseOutStructure *)&push_desc_props;
         }
 
 #if defined(VK_NV_cooperative_matrix2)
@@ -5567,7 +5585,9 @@ vk_device ggml_vk_get_device(size_t idx) {
         {
             const bool disable_push = getenv("SPINEL_DISABLE_PUSH_DESCRIPTORS") && atoi(getenv("SPINEL_DISABLE_PUSH_DESCRIPTORS")) != 0;
             const bool force_push   = getenv("SPINEL_PUSH_DESCRIPTORS") && atoi(getenv("SPINEL_PUSH_DESCRIPTORS")) != 0;
-            device->push_descriptor = device->push_descriptor && !disable_push && (ggml_vk_is_honeykrisp(device->driver_id) || force_push);
+            device->push_descriptor = device->push_descriptor && !disable_push &&
+                                      push_desc_props.maxPushDescriptors >= NUM_DESCRIPTOR_BINDINGS &&
+                                      (ggml_vk_is_honeykrisp(device->driver_id) || force_push);
             if (device->push_descriptor) {
                 device_extensions.push_back("VK_KHR_push_descriptor");
             }
@@ -7480,6 +7500,9 @@ static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context 
 }
 
 static uint64_t ggml_vk_mul_mat_id_max_tiles(uint64_t n_experts, uint64_t n_rows, uint32_t bn) {
+    if (n_experts == 0 || n_rows == 0) {
+        return 0;
+    }
     // Each nonempty expert can add at most one partial tile to the combined grid.
     return std::min(n_rows, CEIL_DIV(n_rows, bn) + std::min(n_experts, n_rows) - 1);
 }
@@ -8293,13 +8316,18 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     }
 
     const bool disable_q1_0_pc = ggml_vk_q1_0_popcnt_disabled();
+    const uint64_t q1_0_y_ne = (uint64_t)ne10 * ne11 * ne12 * ne13;
+    const uint64_t q1_0_y_sz = (q1_0_y_ne / 128) * 164;
     bool q1_0_planes = !disable_q1_0_pc &&
                        src0->type == GGML_TYPE_Q1_0 &&
                        src1->type == GGML_TYPE_F32 &&
+                       dst->type == GGML_TYPE_F32 &&
                        !x_non_contig && !y_non_contig && !swap_inputs &&
                        ggml_is_contiguous(src1) &&
                        (ne00 % 128 == 0) && (ne10 % 128 == 0) &&
                        (ne11 >= 1 && ne11 <= mul_mat_vec_max_cols) &&
+                       q1_0_y_ne <= std::numeric_limits<uint32_t>::max() &&
+                       q1_0_y_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
                        ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange &&
                        ctx->device->pipeline_quantize_q1_0_planes != nullptr &&
                        ctx->device->pipeline_mul_mat_vec_q1_0_pc[ggml_vk_q1_0_is_sb8(src0) ? 1 : 0][ne11 - 1] != nullptr;
@@ -8309,6 +8337,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const bool use_q1_0_lut4 = enable_q1_0_lut4 &&
                                src0->type == GGML_TYPE_Q1_0 &&
                                src1->type == GGML_TYPE_F32 &&
+                               dst->type == GGML_TYPE_F32 &&
                                !x_non_contig && !y_non_contig && !swap_inputs &&
                                ggml_is_contiguous(src1) &&
                                ggml_vk_q1_0_is_sb8(src0) &&
@@ -9142,7 +9171,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     // Intel & Honeykrisp AGX 0x6f coopmat1 matrix cores prefer f16 activations for quantized MoE weights (+6.3% verified)
     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
                               (ctx->device->vendor_id == VK_VENDOR_ID_INTEL ||
-                               (!ggml_vk_agx_tuning_disabled() && ggml_vk_is_honeykrisp(ctx->device->driver_id))) &&
+                               (!ggml_vk_agx_tuning_disabled() && ggml_vk_is_honeykrisp(ctx->device->driver_id) &&
+                                ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)))) &&
                               ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
@@ -14796,7 +14826,6 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
         // Resize buffer
         if (ctx->prealloc_add_rms_partials != nullptr) {
             ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
-    ggml_vk_destroy_buffer(ctx->prealloc_mmid_groups);
         }
         ctx->prealloc_add_rms_partials = ggml_vk_create_buffer_device(ctx->device, ctx->prealloc_size_add_rms_partials);
     }
@@ -15493,6 +15522,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_destroy_buffer(ctx->prealloc_y);
     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
+    ggml_vk_destroy_buffer(ctx->prealloc_mmid_groups);
     ggml_vk_destroy_buffer(ctx->sync_staging);
 
     ctx->prealloc_y_last_pipeline_used = nullptr;
@@ -15912,7 +15942,8 @@ static void ggml_vk_save_pipeline_cache(vk_device_struct * dev) {
     if (!dev || !dev->pipeline_cache || dev->pipeline_cache_path.empty()) {
         return;
     }
-    if (!dev->pipeline_cache_dirty.exchange(false, std::memory_order_acq_rel)) {
+    std::lock_guard<std::mutex> lock(dev->pipeline_cache_mutex);
+    if (!dev->pipeline_cache_dirty.load(std::memory_order_acquire)) {
         return;
     }
     std::string tmp_path;
@@ -15931,7 +15962,9 @@ static void ggml_vk_save_pipeline_cache(vk_device_struct * dev) {
                 return;
             }
         }
-        tmp_path = dev->pipeline_cache_path + ".tmp." + std::to_string((unsigned long long)getpid());
+        static std::atomic<uint64_t> tmp_seq{0};
+        tmp_path = dev->pipeline_cache_path + ".tmp." + std::to_string((unsigned long long)getpid()) +
+                   "." + std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
             GGML_LOG_WARN("ggml_vulkan: cannot open temp pipeline cache %s for write\n", tmp_path.c_str());
@@ -15951,7 +15984,9 @@ static void ggml_vk_save_pipeline_cache(vk_device_struct * dev) {
                           tmp_path.c_str(), dev->pipeline_cache_path.c_str(), ec.message().c_str());
             std::error_code rm_ec;
             std::filesystem::remove(tmp_path, rm_ec);
+            return;
         }
+        dev->pipeline_cache_dirty.store(false, std::memory_order_release);
     } catch (const std::exception & e) {
         GGML_LOG_WARN("ggml_vulkan: pipeline cache save failed (%s)\n", e.what());
         if (!tmp_path.empty()) {
@@ -17536,9 +17571,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->last_total_flops = total_flops;
 
     if (vk_perf_logger_enabled) {
-        // End the command buffer and submit/wait
-        GGML_ASSERT(!ctx->compute_ctx.expired());
-        compute_ctx = ctx->compute_ctx.lock();
+        // Ensure a valid command buffer and closing timestamp for tail ops in concurrent mode
+        compute_ctx = ggml_vk_get_compute_ctx(ctx);
+        if (vk_perf_logger_concurrent && ctx->query_idx > 0 && ctx->query_idx < cgraph->n_nodes + 1) {
+            ggml_vk_sync_buffers(ctx, compute_ctx);
+            ctx->query_node_idx[ctx->query_idx] = cgraph->n_nodes;
+            compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
+        }
         ggml_vk_ctx_end(compute_ctx);
 
         ggml_vk_submit(compute_ctx, ctx->device->fence);
