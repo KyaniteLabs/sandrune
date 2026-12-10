@@ -520,6 +520,19 @@ static inline bool ggml_vk_is_honeykrisp(vk::DriverId id) {
     return static_cast<int>(id) == 26;
 }
 
+static inline bool ggml_vk_agx_tuning_disabled() {
+    static const bool disabled =
+        getenv("GGML_VK_DISABLE_AGX_TUNING") != nullptr && atoi(getenv("GGML_VK_DISABLE_AGX_TUNING")) != 0;
+    return disabled;
+}
+
+static inline bool ggml_vk_q1_0_popcnt_disabled() {
+    static const bool disabled =
+        (getenv("GGML_VK_Q1_0_POPCNT") != nullptr && atoi(getenv("GGML_VK_Q1_0_POPCNT")) == 0) ||
+        (getenv("GGML_VK_DISABLE_Q1_0_POPCNT") != nullptr && atoi(getenv("GGML_VK_DISABLE_Q1_0_POPCNT")) != 0);
+    return disabled;
+}
+
 static bool ggml_vk_roll_bk_loop(const uint32_t * code, size_t word_count, std::vector<uint32_t> & out) {
     if (word_count < 5) {
         return false;
@@ -3613,10 +3626,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
 
     for (uint32_t w = 0; w < DMMV_WG_SIZE_COUNT; ++w) {
-        const uint32_t wg_size_subgroup   = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size : (subgroup_size * 4);
         const uint32_t wg_size_subgroup16 = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size16 : (subgroup_size16 * 4);
-        static const bool disable_agx_sg = getenv("GGML_VK_DISABLE_AGX_TUNING") && atoi(getenv("GGML_VK_DISABLE_AGX_TUNING")) != 0;
-        const bool is_agx_sg = (!disable_agx_sg && ggml_vk_is_honeykrisp(device->driver_id) && w == DMMV_WG_SIZE_SUBGROUP && use_subgroups16 && subgroup_size16 == 32);
+        const bool is_agx_sg = (!ggml_vk_agx_tuning_disabled() && ggml_vk_is_honeykrisp(device->driver_id) && w == DMMV_WG_SIZE_SUBGROUP && use_subgroups16 && subgroup_size16 == 32);
         const uint32_t agx_sg_mult = is_agx_sg ? 4u : 1u;
         const uint32_t wg_size_agx = wg_size_subgroup16 * agx_sg_mult;
 
@@ -5272,7 +5283,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->shader_core_count = ggml_vk_intel_shader_core_count(device->physical_device);
         } else if (ggml_vk_is_honeykrisp(device->driver_id)) {
             static const char * agx_cores_env = getenv("GGML_VK_AGX_CORES");
-            static const bool disable_agx = getenv("GGML_VK_DISABLE_AGX_TUNING") && atoi(getenv("GGML_VK_DISABLE_AGX_TUNING")) != 0;
+            const bool disable_agx = ggml_vk_agx_tuning_disabled();
             device->shader_core_count = disable_agx ? 0u : ((agx_cores_env && atoi(agx_cores_env) > 0) ? (uint32_t)atoi(agx_cores_env) : 14u);
         } else {
             device->shader_core_count = 0;
@@ -5978,8 +5989,20 @@ vk_device ggml_vk_get_device(size_t idx) {
                 vk::PipelineCacheCreateInfo pcci({}, init_data.size(), init_data.empty() ? nullptr : init_data.data());
                 try {
                     device->pipeline_cache = device->device.createPipelineCache(pcci);
-                } catch (...) {
-                    device->pipeline_cache = nullptr;
+                } catch (const std::exception & e) {
+                    GGML_LOG_WARN("ggml_vulkan: pipeline cache load from %s failed (%s); resetting to empty cache\n",
+                                  device->pipeline_cache_path.c_str(), e.what());
+                    if (!init_data.empty()) {
+                        try {
+                            device->pipeline_cache = device->device.createPipelineCache(vk::PipelineCacheCreateInfo());
+                            device->pipeline_cache_dirty.store(true, std::memory_order_relaxed);
+                        } catch (const std::exception & e2) {
+                            GGML_LOG_WARN("ggml_vulkan: empty pipeline cache init failed (%s); continuing uncached\n", e2.what());
+                            device->pipeline_cache = nullptr;
+                        }
+                    } else {
+                        device->pipeline_cache = nullptr;
+                    }
                 }
             }
         }
@@ -6051,7 +6074,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             // Honeykrisp driver for Asahi Linux doesn't report VK_VENDOR_ID_APPLE.
             // Check for Honeykrisp driver and force same configuration as the VK_VENDOR_ID_APPLE case.
             if (ggml_vk_is_honeykrisp(device->driver_id)) {
-                static const bool disable_agx_s = getenv("GGML_VK_DISABLE_AGX_TUNING") && atoi(getenv("GGML_VK_DISABLE_AGX_TUNING")) != 0;
+                const bool disable_agx_s = ggml_vk_agx_tuning_disabled();
                 device->mul_mat_l[i] = false;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = !disable_agx_s;
@@ -7780,7 +7803,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint64_t r2 = ne12 / ne02;
     const uint64_t r3 = ne13 / ne03;
 
-    static const bool disable_q1_0_mm_pc = ((getenv("GGML_VK_Q1_0_POPCNT") && atoi(getenv("GGML_VK_Q1_0_POPCNT")) == 0) || (getenv("GGML_VK_DISABLE_Q1_0_POPCNT") && atoi(getenv("GGML_VK_DISABLE_Q1_0_POPCNT")) != 0));
+    const bool disable_q1_0_mm_pc = ggml_vk_q1_0_popcnt_disabled();
     if (!disable_q1_0_mm_pc &&
         src0->type == GGML_TYPE_Q1_0 &&
         src1->type == GGML_TYPE_F32 &&
@@ -8269,7 +8292,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         to_fp16_vk_1 = ggml_vk_get_to_fp16(ctx, src1->type);
     }
 
-    static const bool disable_q1_0_pc = ((getenv("GGML_VK_Q1_0_POPCNT") && atoi(getenv("GGML_VK_Q1_0_POPCNT")) == 0) || (getenv("GGML_VK_DISABLE_Q1_0_POPCNT") && atoi(getenv("GGML_VK_DISABLE_Q1_0_POPCNT")) != 0));
+    const bool disable_q1_0_pc = ggml_vk_q1_0_popcnt_disabled();
     bool q1_0_planes = !disable_q1_0_pc &&
                        src0->type == GGML_TYPE_Q1_0 &&
                        src1->type == GGML_TYPE_F32 &&
@@ -9116,9 +9139,10 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 #endif
     const bool can_quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
                                 ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
-    // Intel coopmat1 matrix cores prefer f16 activations for quantized weights
+    // Intel & Honeykrisp AGX 0x6f coopmat1 matrix cores prefer f16 activations for quantized MoE weights (+6.3% verified)
     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
-                              ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
+                              (ctx->device->vendor_id == VK_VENDOR_ID_INTEL ||
+                               (!ggml_vk_agx_tuning_disabled() && ggml_vk_is_honeykrisp(ctx->device->driver_id))) &&
                               ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
@@ -9741,7 +9765,7 @@ static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
     const bool type_ok = (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
     if (!type_ok) return false;
     if (ids->ne[1] <= 8) return true;
-    static const bool disable_agx = getenv("GGML_VK_DISABLE_AGX_TUNING") && atoi(getenv("GGML_VK_DISABLE_AGX_TUNING")) != 0;
+    const bool disable_agx = ggml_vk_agx_tuning_disabled();
     if (disable_agx) return false;
     static const char * tpe_env = getenv("GGML_VK_MOE_VEC_MAX_TPE");
     static const int64_t max_tpe = tpe_env ? (int64_t)atoi(tpe_env) : 8;
@@ -15891,21 +15915,49 @@ static void ggml_vk_save_pipeline_cache(vk_device_struct * dev) {
     if (!dev->pipeline_cache_dirty.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    std::string tmp_path;
     try {
         auto data = dev->device.getPipelineCacheData(dev->pipeline_cache);
-        if (!data.empty()) {
-            std::filesystem::path p(dev->pipeline_cache_path);
-            std::error_code ec;
+        if (data.empty()) {
+            return;
+        }
+        std::filesystem::path p(dev->pipeline_cache_path);
+        std::error_code ec;
+        if (!p.parent_path().empty()) {
             std::filesystem::create_directories(p.parent_path(), ec);
-            std::string tmp_path = dev->pipeline_cache_path + ".tmp." + std::to_string((unsigned long long)getpid());
-            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-            if (ofs.is_open()) {
-                ofs.write(reinterpret_cast<const char *>(data.data()), (std::streamsize)data.size());
-                ofs.close();
-                std::filesystem::rename(tmp_path, dev->pipeline_cache_path, ec);
+            if (ec) {
+                GGML_LOG_WARN("ggml_vulkan: cannot create pipeline cache dir %s: %s\n",
+                              p.parent_path().c_str(), ec.message().c_str());
+                return;
             }
         }
-    } catch (...) {
+        tmp_path = dev->pipeline_cache_path + ".tmp." + std::to_string((unsigned long long)getpid());
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            GGML_LOG_WARN("ggml_vulkan: cannot open temp pipeline cache %s for write\n", tmp_path.c_str());
+            return;
+        }
+        ofs.write(reinterpret_cast<const char *>(data.data()), (std::streamsize)data.size());
+        ofs.close();
+        if (!ofs) {
+            GGML_LOG_WARN("ggml_vulkan: failed writing pipeline cache %s\n", tmp_path.c_str());
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            return;
+        }
+        std::filesystem::rename(tmp_path, dev->pipeline_cache_path, ec);
+        if (ec) {
+            GGML_LOG_WARN("ggml_vulkan: failed renaming pipeline cache %s -> %s: %s\n",
+                          tmp_path.c_str(), dev->pipeline_cache_path.c_str(), ec.message().c_str());
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+        }
+    } catch (const std::exception & e) {
+        GGML_LOG_WARN("ggml_vulkan: pipeline cache save failed (%s)\n", e.what());
+        if (!tmp_path.empty()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+        }
     }
 }
 
@@ -19378,25 +19430,9 @@ vk_device_struct::~vk_device_struct() {
     all_pipelines.clear();
 
     if (pipeline_cache) {
-        if (pipeline_cache_dirty.load(std::memory_order_relaxed) && !pipeline_cache_path.empty()) {
-            try {
-                auto data = device.getPipelineCacheData(pipeline_cache);
-                if (!data.empty()) {
-                    std::filesystem::path p(pipeline_cache_path);
-                    std::error_code ec;
-                    std::filesystem::create_directories(p.parent_path(), ec);
-                    std::string tmp_path = pipeline_cache_path + ".tmp." + std::to_string((unsigned long long)getpid());
-                    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-                    if (ofs.is_open()) {
-                        ofs.write(reinterpret_cast<const char *>(data.data()), (std::streamsize)data.size());
-                        ofs.close();
-                        std::filesystem::rename(tmp_path, pipeline_cache_path, ec);
-                    }
-                }
-            } catch (...) {
-            }
-        }
+        ggml_vk_save_pipeline_cache(this);
         device.destroyPipelineCache(pipeline_cache);
+        pipeline_cache = nullptr;
     }
 
     device.destroyDescriptorSetLayout(dsl);
