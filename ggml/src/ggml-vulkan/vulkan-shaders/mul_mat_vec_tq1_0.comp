@@ -14,7 +14,13 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     get_offsets(a_offset, b_offset, d_offset);
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    const uint tid = gl_LocalInvocationID.x & 31u;
+    const uint wg_step = 32u / 8u;
+#else
     const uint tid = gl_LocalInvocationID.x;
+    const uint wg_step = gl_WorkGroupSize.x / 8u;
+#endif
 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
@@ -26,7 +32,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         const uint ib0 = a_offset + (first_row + nrow) * num_blocks_per_row;
         for (uint jcol = 0; jcol < NUM_COLS; ++jcol) {
             const uint b_base = (jcol * p.batch_stride_b);
-            for (uint i = tid/8; i < num_blocks_per_row; i += gl_WorkGroupSize.x/8) {
+            for (uint i = tid/8; i < num_blocks_per_row; i += wg_step) {
                 const FLOAT_TYPE d = float(data_a[ib0 + i].d);
 
                 // First qs chunk: 32 bytes (5*32 elements)
@@ -72,7 +78,13 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 }
 
 void main() {
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u;
+    const uint sg_id = gl_LocalInvocationID.x >> 5u;
+    const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg + sg_id);
+#else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+#endif
 
     if (first_row + NUM_ROWS <= p.stride_d) {
         compute_outputs(first_row, NUM_ROWS);
