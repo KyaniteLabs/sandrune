@@ -1,0 +1,89 @@
+# Sandrune Recipe: 16 GiB Apple Silicon — 27B 1-Bit (Q1_0 Zero-pcw Popcount)
+#
+# Fits a full 27B parameter dense model cleanly inside 16 GiB Unified Memory:
+#   1. Q1_0 1-bit weights (~4.7–5.8 GiB) with Sandrune AGX Zero-pcw popcount kernel (5.22x (B=8 default; 5.75x at B=4) lift)
+#   2. O_DIRECT (--load-mode dio) + Zero-Bounce UMA loader eliminates double-buffered page cache
+#   3. q8_0 KV cache + Flash Attention preserves long-range fidelity
+#   4. AGX 0x6f coopmat accelerates prompt evaluation
+#
+# Benchmark 1-bit popcount speedup vs stock:
+#   sandrune bench ~/models/model-27b-Q1_0.gguf --coopmat --compare-stock
+#
+# Run dry-run unit generation:
+#   sandrune serve ~/models/model-27b-Q1_0.gguf \
+#     --alias dense-27b-1bit --host 127.0.0.1 --port 8080 \
+#     --ctx 16384 --kv-type q8_0 --coopmat --profile auto --dry-run
+
+schema_version = 1
+
+[recipe]
+id = "16gb-mac-1bit-27b"
+name = "16 GiB Mac — 27B Q1_0 1-Bit Popcount (Zero-Bounce UMA)"
+target_uma_gib = 16
+fit_class = "FITS_CLEAN"
+summary = "Runs a 27B dense model inside 16 GiB UMA using Sandrune's 5.22x (B=8 default; 5.75x at B=4) Zero-pcw 1-bit popcount kernel, O_DIRECT Zero-Bounce UMA loading, and q8_0 KV cache."
+
+[model]
+path = "~/models/model-27b-Q1_0.gguf"
+architecture = "dense"
+quant = "Q1_0"
+expected_size_gib = 5.4
+load_mode = "dio"           # Mandatory on 16 GiB UMA to avoid double-buffering weights in page cache
+zero_bounce_uma = true      # Direct UMA allocation without staging bounce copies
+gpu_layers = 999
+
+[quant_and_kv]
+kv_cache_k = "q8_0"
+kv_cache_v = "q8_0"
+flash_attention = true
+ctx_size = 16384
+context_shift = false
+cache_ram_mib = 0
+
+[kernels]
+# Sandrune AGX 1-bit kernels (enabled by default; do NOT set GGML_VK_DISABLE_Q1_0_POPCNT=1)
+q1_0_zero_pcw_popcnt = true
+q1_0_sb8 = true
+expected_popcnt_speedup = "5.22x (B=8 default; 5.75x at B=4)"
+
+[moe_width]
+enabled = false             # Dense 27B model (no sparse experts)
+
+[loop_depth]
+# Optional: attach a .kloop v2 adapter for T=2 reasoning without adding weight memory
+enabled = false
+adapter_path = "~/models/model-27b-Q1_0.kloop"
+passes = 2
+
+[engram]
+# Optional: pair 1-bit weights with a CPU-resident Q8 .keng factual table for zero-VRAM recall
+enabled = false
+table_path = "~/models/world-facts.keng"
+env_path = "KYANITE_ENGRAM_PATH"
+
+[vulkan]
+coopmat_0x6f = true
+push_descriptors = true
+uma_fadvise = true
+pipeline_cache_dir = "$XDG_CACHE_HOME/sandrune"
+coopmat_icd_override = "~/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json"
+
+[server]
+alias = "dense-27b-1bit"
+host = "127.0.0.1"
+port = 8080
+parallel_slots = 1
+jinja = true
+no_ui = true
+
+[power_and_cgroup]
+profile = "auto"
+ac_threads = 6
+ac_batch = 512
+battery_threads = 4
+battery_batch = 256
+ubatch = 128
+memory_high_gib = 11
+memory_max_gib = 13
+memory_swap_max = "256M"
+oom_score_adjust = 500

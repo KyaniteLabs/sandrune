@@ -1,0 +1,27 @@
+// Drop-in Waybar module for Sandrune (Apple Silicon Linux / Omarchy)
+//
+// Install:
+//   1. Copy the configs into ~/.config/waybar/:
+//        cp waybar-sandrune.jsonc ~/.config/waybar/sandrune.jsonc
+//        cp waybar-sandrune.css   ~/.config/waybar/waybar-sandrune.css
+//   2. Include sandrune.jsonc in ~/.config/waybar/config.jsonc:
+//        "include": ["~/.config/waybar/sandrune.jsonc"],
+//      and add "custom/sandrune" to "modules-right" (or paste the block below).
+//   3. Import waybar-sandrune.css in ~/.config/waybar/style.css:
+//        @import "waybar-sandrune.css";
+//   4. Ensure ~/.local/bin (or /usr/bin) is in PATH for `sandrune` and `sandrune-tui`.
+{
+  "custom/sandrune": {
+    "exec": "sandrune waybar",
+    "exec-if": "command -v sandrune",
+    "return-type": "json",
+    "interval": 3,
+    "signal": 9,
+    "tooltip": true,
+    "format": "{}",
+    // Opens sandrune-tui in a floating terminal matching hyprland-sandrune.conf.
+    // On Omarchy 3.x you may also use: "omarchy-launch-tui sandrune-tui"
+    "on-click": "xdg-terminal-exec --app-id=sandrune-tui --title=Sandrune -e sandrune-tui",
+    "on-click-right": "pkill -RTMIN+9 waybar"
+  }
+}

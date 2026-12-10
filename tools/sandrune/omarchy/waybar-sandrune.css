@@ -1,0 +1,55 @@
+/*
+ * Sandrune Waybar module styling — Omarchy theme-inheriting GTK3 CSS.
+ *
+ * Inherits `@foreground` and `@background` from:
+ *   ~/.config/omarchy/current/theme/waybar.css
+ *
+ * Semantic classes emitted by `sandrune waybar`:
+ *   .active  — at least one sandrune-* / llama* user unit is running
+ *   .idle    — stack ready, no active inference server
+ *   .warn    — UMA free memory below 2.0 GiB safe threshold
+ */
+
+@define-color sandrune-fg     @foreground;
+@define-color sandrune-bg     @background;
+@define-color sandrune-accent @foreground;
+@define-color sandrune-warn   #e0af68;
+
+#custom-sandrune {
+  color: @sandrune-fg;
+  background: transparent;
+  padding: 0 10px;
+  margin: 0 2px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-weight: 500;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+#custom-sandrune:hover {
+  background-color: alpha(@sandrune-fg, 0.10);
+  border-color: alpha(@sandrune-fg, 0.18);
+}
+
+/* Active inference server running */
+#custom-sandrune.active {
+  color: @sandrune-accent;
+  background-color: alpha(@sandrune-fg, 0.12);
+  border-color: alpha(@sandrune-fg, 0.25);
+  font-weight: 600;
+}
+
+/* Ready, no active inference unit */
+#custom-sandrune.idle {
+  color: alpha(@sandrune-fg, 0.68);
+  background-color: transparent;
+  border-color: transparent;
+}
+
+/* Low UMA headroom (< 2.0 GiB available) */
+#custom-sandrune.warn {
+  color: @sandrune-warn;
+  background-color: alpha(@sandrune-warn, 0.14);
+  border-color: alpha(@sandrune-warn, 0.40);
+  font-weight: 700;
+}

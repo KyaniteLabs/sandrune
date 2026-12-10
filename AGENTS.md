@@ -1,6 +1,6 @@
-# AGENTS.md — Spinel (`KyaniteLabs/spinel`)
+# AGENTS.md — Sandrune (`KyaniteLabs/sandrune`)
 
-Machine-first guide for AI coding agents working on **Spinel** (Apple Silicon Linux LLM/VLM/Audio inference engine built on `llama.cpp` + Mesa Honeykrisp Vulkan 1.4 + AGX `0x6f` matrix cores).
+Machine-first guide for AI coding agents working on **Sandrune** (Apple Silicon Linux LLM/VLM/Audio inference engine built on `llama.cpp` + Mesa Honeykrisp Vulkan 1.4 + AGX `0x6f` matrix cores).
 
 If `AGENTS.local.md` exists at the repository root, read it first (git-ignored, takes precedence).
 
@@ -9,17 +9,17 @@ If `AGENTS.local.md` exists at the repository root, read it first (git-ignored, 
 ## Quick Commands
 
 ```bash
-cmake -B build-spinel -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build-spinel -j 3
-VK_DRIVER_FILES=~/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json HK_ENABLE_COOPMAT=1 ./build-spinel/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT_ID
-uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/spinel/verify_formal.py
-spinel doctor --coopmat && spinel-tui --once
+cmake -B build-sandrune -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build-sandrune -j 3
+VK_DRIVER_FILES=~/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json HK_ENABLE_COOPMAT=1 ./build-sandrune/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT_ID
+uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py
+sandrune doctor --coopmat && sandrune-tui --once
 ```
 
-## 1. Repository Map (Spinel-Specific Files)
+## 1. Repository Map (Sandrune-Specific Files)
 
 | Path | Responsibility |
 | :--- | :--- |
-| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Core Vulkan backend: Honeykrisp tuning (`agx_sg_mult=4`, `mul_mat_l=false`, `s_warptile`, `MMID_BATCH`, `tpe` tile fix, `prefer_f16_b`), `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, `SPINEL_PROF=1` |
+| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Core Vulkan backend: Honeykrisp tuning (`agx_sg_mult=4`, `mul_mat_l=false`, `s_warptile`, `MMID_BATCH`, `tpe` tile fix, `prefer_f16_b`), `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, `SANDRUNE_PROF=1` |
 | `ggml/src/ggml-vulkan/ggml-vulkan-common.h` | Shared Vulkan helpers, Honeykrisp detection, env helpers |
 | `ggml/src/ggml-vulkan/ggml-vulkan-types.h` | Device capability flags (`mul_mat_l`, `mul_mat_id_l`, pipeline cache state) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp` | Default `Q1_0` Zero-`pcw` Two's-Complement Bit-Plane Popcount matvec shader (SB8 `144 B`) |
@@ -31,64 +31,64 @@ spinel doctor --coopmat && spinel-tui --once
 | `src/llama-model-loader.cpp` | Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()` paths |
 | `src/models/kyanite_engram_v2.hpp` | Zero-VRAM CPU-resident `.keng` Engram v2 lookup runtime (`KYANITE_ENGRAM_PATH`) |
 | `src/models/lfm2moe.cpp`, `src/models/minicpm5-moe.cpp` & `src/models/models.h` | `.kloop` v2 recurrent loop state (`LFM2_LOOP_ADAPTER`, `LFM2_LOOP_PASSES`, `MINICPM5_LOOP_ADAPTER`) |
-| `tools/spinel/spinel` | Control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`) |
-| `tools/spinel/spinel-tui` | Zero-dependency Python `curses` TUI (`--once` headless mode supported) |
-| `tools/spinel/verify_formal.py` | 4-method formal verification suite (Z3 SMT, BFS model checker, SymPy, Hypothesis) |
-| `docs/spinel/MAC-PARITY-BLUEPRINT.md` | Silicon block inventory, roadmap, and live hardware receipts |
-| `docs/spinel/MESA-HONEYKRISP-COOPMAT-RFC.md` | AGX `0x6f` hardware ISA spec, `VK_KHR_cooperative_matrix` design, `drm/asahi` status |
-| `docs/spinel/patches/mesa-honeykrisp-coopmat-rfc.patch` | 13-file (`+543/-5` LOC) Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` patch |
+| `tools/sandrune/sandrune` | Control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`) |
+| `tools/sandrune/sandrune-tui` | Zero-dependency Python `curses` TUI (`--once` headless mode supported) |
+| `tools/sandrune/verify_formal.py` | 4-method formal verification suite (Z3 SMT, BFS model checker, SymPy, Hypothesis) |
+| `docs/sandrune/MAC-PARITY-BLUEPRINT.md` | Silicon block inventory, roadmap, and live hardware receipts |
+| `docs/sandrune/MESA-HONEYKRISP-COOPMAT-RFC.md` | AGX `0x6f` hardware ISA spec, `VK_KHR_cooperative_matrix` design, `drm/asahi` status |
+| `docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch` | 13-file (`+543/-5` LOC) Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` patch |
 
 ---
 
 ## 2. Exact Commands (Build, Test, Bench, Formal Verify)
 
-### Build Spinel (Vulkan + Shared Libs)
+### Build Sandrune (Vulkan + Shared Libs)
 
 ```bash
-cmake -B build-spinel -G Ninja \
+cmake -B build-sandrune -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_VULKAN=ON \
   -DBUILD_SHARED_LIBS=ON
-cmake --build build-spinel -j "$(nproc)"
+cmake --build build-sandrune -j "$(nproc)"
 ```
 
 ### Run Backend Operator Correctness (`test-backend-ops`)
 
 ```bash
 # Stock Honeykrisp
-./build-spinel/bin/test-backend-ops test -b Vulkan0
+./build-sandrune/bin/test-backend-ops test -b Vulkan0
 
 # With isolated Mesa 27.0 AGX 0x6f coopmat ICD (full 15,268-op matrix)
-VK_DRIVER_FILES="$SPINEL_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
-  ./build-spinel/bin/test-backend-ops test -b Vulkan0
+VK_DRIVER_FILES="$SANDRUNE_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
+  ./build-sandrune/bin/test-backend-ops test -b Vulkan0
 
 # Targeted op subsets
-VK_DRIVER_FILES="$SPINEL_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
-  ./build-spinel/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT
-VK_DRIVER_FILES="$SPINEL_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
-  ./build-spinel/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT_ID
-VK_DRIVER_FILES="$SPINEL_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
-  ./build-spinel/bin/test-backend-ops test -b Vulkan0 -o FLASH_ATTN_EXT
+VK_DRIVER_FILES="$SANDRUNE_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
+  ./build-sandrune/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT
+VK_DRIVER_FILES="$SANDRUNE_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
+  ./build-sandrune/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT_ID
+VK_DRIVER_FILES="$SANDRUNE_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
+  ./build-sandrune/bin/test-backend-ops test -b Vulkan0 -o FLASH_ATTN_EXT
 ```
 
 ### Run Formal Verification Suite (`8 / 8` Proofs)
 
 ```bash
-uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/spinel/verify_formal.py
+uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py
 ```
 
 ### Benchmark & Profile
 
 ```bash
 # Dense MUL_MAT roofline (m=4096, n=512, k=14336)
-VK_DRIVER_FILES="$SPINEL_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
-  ./build-spinel/bin/test-backend-ops perf -b Vulkan0 -o MUL_MAT -p "type_a=q8_0,type_b=f32,m=4096,n=512,k=14336"
+VK_DRIVER_FILES="$SANDRUNE_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
+  ./build-sandrune/bin/test-backend-ops perf -b Vulkan0 -o MUL_MAT -p "type_a=q8_0,type_b=f32,m=4096,n=512,k=14336"
 
 # Real-model A/B vs stock + power telemetry
-spinel bench --coopmat --compare-stock /path/to/model.gguf --pp 512 --tg 64 --reps 2
+sandrune bench --coopmat --compare-stock /path/to/model.gguf --pp 512 --tg 64 --reps 2
 
 # Unserialized GPU timestamps + AGX register/spill stats
-spinel prof --coopmat --filter mul_mat /path/to/model.gguf
+sandrune prof --coopmat --filter mul_mat /path/to/model.gguf
 ```
 
 ### Build Isolated Mesa Honeykrisp `0x6f` ICD (Never Touch `/usr`)
@@ -107,21 +107,21 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 | :--- | :--- | :--- |
 | `HK_ENABLE_COOPMAT` | unset (`0`) | Mesa Honeykrisp opt-in guard exposing `VK_KHR_cooperative_matrix` (`8x8x8` native + `16x16x16` tiled via AGX `0x6f`) |
 | `VK_DRIVER_FILES` | system ICD | Points Vulkan loader at isolated `asahi_icd.aarch64.json` without modifying `/usr` |
-| `SPINEL_COOPMAT` | unset (`0`) | Enables `--coopmat` by default in `spinel` CLI subcommands |
-| `SPINEL_COOPMAT_ICD` | CLI fallback | Overrides path to isolated Mesa `asahi_icd.aarch64.json` |
-| `SPINEL_BIN_DIR` | auto-detect | Directory containing `llama-bench`, `llama-server`, `libggml-vulkan.so` |
-| `SPINEL_PROF` | `0` | Enables hardware GPU timestamp profiling + AGX register/spill executable property stats |
-| `SPINEL_MODELS_DIR` | unset | Override model directory scanned by `spinel-tui` |
+| `SANDRUNE_COOPMAT` | unset (`0`) | Enables `--coopmat` by default in `sandrune` CLI subcommands |
+| `SANDRUNE_COOPMAT_ICD` | CLI fallback | Overrides path to isolated Mesa `asahi_icd.aarch64.json` |
+| `SANDRUNE_BIN_DIR` | auto-detect | Directory containing `llama-bench`, `llama-server`, `libggml-vulkan.so` |
+| `SANDRUNE_PROF` | `0` | Enables hardware GPU timestamp profiling + AGX register/spill executable property stats |
+| `SANDRUNE_MODELS_DIR` | unset | Override model directory scanned by `sandrune-tui` |
 | `GGML_VK_MOE_VEC_MAX_TPE` | `8` | Avg tokens/expert threshold for `mul_mat_vec_id` vs `mul_mm_id` |
 | `LFM2_ENGRAM_ADAPTER` | unset | Alternate env alias for `KYANITE_ENGRAM_PATH` |
 | `MINICPM5_LOOP_PASSES` | unset | Loop pass count `T` for MiniCPM5 `.kloop` adapters |
 | `KYANITE_ENGRAM_VERIFY_SHA256` | `0` | Enforce SHA-256 verification when loading `.keng` tables |
-| `SPINEL_PROF_FILTER` | `""` | Substring filter for `SPINEL_PROF=1` pipeline dump (e.g. `mul_mat_vec`) |
-| `SPINEL_PIPELINE_CACHE` | `$XDG_CACHE_HOME/spinel/vk_pipeline_cache_<uuid>.bin` | Overrides persistent disk `VkPipelineCache` path |
-| `SPINEL_DISABLE_PIPELINE_CACHE` | `0` | Disables disk `VkPipelineCache` load/save |
-| `SPINEL_PUSH_DESCRIPTORS` | auto on Honeykrisp | Forces `VK_KHR_push_descriptor` on |
-| `SPINEL_DISABLE_PUSH_DESCRIPTORS` | `0` | Disables `VK_KHR_push_descriptor` |
-| `SPINEL_DISABLE_UMA_FADVISE` | `0` | Disables Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` in `llama-model-loader.cpp` |
+| `SANDRUNE_PROF_FILTER` | `""` | Substring filter for `SANDRUNE_PROF=1` pipeline dump (e.g. `mul_mat_vec`) |
+| `SANDRUNE_PIPELINE_CACHE` | `$XDG_CACHE_HOME/sandrune/vk_pipeline_cache_<uuid>.bin` | Overrides persistent disk `VkPipelineCache` path |
+| `SANDRUNE_DISABLE_PIPELINE_CACHE` | `0` | Disables disk `VkPipelineCache` load/save |
+| `SANDRUNE_PUSH_DESCRIPTORS` | auto on Honeykrisp | Forces `VK_KHR_push_descriptor` on |
+| `SANDRUNE_DISABLE_PUSH_DESCRIPTORS` | `0` | Disables `VK_KHR_push_descriptor` |
+| `SANDRUNE_DISABLE_UMA_FADVISE` | `0` | Disables Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` in `llama-model-loader.cpp` |
 | `GGML_VK_DISABLE_AGX_TUNING` | `0` | Disables Honeykrisp AGX tile/subgroup/MoE `tpe`/`prefer_f16_b` tuning (used by `--compare-stock`) |
 | `GGML_VK_AGX_CORES` | auto | Overrides detected AGX GPU core count for dispatch heuristics |
 | `GGML_VK_AGX_SMALL_M_LARGE` | `1` | Keeps small-M Honeykrisp dispatch heuristic active (`0` for A/B) |
@@ -150,7 +150,7 @@ Violating any invariant below causes silent numerical corruption, major regressi
 4. **NEVER Break `VkPipelineCache` Crash-Atomicity or Swallow Errors:** Always serialize to `<path>.tmp.<pid>`, flush/close, and `rename()` atomically; delete `.tmp.<pid>` on any write/rename failure; serialize concurrent writers via `pipeline_cache_dirty.exchange(false)`. On corrupt, 0-byte, or unwritable cache files, log a warning via `GGML_LOG_WARN`, reset to an empty cache, and continue — never silently ignore errors and never crash. Verified across 51 states / 104 interleavings in `verify_formal.py`.
 5. **NEVER Emit HTTP `429` or Mask Errors in Server / Tooling:** Surface real upstream/runtime errors cleanly; do not fabricate rate-limit responses or swallow cache/IO failures.
 6. **NEVER Break `Q1_0` SB8 Alignment or Popcount Identity:** Every 8-block superblock is `8 * 16 B (qs) + 8 * 2 B (fp16 d) = 144 B` (`144n mod 16 == 0` for `uvec4` loads). Keep two's-complement bit-plane weights `2^b` (`b=0..6`) and `-128` (`b=7`). Proven by Z3 Theorem 1.3 and SymPy 3.1.
-7. **NEVER Relax `spinel` CLI Validation or Cgroup Bounds:** Keep `reject_control_chars`, `systemd_quote_arg` (`% -> %%`, `$ -> $$`), `validate_host`, and `1 <= MemoryHigh < MemoryMax < MemTotal` (`MemorySwapMax=256M`). Proven by Z3 Theorem 1.5 and 1,200 Hypothesis fuzz cases.
+7. **NEVER Relax `sandrune` CLI Validation or Cgroup Bounds:** Keep `reject_control_chars`, `systemd_quote_arg` (`% -> %%`, `$ -> $$`), `validate_host`, and `1 <= MemoryHigh < MemoryMax < MemTotal` (`MemorySwapMax=256M`). Proven by Z3 Theorem 1.5 and 1,200 Hypothesis fuzz cases.
 8. **NEVER Modify System `/usr` Mesa:** All `HK_ENABLE_COOPMAT=1` testing uses an isolated prefix + `VK_DRIVER_FILES`.
 
 ---
@@ -182,7 +182,7 @@ Violating any invariant below causes silent numerical corruption, major regressi
 Run every applicable gate and report exact pass counts:
 
 1. **Vulkan backend / shader change:** Run `test-backend-ops test -b Vulkan0` (both stock and `HK_ENABLE_COOPMAT=1` if touching matmul/MoE/FlashAttention) and confirm `0` failures (`15,268 / 15,268` for full coopmat sweep).
-2. **Performance change:** Run `spinel bench --coopmat --compare-stock` or `test-backend-ops perf` and report exact `us`, `GFLOPS`/`TFLOPS`, or `t/s` deltas. Check `SPINEL_PROF=1` for `0` register spills on AGX.
-3. **Formal invariant / CLI / cache / `0x6f` change:** Run `uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/spinel/verify_formal.py` (`8 / 8` PASS, `0` counterexamples).
+2. **Performance change:** Run `sandrune bench --coopmat --compare-stock` or `test-backend-ops perf` and report exact `us`, `GFLOPS`/`TFLOPS`, or `t/s` deltas. Check `SANDRUNE_PROF=1` for `0` register spills on AGX.
+3. **Formal invariant / CLI / cache / `0x6f` change:** Run `uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py` (`8 / 8` PASS, `0` counterexamples).
 4. **Model loader / UMA change:** Verify `0` duplicate page-cache pages with `mincore()` on a GGUF load.
 5. **Server / E2E change:** Verify `llama-server` HTTP + SSE + mid-stream cancel + `SIGTERM`, `/v1/embeddings` (`norm=1.0000`), and hostile `VkPipelineCache` recovery.

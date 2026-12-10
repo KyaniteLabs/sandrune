@@ -1,0 +1,1042 @@
+#!/usr/bin/env python3
+"""
+sandrune-tui — Zero-bloat, terminal-first Omarchy TUI for Sandrune (Apple Silicon Linux).
+
+Pure Python 3 standard library (curses) — zero external dependencies.
+Inherits the active terminal ANSI 16-color palette (~/.config/omarchy/current/theme/).
+
+Keybindings:
+  j / k / ↑ / ↓  Move model selection
+  a              Show `sandrune advise` popup for selected model
+  d              Show `sandrune doctor` popup
+  r              Refresh hardware, Vulkan, services, and models
+  q              Quit
+
+Supports `--once` for non-interactive headless / CI snapshots without a TTY.
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+APPLE_SUSTAINED_BW_GBS = {
+    "M4 Max": 464.0,
+    "M4 Pro": 232.0,
+    "M4": 102.0,
+    "M3 Max": 340.0,
+    "M3 Pro": 127.5,
+    "M3": 85.0,
+    "M2 Ultra": 680.0,
+    "M2 Max": 340.0,
+    "M2 Pro": 170.0,
+    "M2": 85.0,
+    "M1 Ultra": 680.0,
+    "M1 Max": 340.0,
+    "M1 Pro": 168.6,
+    "M1": 58.0,
+}
+
+# ANSI color pair IDs (mapped onto terminal's 16-color Omarchy theme palette)
+C_DEFAULT = 0
+C_ACCENT = 1    # Cyan  — borders, headers, brand glyph
+C_OK = 2        # Green — FITS_CLEAN, active service, 0x6f active
+C_WARN = 3      # Yellow — TIGHT_CGROUP, 0x6f ready, battery
+C_ERR = 4       # Red   — OOM_RISK, low UMA, failed service
+C_META = 5      # Magenta — ADDON, adapters
+C_DIM = 6       # Blue/White — secondary labels
+C_SELECT = 7    # Inverted highlight for selected model row
+
+
+@dataclass
+class MemInfo:
+    total_gib: float = 0.0
+    available_gib: float = 0.0
+    swap_total_gib: float = 0.0
+    swap_free_gib: float = 0.0
+
+    @property
+    def used_gib(self) -> float:
+        return max(0.0, self.total_gib - self.available_gib)
+
+    @property
+    def swap_used_gib(self) -> float:
+        return max(0.0, self.swap_total_gib - self.swap_free_gib)
+
+    @property
+    def safe_budget_gib(self) -> float:
+        return max(1.0, self.total_gib - 4.0) if self.total_gib > 0 else 8.0
+
+
+@dataclass
+class ThermalInfo:
+    ac_online: bool | None = None
+    system_w: float | None = None
+    heatpipe_w: float | None = None
+    fan_rpms: list[int] = field(default_factory=list)
+
+
+@dataclass
+class VulkanInfo:
+    device: str = "unknown"
+    driver: str = "unknown"
+    api: str = "unknown"
+    subgroup_size: int = 0
+    coopmat_live: bool = False
+    push_descriptor: bool = False
+    coopmat_status: str = "OFF"  # ACTIVE | READY | OFF
+    coopmat_icd: str = ""
+    peak_bw_gbs: float | None = None
+    error: str | None = None
+
+
+@dataclass
+class ServiceUnit:
+    name: str
+    load: str
+    active: str
+    sub: str
+    description: str = ""
+
+
+@dataclass
+class ModelEntry:
+    path: Path
+    display_name: str
+    size_bytes: int
+    tag: str          # FITS_CLEAN | TIGHT_CGROUP | OOM_RISK | ADDON
+    shards_note: str = ""
+
+    @property
+    def size_gib(self) -> float:
+        return self.size_bytes / (1024.0 ** 3)
+
+
+@dataclass
+class Snapshot:
+    timestamp: float
+    mem: MemInfo
+    thermal: ThermalInfo
+    vulkan: VulkanInfo
+    units: list[ServiceUnit]
+    models: list[ModelEntry]
+    model_dirs: list[Path]
+    sandrune_cli: Path | None
+
+
+def read_text(path: str | Path) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def find_sandrune_cli() -> Path | None:
+    sibling = Path(__file__).resolve().parent / "sandrune"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return sibling
+    which = shutil.which("sandrune")
+    if which:
+        return Path(which)
+    local = Path.home() / ".local/bin/sandrune"
+    if local.is_file() and os.access(local, os.X_OK):
+        return local
+    return None
+
+
+def default_coopmat_icd_candidates() -> list[Path]:
+    candidates: list[Path] = []
+    env_icd = os.environ.get("SANDRUNE_COOPMAT_ICD", "").strip()
+    if env_icd:
+        candidates.append(Path(env_icd).expanduser())
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    data_base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local/share")
+    candidates.extend([
+        Path.home() / ".local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json",
+        data_base / "sandrune/asahi_icd.json",
+        Path("/opt/sandrune/share/vulkan/icd.d/sandrune_asahi_icd.json"),
+        Path("/usr/share/vulkan/icd.d/sandrune_asahi_icd.json"),
+    ])
+    return candidates
+
+
+def detect_coopmat_icd() -> Path | None:
+    for cand in default_coopmat_icd_candidates():
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def get_mem_info() -> MemInfo:
+    vals: dict[str, float] = {}
+    for line in read_text("/proc/meminfo").splitlines():
+        m = re.match(r"^(\w+):\s+(\d+)\s+kB", line)
+        if m:
+            vals[m.group(1)] = int(m.group(2)) / (1024.0 * 1024.0)
+    return MemInfo(
+        total_gib=vals.get("MemTotal", 0.0),
+        available_gib=vals.get("MemAvailable", 0.0),
+        swap_total_gib=vals.get("SwapTotal", 0.0),
+        swap_free_gib=vals.get("SwapFree", 0.0),
+    )
+
+
+def get_thermal_info() -> ThermalInfo:
+    info = ThermalInfo()
+    for ps in sorted(glob.glob("/sys/class/power_supply/*")):
+        ps_type = read_text(f"{ps}/type").lower()
+        name = Path(ps).name.lower()
+        if ps_type == "mains" or "ac" in name:
+            v = read_text(f"{ps}/online")
+            if v in ("0", "1"):
+                info.ac_online = (v == "1")
+                break
+
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        if read_text(f"{hw}/name") != "macsmc_hwmon":
+            continue
+        for lbl_path in sorted(glob.glob(f"{hw}/*_label")):
+            lbl = read_text(lbl_path)
+            inp_path = lbl_path.removesuffix("_label") + "_input"
+            val_s = read_text(inp_path)
+            try:
+                val = int(val_s)
+            except ValueError:
+                continue
+            if lbl == "Total System Power":
+                info.system_w = val / 1e6
+            elif lbl == "Heatpipe Power":
+                info.heatpipe_w = val / 1e6
+            elif lbl.startswith("Fan "):
+                info.fan_rpms.append(val)
+    return info
+
+
+def _select_vulkan_gpu_block(txt: str) -> str:
+    blocks = re.split(r"(?=^GPU\d+:)", txt, flags=re.MULTILINE)
+    gpu_blocks = [b for b in blocks if re.match(r"^GPU\d+:", b)]
+    if not gpu_blocks:
+        return txt
+    for b in gpu_blocks:
+        if "Apple M" in b or "Honeykrisp" in b:
+            return b
+    return gpu_blocks[0]
+
+
+def get_vulkan_info() -> VulkanInfo:
+    vk = VulkanInfo()
+    icd = detect_coopmat_icd()
+    if icd is not None:
+        vk.coopmat_icd = str(icd)
+
+    if shutil.which("vulkaninfo"):
+        try:
+            proc = subprocess.run(
+                ["vulkaninfo"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=6,
+            )
+            if proc.returncode == 0:
+                txt = _select_vulkan_gpu_block(proc.stdout)
+                for pat, attr in (
+                    (r"deviceName\s*=\s*(.+)", "device"),
+                    (r"driverInfo\s*=\s*(.+)", "driver"),
+                    (r"apiVersion\s*=\s*([0-9.]+)", "api"),
+                ):
+                    m = re.search(pat, txt)
+                    if m:
+                        setattr(vk, attr, m.group(1).strip())
+                m = re.search(r"subgroupSize\s*=\s*(\d+)", txt)
+                if m:
+                    vk.subgroup_size = int(m.group(1))
+                vk.push_descriptor = "VK_KHR_push_descriptor" in txt
+                vk.coopmat_live = "VK_KHR_cooperative_matrix" in txt
+            else:
+                tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:]
+                vk.error = f"vulkaninfo exit {proc.returncode}" + (f": {tail[0]}" if tail else "")
+        except (subprocess.SubprocessError, OSError) as exc:
+            vk.error = f"vulkaninfo error: {exc}"
+    else:
+        vk.error = "vulkaninfo not found in PATH"
+
+    for chip, bw in APPLE_SUSTAINED_BW_GBS.items():
+        if chip in vk.device:
+            vk.peak_bw_gbs = bw
+            break
+
+    hk_env = os.environ.get("HK_ENABLE_COOPMAT", "").lower() in ("1", "true", "yes")
+    if vk.coopmat_live or (hk_env and icd is not None):
+        vk.coopmat_status = "ACTIVE"
+    elif icd is not None:
+        vk.coopmat_status = "READY"
+    else:
+        vk.coopmat_status = "OFF"
+
+    return vk
+
+
+def get_systemd_units() -> list[ServiceUnit]:
+    if not shutil.which("systemctl"):
+        return []
+    try:
+        proc = subprocess.run(
+            [
+                "systemctl", "--user", "list-units",
+                "--type=service", "--all", "--no-legend", "--plain",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        )
+        if proc.returncode != 0:
+            return []
+    except (subprocess.SubprocessError, OSError):
+        return []
+
+    units: list[ServiceUnit] = []
+    for raw in proc.stdout.splitlines():
+        parts = raw.split(None, 4)
+        if len(parts) < 4:
+            continue
+        unit_name, load, active, sub = parts[0], parts[1], parts[2], parts[3]
+        desc = parts[4].strip() if len(parts) > 4 else ""
+        lower = unit_name.lower()
+        if not (lower.startswith("sandrune-") or "llama" in lower):
+            continue
+        units.append(ServiceUnit(
+            name=unit_name.removesuffix(".service"),
+            load=load,
+            active=active,
+            sub=sub,
+            description=desc,
+        ))
+
+    def sort_key(u: ServiceUnit) -> tuple[int, str]:
+        rank = 0 if u.sub == "running" else (1 if u.active == "activating" else (2 if u.active == "failed" else 3))
+        return (rank, u.name)
+
+    units.sort(key=sort_key)
+    return units
+
+
+def resolve_model_dirs(explicit_dir: str | None) -> list[Path]:
+    if explicit_dir:
+        p = Path(explicit_dir).expanduser()
+        return [p] if p.is_dir() else []
+
+    candidates: list[Path] = []
+    env_dirs = os.environ.get("SANDRUNE_MODELS_DIR", "").strip()
+    if env_dirs:
+        for item in env_dirs.split(os.pathsep):
+            if item.strip():
+                candidates.append(Path(item.strip()).expanduser())
+
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    data_base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local/share")
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    cache_base = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
+
+    candidates.extend([
+        Path.home() / "models",
+        data_base / "sandrune/models",
+        cache_base / "sandrune/models",
+    ])
+
+    seen: set[Path] = set()
+    existing: list[Path] = []
+    for c in candidates:
+        try:
+            if c.is_dir():
+                rc = c.resolve()
+                if rc not in seen:
+                    seen.add(rc)
+                    existing.append(c)
+        except OSError:
+            continue
+    return existing
+
+
+def scan_models(model_dirs: list[Path], mem: MemInfo) -> list[ModelEntry]:
+    safe_budget = mem.safe_budget_gib
+    exts = {".gguf", ".kloop", ".keng"}
+    seen_real: set[Path] = set()
+    sharded: dict[tuple[Path, str, int], dict] = {}
+    singles: list[tuple[int, Path, str, str]] = []
+
+    for root in model_dirs:
+        try:
+            iterator = root.rglob("*")
+        except OSError:
+            continue
+        for f in iterator:
+            if f.suffix.lower() not in exts:
+                continue
+            if "ggml-vocab" in f.name.lower():
+                continue
+            try:
+                rp = f.resolve(strict=True)
+                st = rp.stat()
+            except OSError:
+                continue
+            if not rp.is_file() or rp in seen_real:
+                continue
+            seen_real.add(rp)
+            m = SHARD_RE.match(f.name)
+            if m:
+                stem, expected = m.group(1), int(m.group(3))
+                key = (rp.parent, stem, expected)
+                rec = sharded.setdefault(key, {"size": 0, "count": 0, "first": f, "stem": stem})
+                rec["size"] += st.st_size
+                rec["count"] += 1
+                if f.name < rec["first"].name:
+                    rec["first"] = f
+            else:
+                singles.append((st.st_size, f, f.name, ""))
+
+    raw_entries = list(singles)
+    for (_, _, expected), rec in sharded.items():
+        inc = " INCOMPLETE" if rec["count"] != expected else ""
+        note = f"[{rec['count']}/{expected} shards{inc}]"
+        raw_entries.append((rec["size"], rec["first"], f"{rec['stem']}.gguf", note))
+
+    raw_entries.sort(key=lambda x: -x[0])
+
+    entries: list[ModelEntry] = []
+    for sz, path, disp, note in raw_entries:
+        gb = sz / (1024.0 ** 3)
+        if path.suffix.lower() in (".kloop", ".keng") or "mmproj" in path.name.lower():
+            tag = "ADDON"
+        elif gb <= safe_budget * 0.80:
+            tag = "FITS_CLEAN"
+        elif gb <= safe_budget * 1.05:
+            tag = "TIGHT_CGROUP"
+        else:
+            tag = "OOM_RISK"
+        entries.append(ModelEntry(
+            path=path,
+            display_name=disp,
+            size_bytes=sz,
+            tag=tag,
+            shards_note=note,
+        ))
+    return entries
+
+
+def collect_snapshot(
+    models_dir: str | None,
+    cached_vulkan: VulkanInfo | None = None,
+) -> Snapshot:
+    mem = get_mem_info()
+    thermal = get_thermal_info()
+    vk = cached_vulkan if cached_vulkan is not None else get_vulkan_info()
+    units = get_systemd_units()
+    dirs = resolve_model_dirs(models_dir)
+    models = scan_models(dirs, mem)
+    return Snapshot(
+        timestamp=time.time(),
+        mem=mem,
+        thermal=thermal,
+        vulkan=vk,
+        units=units,
+        models=models,
+        model_dirs=dirs,
+        sandrune_cli=find_sandrune_cli(),
+    )
+
+
+def run_sandrune_subcmd(cli: Path | None, subcmd: list[str], timeout_s: int = 15) -> str:
+    if cli is None:
+        return (
+            "Sandrune CLI ('sandrune') not found in PATH or ~/.local/bin/sandrune.\n"
+            "Install sandrune or add its directory to PATH to run `sandrune "
+            + " ".join(subcmd)
+            + "`."
+        )
+    try:
+        proc = subprocess.run(
+            [str(cli), *subcmd],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout_s,
+        )
+        out = proc.stdout.strip()
+        err = proc.stderr.strip()
+        if out and err:
+            return f"{out}\n\n--- stderr ---\n{err}"
+        return out or err or f"(exit {proc.returncode}, no output)"
+    except subprocess.TimeoutExpired:
+        return f"Timed out after {timeout_s}s running: sandrune {' '.join(subcmd)}"
+    except OSError as exc:
+        return f"Failed to execute {cli}: {exc}"
+
+
+def progress_bar(ratio: float, width: int) -> str:
+    w = max(4, width)
+    clamped = max(0.0, min(1.0, ratio))
+    filled = int(round(clamped * w))
+    return "█" * filled + "░" * (w - filled)
+
+
+def format_thermal_summary(t: ThermalInfo) -> tuple[str, str, str]:
+    power_src = "AC" if t.ac_online is True else ("BAT" if t.ac_online is False else "n/a")
+    sys_s = f"{t.system_w:.1f}W" if t.system_w is not None else "n/a"
+    hp_s = f"{t.heatpipe_w:.1f}W" if t.heatpipe_w is not None else "n/a"
+    fans_s = ", ".join(f"{r} RPM" for r in t.fan_rpms) if t.fan_rpms else "n/a"
+    return power_src, f"sys {sys_s} | heatpipe {hp_s}", fans_s
+
+
+def compact_path(p: Path) -> str:
+    try:
+        rel = p.relative_to(Path.home())
+        return f"~/{rel}" if str(rel) != "." else "~"
+    except ValueError:
+        return str(p)
+
+
+def render_once(snap: Snapshot, use_color: bool = False) -> str:
+    """Render a clean, non-interactive snapshot (works without a TTY)."""
+    def ansi(code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if use_color else text
+
+    vk = snap.vulkan
+    mem = snap.mem
+    power_src, watts_s, fans_s = format_thermal_summary(snap.thermal)
+
+    coop_badge = f"0x6f:{vk.coopmat_status}"
+    if vk.coopmat_status == "ACTIVE":
+        coop_styled = ansi("32;1", coop_badge)
+    elif vk.coopmat_status == "READY":
+        coop_styled = ansi("33;1", coop_badge)
+    else:
+        coop_styled = ansi("90", coop_badge)
+
+    bw_s = f" (~{vk.peak_bw_gbs:.0f} GB/s)" if vk.peak_bw_gbs else ""
+    used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
+    bar = progress_bar(used_ratio, 24)
+
+    lines: list[str] = []
+    lines.append(
+        f"{ansi('36;1', '◆ SANDRUNE')}  "
+        f"{vk.device}{bw_s}  |  {coop_styled}  |  PWR:{power_src}"
+    )
+    lines.append("─" * 78)
+    drv_line = f"Vulkan   : {vk.driver} (API {vk.api}, subgroup={vk.subgroup_size}, push_desc={'on' if vk.push_descriptor else 'off'})"
+    if vk.error:
+        drv_line += f"  [{vk.error}]"
+    lines.append(drv_line)
+    lines.append(
+        f"UMA Mem  : [{bar}] {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB avail "
+        f"(safe ~{mem.safe_budget_gib:.1f} GiB | swap {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB)"
+    )
+    lines.append(f"macsmc   : {watts_s}  |  fans: {fans_s}")
+
+    lines.append("")
+    lines.append(ansi("36;1", "Services (systemd --user: sandrune-* / llama*)"))
+    if snap.units:
+        for u in snap.units:
+            state = f"{u.active}/{u.sub}"
+            color = "32" if u.sub == "running" else ("31" if u.active == "failed" else "33")
+            desc = f" — {u.description}" if u.description else ""
+            lines.append(f"  {ansi(color, f'{state:16s}')} {u.name}{desc}")
+    else:
+        lines.append("  (no sandrune-* or llama* systemd user units found)")
+
+    lines.append("")
+    dirs_note = ", ".join(compact_path(d) for d in snap.model_dirs) if snap.model_dirs else "none found (checked ~/models, $XDG_DATA_HOME/sandrune/models)"
+    lines.append(ansi("36;1", f"Local Models ({len(snap.models)})") + f"  [{dirs_note}]")
+    if snap.models:
+        for m in snap.models:
+            tag_color = {
+                "FITS_CLEAN": "32",
+                "TIGHT_CGROUP": "33",
+                "OOM_RISK": "31",
+                "ADDON": "35",
+            }.get(m.tag, "37")
+            shard = f" {m.shards_note}" if m.shards_note else ""
+            lines.append(
+                f"  {m.size_gib:6.2f} GiB  {ansi(tag_color, f'{m.tag:12s}')}  {m.display_name}{shard}"
+            )
+    else:
+        lines.append("  (no .gguf / .kloop / .keng models found)")
+
+    lines.append("─" * 78)
+    lines.append("Interactive keys: [j/k/↑↓] select  [a] advise  [d] doctor  [r] refresh  [q] quit")
+    return "\n".join(lines)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Curses TUI renderer
+# ─────────────────────────────────────────────────────────────────────────────
+
+def init_colors() -> None:
+    if not curses.has_colors():
+        return
+    curses.start_color()
+    try:
+        curses.use_default_colors()
+        bg = -1
+    except curses.error:
+        bg = curses.COLOR_BLACK
+
+    curses.init_pair(C_ACCENT, curses.COLOR_CYAN, bg)
+    curses.init_pair(C_OK, curses.COLOR_GREEN, bg)
+    curses.init_pair(C_WARN, curses.COLOR_YELLOW, bg)
+    curses.init_pair(C_ERR, curses.COLOR_RED, bg)
+    curses.init_pair(C_META, curses.COLOR_MAGENTA, bg)
+    curses.init_pair(C_DIM, curses.COLOR_BLUE, bg)
+    curses.init_pair(C_SELECT, curses.COLOR_BLACK, curses.COLOR_CYAN)
+
+
+def safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -> None:
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x >= w:
+        return
+    avail = w - x - (1 if y == h - 1 else 0)
+    if avail <= 0:
+        return
+    clipped = text[:avail]
+    try:
+        win.addstr(y, x, clipped, attr)
+    except curses.error:
+        pass
+
+
+def draw_box(
+    win: curses.window,
+    y: int,
+    x: int,
+    h: int,
+    w: int,
+    title: str = "",
+    border_attr: int = 0,
+    title_attr: int = 0,
+) -> None:
+    max_h, max_w = win.getmaxyx()
+    if h < 2 or w < 4 or y >= max_h or x >= max_w:
+        return
+    w = min(w, max_w - x)
+    h = min(h, max_h - y)
+    if h < 2 or w < 4:
+        return
+
+    top = "╭" + "─" * (w - 2) + "╮"
+    bot = "╰" + "─" * (w - 2) + "╯"
+    safe_addstr(win, y, x, top, border_attr)
+    safe_addstr(win, y + h - 1, x, bot, border_attr)
+    for row in range(y + 1, y + h - 1):
+        safe_addstr(win, row, x, "│", border_attr)
+        safe_addstr(win, row, x + w - 1, "│", border_attr)
+    if title:
+        t = f" {title} "
+        if len(t) < w - 4:
+            safe_addstr(win, y, x + 2, t, title_attr or border_attr)
+
+
+def tag_attr(tag: str) -> int:
+    if tag == "FITS_CLEAN":
+        return curses.color_pair(C_OK) | curses.A_BOLD
+    if tag == "TIGHT_CGROUP":
+        return curses.color_pair(C_WARN) | curses.A_BOLD
+    if tag == "OOM_RISK":
+        return curses.color_pair(C_ERR) | curses.A_BOLD
+    if tag == "ADDON":
+        return curses.color_pair(C_META)
+    return curses.A_NORMAL
+
+
+def draw_popup(stdscr: curses.window, title: str, body: str, scroll: int) -> int:
+    h, w = stdscr.getmaxyx()
+    pw = max(30, min(w - 4, 96))
+    ph = max(10, min(h - 4, 28))
+    py = max(1, (h - ph) // 2)
+    px = max(1, (w - pw) // 2)
+
+    inner_w = pw - 4
+    inner_h = ph - 3
+
+    wrapped: list[str] = []
+    for raw in body.splitlines() or [""]:
+        if len(raw) <= inner_w:
+            wrapped.append(raw)
+        else:
+            pos = 0
+            while pos < len(raw):
+                wrapped.append(raw[pos:pos + inner_w])
+                pos += inner_w
+
+    max_scroll = max(0, len(wrapped) - inner_h)
+    scroll = max(0, min(scroll, max_scroll))
+
+    # Clear background area inside popup
+    for r in range(py, py + ph):
+        safe_addstr(stdscr, r, px, " " * pw, curses.A_NORMAL)
+
+    draw_box(
+        stdscr,
+        py,
+        px,
+        ph,
+        pw,
+        title=title,
+        border_attr=curses.color_pair(C_ACCENT) | curses.A_BOLD,
+        title_attr=curses.color_pair(C_ACCENT) | curses.A_BOLD,
+    )
+
+    visible = wrapped[scroll:scroll + inner_h]
+    for idx, line in enumerate(visible):
+        safe_addstr(stdscr, py + 1 + idx, px + 2, line, curses.A_NORMAL)
+
+    footer = f" [j/k] scroll ({scroll + 1}-{min(len(wrapped), scroll + inner_h)}/{len(wrapped)})  [Esc/q] close "
+    safe_addstr(
+        stdscr,
+        py + ph - 1,
+        px + max(2, pw - len(footer) - 2),
+        footer[: max(0, pw - 4)],
+        curses.color_pair(C_DIM),
+    )
+    return scroll
+
+
+def draw_dashboard(
+    stdscr: curses.window,
+    snap: Snapshot,
+    selected: int,
+    list_offset: int,
+    status_msg: str,
+) -> int:
+    stdscr.erase()
+    h, w = stdscr.getmaxyx()
+    if h < 14 or w < 52:
+        safe_addstr(stdscr, 0, 0, "◆ SANDRUNE — terminal too small (need >= 52x14)", curses.color_pair(C_WARN))
+        safe_addstr(stdscr, 1, 0, f"Current: {w}x{h}  |  Press 'q' to quit", curses.A_DIM)
+        stdscr.refresh()
+        return list_offset
+
+    accent = curses.color_pair(C_ACCENT)
+    accent_b = accent | curses.A_BOLD
+    vk = snap.vulkan
+    mem = snap.mem
+    power_src, watts_s, fans_s = format_thermal_summary(snap.thermal)
+
+    # ── Top Header Bar ───────────────────────────────────────────────────────
+    bw_s = f" (~{vk.peak_bw_gbs:.0f} GB/s)" if vk.peak_bw_gbs else ""
+    title_left = f" ◆ SANDRUNE  {vk.device}{bw_s} "
+    safe_addstr(stdscr, 0, 0, title_left, accent_b)
+
+    coop_label = f" 0x6f {vk.coopmat_status} "
+    coop_attr = (
+        curses.color_pair(C_OK) | curses.A_BOLD
+        if vk.coopmat_status == "ACTIVE"
+        else (curses.color_pair(C_WARN) | curses.A_BOLD if vk.coopmat_status == "READY" else curses.A_DIM)
+    )
+    pwr_label = f" {power_src} "
+    pwr_attr = curses.color_pair(C_OK) if power_src == "AC" else curses.color_pair(C_WARN)
+
+    right_x = max(len(title_left) + 1, w - len(coop_label) - len(pwr_label) - 1)
+    safe_addstr(stdscr, 0, right_x, coop_label, coop_attr)
+    safe_addstr(stdscr, 0, right_x + len(coop_label), pwr_label, pwr_attr)
+
+    # ── Row 1..5: UMA Memory & Power/Thermals Cards ──────────────────────────
+    card_y = 1
+    card_h = 5
+    left_w = max(26, (w * 56) // 100)
+    right_w = w - left_w
+
+    # Left Card: UMA Memory + Vulkan driver
+    draw_box(stdscr, card_y, 0, card_h, left_w, title="UMA Memory & Vulkan", border_attr=accent, title_attr=accent_b)
+    used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
+    bar_w = max(8, left_w - 30)
+    bar = progress_bar(used_ratio, bar_w)
+    mem_attr = (
+        curses.color_pair(C_ERR) | curses.A_BOLD
+        if mem.available_gib < 2.0
+        else (curses.color_pair(C_WARN) if mem.available_gib < 4.0 else curses.color_pair(C_OK))
+    )
+    safe_addstr(stdscr, card_y + 1, 2, f"[{bar}] ", mem_attr)
+    safe_addstr(
+        stdscr,
+        card_y + 1,
+        2 + len(bar) + 3,
+        f"{mem.available_gib:4.1f}/{mem.total_gib:4.1f} GiB free",
+        curses.A_BOLD,
+    )
+    safe_addstr(
+        stdscr,
+        card_y + 2,
+        2,
+        f"Safe budget: ~{mem.safe_budget_gib:.1f} GiB  |  Swap: {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB",
+        curses.A_NORMAL,
+    )
+    drv_info = f"{vk.driver} (VK {vk.api}, sg={vk.subgroup_size})" if not vk.error else vk.error
+    safe_addstr(stdscr, card_y + 3, 2, f"Driver: {drv_info}", curses.A_DIM)
+
+    # Right Card: macsmc_hwmon Power & Fans
+    draw_box(stdscr, card_y, left_w, card_h, right_w, title="macsmc_hwmon", border_attr=accent, title_attr=accent_b)
+    safe_addstr(stdscr, card_y + 1, left_w + 2, f"Power : {watts_s}", curses.A_NORMAL)
+    safe_addstr(stdscr, card_y + 2, left_w + 2, f"Fans  : {fans_s}", curses.A_NORMAL)
+    push_s = "push_desc" if vk.push_descriptor else "std_desc"
+    safe_addstr(
+        stdscr,
+        card_y + 3,
+        left_w + 2,
+        f"Levers: 0x6f={vk.coopmat_status.lower()} | {push_s}",
+        curses.A_DIM,
+    )
+
+    # ── Services Panel ───────────────────────────────────────────────────────
+    svc_y = card_y + card_h
+    svc_rows = min(max(1, len(snap.units)), 3)
+    svc_h = svc_rows + 2
+    draw_box(
+        stdscr,
+        svc_y,
+        0,
+        svc_h,
+        w,
+        title=f"Systemd Units ({len(snap.units)})",
+        border_attr=accent,
+        title_attr=accent_b,
+    )
+    if snap.units:
+        for i, u in enumerate(snap.units[:svc_rows]):
+            st = f"{u.active}/{u.sub}"
+            st_attr = (
+                curses.color_pair(C_OK) | curses.A_BOLD
+                if u.sub == "running"
+                else (curses.color_pair(C_ERR) if u.active == "failed" else curses.color_pair(C_WARN))
+            )
+            safe_addstr(stdscr, svc_y + 1 + i, 2, f"● {st:15s}", st_attr)
+            desc = f" — {u.description}" if u.description else ""
+            safe_addstr(stdscr, svc_y + 1 + i, 20, f"{u.name}{desc}", curses.A_NORMAL)
+    else:
+        safe_addstr(stdscr, svc_y + 1, 2, "No active sandrune-* or llama* user units (idle)", curses.A_DIM)
+
+    # ── Model Inventory Table ────────────────────────────────────────────────
+    mod_y = svc_y + svc_h
+    mod_h = max(4, h - mod_y - 1)
+    dirs_str = ", ".join(compact_path(d) for d in snap.model_dirs) if snap.model_dirs else "no model dirs"
+    mod_title = f"Local Models ({len(snap.models)}) — {dirs_str}"
+    if len(mod_title) > w - 6:
+        mod_title = f"Local Models ({len(snap.models)})"
+    draw_box(stdscr, mod_y, 0, mod_h, w, title=mod_title, border_attr=accent, title_attr=accent_b)
+
+    # Column header
+    safe_addstr(stdscr, mod_y + 1, 2, f"{'SIZE':>9s}  {'UMA FIT':<12s}  MODEL", curses.A_BOLD | curses.A_DIM)
+    body_y = mod_y + 2
+    visible_rows = max(1, mod_h - 3)
+
+    if snap.models:
+        if selected < list_offset:
+            list_offset = selected
+        elif selected >= list_offset + visible_rows:
+            list_offset = selected - visible_rows + 1
+        list_offset = max(0, min(list_offset, max(0, len(snap.models) - visible_rows)))
+
+        for row_idx in range(visible_rows):
+            idx = list_offset + row_idx
+            if idx >= len(snap.models):
+                break
+            m = snap.models[idx]
+            y_pos = body_y + row_idx
+            is_sel = idx == selected
+            shard = f" {m.shards_note}" if m.shards_note else ""
+            size_col = f"{m.size_gib:6.2f} GiB"
+            tag_col = f"{m.tag:<12s}"
+            name_col = f"{m.display_name}{shard}"
+            if is_sel:
+                row_text = f"▸ {size_col}  {tag_col}  {name_col}"
+                padded = row_text.ljust(max(0, w - 3))[: max(0, w - 3)]
+                safe_addstr(stdscr, y_pos, 1, padded, curses.color_pair(C_SELECT) | curses.A_BOLD)
+            else:
+                safe_addstr(stdscr, y_pos, 2, f" {size_col}  ", curses.A_NORMAL)
+                safe_addstr(stdscr, y_pos, 15, tag_col, tag_attr(m.tag))
+                safe_addstr(stdscr, y_pos, 29, name_col, curses.A_NORMAL)
+    else:
+        safe_addstr(
+            stdscr,
+            body_y,
+            2,
+            "No .gguf / .kloop / .keng files found (set SANDRUNE_MODELS_DIR or --models-dir)",
+            curses.A_DIM,
+        )
+
+    # ── Bottom Keybind / Status Bar ──────────────────────────────────────────
+    keys_bar = " [j/k/↑↓] select  [a] advise  [d] doctor  [r] refresh  [q] quit"
+    safe_addstr(stdscr, h - 1, 0, keys_bar, accent)
+    if status_msg:
+        msg = f" {status_msg} "
+        sx = max(len(keys_bar) + 1, w - len(msg) - 1)
+        safe_addstr(stdscr, h - 1, sx, msg, curses.color_pair(C_WARN))
+
+    return list_offset
+
+
+def run_tui(stdscr: curses.window, models_dir: str | None, interval: float) -> None:
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    stdscr.keypad(True)
+    stdscr.timeout(250)
+    init_colors()
+
+    snap = collect_snapshot(models_dir, cached_vulkan=None)
+    last_refresh = time.monotonic()
+    selected = 0
+    list_offset = 0
+    status_msg = ""
+
+    popup_title: str | None = None
+    popup_body: str = ""
+    popup_scroll: int = 0
+
+    while True:
+        now = time.monotonic()
+        if popup_title is None and (now - last_refresh) >= interval:
+            snap = collect_snapshot(models_dir, cached_vulkan=snap.vulkan)
+            last_refresh = now
+            if snap.models:
+                selected = min(selected, len(snap.models) - 1)
+            else:
+                selected = 0
+
+        list_offset = draw_dashboard(stdscr, snap, selected, list_offset, status_msg)
+        if popup_title is not None:
+            popup_scroll = draw_popup(stdscr, popup_title, popup_body, popup_scroll)
+        stdscr.refresh()
+
+        ch = stdscr.getch()
+        if ch == -1:
+            continue
+        if ch == curses.KEY_RESIZE:
+            continue
+
+        # Modal popup controls
+        if popup_title is not None:
+            if ch in (27, ord("q"), ord("Q"), 10, 13, ord(" ")):
+                popup_title = None
+                popup_body = ""
+                popup_scroll = 0
+            elif ch in (ord("j"), curses.KEY_DOWN):
+                popup_scroll += 1
+            elif ch in (ord("k"), curses.KEY_UP):
+                popup_scroll = max(0, popup_scroll - 1)
+            elif ch == curses.KEY_NPAGE:
+                popup_scroll += 10
+            elif ch == curses.KEY_PPAGE:
+                popup_scroll = max(0, popup_scroll - 10)
+            continue
+
+        # Main view controls
+        status_msg = ""
+        if ch in (ord("q"), ord("Q"), 27):
+            return
+        elif ch in (ord("j"), curses.KEY_DOWN):
+            if snap.models:
+                selected = min(len(snap.models) - 1, selected + 1)
+        elif ch in (ord("k"), curses.KEY_UP):
+            if snap.models:
+                selected = max(0, selected - 1)
+        elif ch == ord("g"):
+            selected = 0
+        elif ch == ord("G"):
+            if snap.models:
+                selected = len(snap.models) - 1
+        elif ch in (ord("r"), ord("R")):
+            status_msg = "refreshing..."
+            draw_dashboard(stdscr, snap, selected, list_offset, status_msg)
+            stdscr.refresh()
+            snap = collect_snapshot(models_dir, cached_vulkan=None)
+            last_refresh = time.monotonic()
+            selected = min(selected, max(0, len(snap.models) - 1))
+            status_msg = "refreshed"
+        elif ch in (ord("a"), ord("A")):
+            if not snap.models:
+                status_msg = "no model selected"
+            else:
+                model = snap.models[selected]
+                status_msg = f"running sandrune advise {model.display_name}..."
+                draw_dashboard(stdscr, snap, selected, list_offset, status_msg)
+                stdscr.refresh()
+                popup_title = f"sandrune advise — {model.display_name}"
+                popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["advise", str(model.path)])
+                popup_scroll = 0
+                status_msg = ""
+        elif ch in (ord("d"), ord("D")):
+            status_msg = "running sandrune doctor..."
+            draw_dashboard(stdscr, snap, selected, list_offset, status_msg)
+            stdscr.refresh()
+            popup_title = "sandrune doctor"
+            popup_body = run_sandrune_subcmd(snap.sandrune_cli, ["doctor"])
+            popup_scroll = 0
+            status_msg = ""
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        prog="sandrune-tui",
+        description="Omarchy-native terminal UI for Sandrune (Apple Silicon Linux local AI stack)",
+    )
+    ap.add_argument(
+        "--once",
+        action="store_true",
+        help="Print a single non-interactive snapshot and exit (headless/CI-safe)",
+    )
+    ap.add_argument(
+        "--models-dir",
+        default=None,
+        help="Override local model inventory directory (default: $SANDRUNE_MODELS_DIR, ~/models, $XDG_DATA_HOME/sandrune/models)",
+    )
+    ap.add_argument(
+        "--interval",
+        type=float,
+        default=3.0,
+        help="Auto-refresh interval in seconds for interactive mode (default: 3.0)",
+    )
+    ap.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI color escapes in --once output",
+    )
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.interval <= 0:
+        print("ERROR: --interval must be > 0", file=sys.stderr)
+        return 2
+
+    if args.once or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        snap = collect_snapshot(args.models_dir, cached_vulkan=None)
+        use_color = (not args.no_color) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+        print(render_once(snap, use_color=use_color))
+        return 0
+
+    try:
+        curses.wrapper(run_tui, args.models_dir, args.interval)
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

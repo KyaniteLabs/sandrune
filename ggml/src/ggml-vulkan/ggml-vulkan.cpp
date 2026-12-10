@@ -5583,8 +5583,8 @@ vk_device ggml_vk_get_device(size_t idx) {
             device_extensions.push_back("VK_EXT_device_fault");
         }
         {
-            const bool disable_push = getenv("SPINEL_DISABLE_PUSH_DESCRIPTORS") && atoi(getenv("SPINEL_DISABLE_PUSH_DESCRIPTORS")) != 0;
-            const bool force_push   = getenv("SPINEL_PUSH_DESCRIPTORS") && atoi(getenv("SPINEL_PUSH_DESCRIPTORS")) != 0;
+            const bool disable_push = getenv("SANDRUNE_DISABLE_PUSH_DESCRIPTORS") && atoi(getenv("SANDRUNE_DISABLE_PUSH_DESCRIPTORS")) != 0;
+            const bool force_push   = getenv("SANDRUNE_PUSH_DESCRIPTORS") && atoi(getenv("SANDRUNE_PUSH_DESCRIPTORS")) != 0;
             device->push_descriptor = device->push_descriptor && !disable_push &&
                                       push_desc_props.maxPushDescriptors >= NUM_DESCRIPTOR_BINDINGS &&
                                       (ggml_vk_is_honeykrisp(device->driver_id) || force_push);
@@ -5971,17 +5971,17 @@ vk_device ggml_vk_get_device(size_t idx) {
             }
         }
         {
-            const bool disable_pc = getenv("SPINEL_DISABLE_PIPELINE_CACHE") && atoi(getenv("SPINEL_DISABLE_PIPELINE_CACHE")) != 0;
+            const bool disable_pc = getenv("SANDRUNE_DISABLE_PIPELINE_CACHE") && atoi(getenv("SANDRUNE_DISABLE_PIPELINE_CACHE")) != 0;
             if (!disable_pc) {
                 std::string cache_path;
-                if (const char * env_path = getenv("SPINEL_PIPELINE_CACHE"); env_path && env_path[0] != 0) {
+                if (const char * env_path = getenv("SANDRUNE_PIPELINE_CACHE"); env_path && env_path[0] != 0) {
                     cache_path = env_path;
                 } else {
                     std::string base_dir;
                     if (const char * xdg = getenv("XDG_CACHE_HOME"); xdg && xdg[0] != 0) {
-                        base_dir = std::string(xdg) + "/spinel";
+                        base_dir = std::string(xdg) + "/sandrune";
                     } else if (const char * home = getenv("HOME"); home && home[0] != 0) {
-                        base_dir = std::string(home) + "/.cache/spinel";
+                        base_dir = std::string(home) + "/.cache/sandrune";
                     }
                     if (!base_dir.empty()) {
                         char uuid_hex[33] = {0};
@@ -6551,17 +6551,17 @@ void ggml_vk_instance_init() {
         vk_instance.pfn_vkCmdInsertDebugUtilsLabelEXT = (PFN_vkCmdInsertDebugUtilsLabelEXT) vkGetInstanceProcAddr(vk_instance.instance, "vkCmdInsertDebugUtilsLabelEXT");
     }
 
-    const bool spinel_prof = getenv("SPINEL_PROF") != nullptr && atoi(getenv("SPINEL_PROF")) != 0;
-    vk_perf_logger_enabled = getenv("GGML_VK_PERF_LOGGER") != nullptr || spinel_prof;
-    vk_perf_logger_concurrent = getenv("GGML_VK_PERF_LOGGER_CONCURRENT") != nullptr || spinel_prof;
+    const bool sandrune_prof = getenv("SANDRUNE_PROF") != nullptr && atoi(getenv("SANDRUNE_PROF")) != 0;
+    vk_perf_logger_enabled = getenv("GGML_VK_PERF_LOGGER") != nullptr || sandrune_prof;
+    vk_perf_logger_concurrent = getenv("GGML_VK_PERF_LOGGER_CONCURRENT") != nullptr || sandrune_prof;
     vk_enable_sync_logger = getenv("GGML_VK_SYNC_LOGGER") != nullptr;
     vk_memory_logger_enabled = getenv("GGML_VK_MEMORY_LOGGER") != nullptr;
     vk_instance.allreduce_disabled = getenv("GGML_VK_DISABLE_ALLREDUCE") != nullptr;
     const char* GGML_VK_PIPELINE_STATS = getenv("GGML_VK_PIPELINE_STATS");
     if (GGML_VK_PIPELINE_STATS != nullptr) {
         vk_pipeline_stats_filter = GGML_VK_PIPELINE_STATS;
-    } else if (spinel_prof) {
-        const char * spf = getenv("SPINEL_PROF_FILTER");
+    } else if (sandrune_prof) {
+        const char * spf = getenv("SANDRUNE_PROF_FILTER");
         vk_pipeline_stats_filter = (spf && spf[0] != 0) ? spf : "mul_mat";
     }
     const char* GGML_VK_PERF_LOGGER_FREQUENCY = getenv("GGML_VK_PERF_LOGGER_FREQUENCY");
@@ -9201,7 +9201,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                                   y_decode_vector_staging || y_needs_k_padding);
     const bool qy_needs_dequant = y_needs_reformat;
 
-    // Spinel MoE tile-waste fix: select MUL_MAT_ID tile using avg tokens/expert (tpe),
+    // Sandrune MoE tile-waste fix: select MUL_MAT_ID tile using avg tokens/expert (tpe),
     // not raw total tokens nei1 (avoids picking bn=64/128 tiles when each expert only has ~8 tokens).
     static const bool disable_moe_tpe_tile = getenv("GGML_VK_DISABLE_AGX_TUNING") && atoi(getenv("GGML_VK_DISABLE_AGX_TUNING")) != 0;
     const uint32_t tile_n_eff = (!disable_moe_tpe_tile && n_as > 0 && ggml_vk_is_honeykrisp(ctx->device->driver_id))

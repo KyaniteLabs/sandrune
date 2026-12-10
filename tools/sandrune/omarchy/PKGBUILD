@@ -1,0 +1,102 @@
+# Maintainer: KyaniteLabs <maintainers@kyanitelabs.org>
+pkgname=sandrune-git
+pkgver=0.4.0.r0.g0000000
+pkgrel=1
+pkgdesc='Apple Silicon Linux local AI stack (Honeykrisp Vulkan, AGX 0x6f, CLI, TUI & Omarchy integration)'
+arch=('aarch64')
+url='https://github.com/KyaniteLabs/sandrune'
+license=('MIT')
+depends=(
+  'glibc'
+  'gcc-libs'
+  'openssl'
+  'python'
+  'mesa'
+  'vulkan-asahi'
+  'vulkan-icd-loader'
+  'vulkan-tools'
+  'systemd-libs'
+)
+makedepends=(
+  'git'
+  'cmake'
+  'ninja'
+  'glslang'
+  'shaderc'
+  'vulkan-headers'
+)
+optdepends=(
+  'waybar: live Sandrune status HUD module'
+  'hyprland: floating sandrune-tui windowrule and Super+Shift+I binding'
+  'xdg-terminal-exec: default Omarchy terminal launcher for sandrune-tui'
+)
+provides=('sandrune')
+conflicts=('sandrune')
+source=("${pkgname}::git+https://github.com/KyaniteLabs/sandrune.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "${srcdir}/${pkgname}"
+  if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+    git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    printf '0.4.0.r%s.g%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+
+build() {
+  cd "${srcdir}/${pkgname}"
+
+  # Build Sandrune Vulkan-accelerated llama.cpp runtime for Apple Silicon (Honeykrisp / AGX)
+  cmake -S . -B build-sandrune -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/opt/sandrune \
+    -DCMAKE_INSTALL_RPATH='$ORIGIN/../lib' \
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+    -DGGML_VULKAN=ON \
+    -DGGML_NATIVE=OFF \
+    -DBUILD_SHARED_LIBS=ON \
+    -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DLLAMA_BUILD_SERVER=ON
+
+  cmake --build build-sandrune --target llama-server llama-bench llama-cli llama-mtmd-cli
+}
+
+package() {
+  cd "${srcdir}/${pkgname}"
+
+  # Runtime binaries & versioned shared libraries (preserving .so.0 symlinks)
+  install -dm755 "${pkgdir}/opt/sandrune/bin" "${pkgdir}/opt/sandrune/lib"
+  install -Dm755 build-sandrune/bin/llama-server   "${pkgdir}/opt/sandrune/bin/llama-server"
+  install -Dm755 build-sandrune/bin/llama-bench    "${pkgdir}/opt/sandrune/bin/llama-bench"
+  install -Dm755 build-sandrune/bin/llama-cli      "${pkgdir}/opt/sandrune/bin/llama-cli"
+  install -Dm755 build-sandrune/bin/llama-mtmd-cli "${pkgdir}/opt/sandrune/bin/llama-mtmd-cli"
+  cp -a build-sandrune/bin/lib*.so* "${pkgdir}/opt/sandrune/lib/"
+
+  # Sandrune control plane CLI + zero-dep curses TUI
+  install -Dm755 tools/sandrune/sandrune     "${pkgdir}/usr/bin/sandrune"
+  install -Dm755 tools/sandrune/sandrune-tui "${pkgdir}/usr/bin/sandrune-tui"
+
+  # Omarchy Waybar & Hyprland drop-in configs
+  install -Dm644 tools/sandrune/omarchy/waybar-sandrune.jsonc  "${pkgdir}/usr/share/sandrune/omarchy/waybar-sandrune.jsonc"
+  install -Dm644 tools/sandrune/omarchy/waybar-sandrune.css    "${pkgdir}/usr/share/sandrune/omarchy/waybar-sandrune.css"
+  install -Dm644 tools/sandrune/omarchy/hyprland-sandrune.conf "${pkgdir}/usr/share/sandrune/omarchy/hyprland-sandrune.conf"
+
+  # Declarative quant / MoE-width / loop-depth recipes
+  install -dm755 "${pkgdir}/usr/share/sandrune/recipes"
+  install -Dm644 tools/sandrune/recipes/README.md                "${pkgdir}/usr/share/sandrune/recipes/README.md"
+  install -Dm644 tools/sandrune/recipes/16gb-mac-coding-moe.toml "${pkgdir}/usr/share/sandrune/recipes/16gb-mac-coding-moe.toml"
+  install -Dm644 tools/sandrune/recipes/16gb-mac-1bit-27b.toml   "${pkgdir}/usr/share/sandrune/recipes/16gb-mac-1bit-27b.toml"
+  install -Dm644 tools/sandrune/recipes/16gb-mac-longctx-64k.toml "${pkgdir}/usr/share/sandrune/recipes/16gb-mac-longctx-64k.toml"
+
+  # Official Sandrune desktop icons (hicolor theme)
+  install -Dm644 assets/branding/sandrune-512.png "${pkgdir}/usr/share/icons/hicolor/512x512/apps/sandrune.png"
+  install -Dm644 assets/branding/sandrune-128.png "${pkgdir}/usr/share/icons/hicolor/128x128/apps/sandrune.png"
+  install -Dm644 assets/branding/sandrune-32.png  "${pkgdir}/usr/share/icons/hicolor/32x32/apps/sandrune.png"
+
+  # License
+  if [[ -f LICENSE ]]; then
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  fi
+}

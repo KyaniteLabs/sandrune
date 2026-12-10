@@ -2056,10 +2056,10 @@ bool llama_model_loader::load_all_data(
             }
         }
 #if defined(__linux__)
-        // Spinel Zero-Bounce UMA: drop duplicate Linux page-cache copy of GPU-uploaded GGUF
+        // Sandrune Zero-Bounce UMA: drop duplicate Linux page-cache copy of GPU-uploaded GGUF
         // across BOTH mmap and read() paths so 15-16 GiB Apple Silicon Macs never hold 2x RAM.
         {
-            static const bool disable_fadvise = getenv("SPINEL_DISABLE_UMA_FADVISE") && atoi(getenv("SPINEL_DISABLE_UMA_FADVISE")) != 0;
+            static const bool disable_fadvise = getenv("SANDRUNE_DISABLE_UMA_FADVISE") && atoi(getenv("SANDRUNE_DISABLE_UMA_FADVISE")) != 0;
             bool has_gpu_buf = false;
             for (auto * b : bufs) {
                 if (b && !ggml_backend_buffer_is_host(b)) {
