@@ -2,21 +2,22 @@
   <img src="assets/sandrune-hero.png" alt="Sandrune by KyaniteLabs — Fast Local AI on Apple Silicon Linux" width="100%" />
 </p>
 
-**Run a 27B 1-bit model at 14 tok/s on a 16 GB M1 Pro MacBook under Linux (6.17 on stock Vulkan).**
+**Run a 27B 1-bit model at 15.5 tok/s on a 16 GB M1 Pro MacBook under Linux (4.10 on stock Vulkan — 3.79x faster, no Mesa patch needed).**
 
-Sandrune (`KyaniteLabs/sandrune`, MIT) is a `llama.cpp` Vulkan build and Omarchy/Asahi Linux control plane tuned for Apple Silicon (`M1`–`M4`) on Mesa Honeykrisp, paired with an optional separate-prefix Mesa `VK_KHR_cooperative_matrix` (`0x6f`) patch.
+Sandrune (`KyaniteLabs/sandrune`, MIT) is a `llama.cpp` Vulkan build and Omarchy/Asahi Linux control plane tuned for Apple Silicon (`M1`–`M4`) on Mesa Honeykrisp, paired with an optional separate-prefix Mesa `VK_KHR_cooperative_matrix` (`0x6f`) patch for dense prefill.
 
 ```bash
 git clone https://github.com/KyaniteLabs/sandrune.git && cd sandrune
 cmake -B build-sandrune -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON && cmake --build build-sandrune -j "$(nproc)"
-./tools/sandrune/sandrune bench --coopmat --compare-stock ~/models/Bonsai-27B-Q1_0.gguf
+./tools/sandrune/sandrune bench --compare-stock ~/models/Bonsai-27B-Q1_0.gguf
 ```
 
-### Headline Results (Apple M1 Pro `G13S C0`, `15.3 GiB` UMA, Asahi / Omarchy Linux)
+### Headline Results (Apple MacBook Pro 14" M1 Pro `G13S C0`, `15.3 GiB` UMA, Asahi / Omarchy Linux)
 
 | Workload | Stock Honeykrisp (`Mesa 26.3.1`) | Sandrune (`Vulkan0`) | Speedup / Delta |
 | :--- | ---: | ---: | :--- |
-| **1-Bit `Bonsai-27B-Q1_0` (`tg64`)** | `6.17 t/s` | **`14.35 t/s`** | **`2.33x`** (Zero-`pcw` popcount + `144 B` SB8) |
+| **1-Bit `Bonsai-27B-Q1_0` (`tg64`, `-r 3`)** | `4.10 ± 0.02 t/s` | **`15.53 ± 0.03 t/s`** (`15.83` w/ `--coopmat`) | **`3.79x`** (`3.86x` w/ `Mesa 27.0-dev`, Zero-`pcw` popcount + `144 B` SB8) |
+| **1-Bit `Bonsai-27B-Q1_0` (`pp16` / `pp512`, `-r 3`)** | `5.63` / `24.95 t/s` | **`33.27`** / **`50.52 t/s`** | **`5.91x`** (`pp16`) / **`2.02x`** (`pp512`) |
 | **1-Bit `Q1_0` Matvec (`4096×1×14336`)** | `667.32 us` (`176.0 GFLOPS`) | **`116.14–127.72 us`** (`0.92–1.01 TFLOPS`) | **`5.22x` (`B=8`) – `5.75x` (`B=4`)** |
 | **Dense Prefill (`--coopmat`, `-fa 1` `pp512`)** | `307.95` / `1,272.2 t/s` | **`485.46`** / **`2,287.7 t/s`** | **`+57.6%`** (`LFM3-Omni-2B`) / **`+79.8%`** (`embeddinggemma-2`) |
 | **MoE `MUL_MAT_ID` (`q4_K`, `32×8` / `128×128`)** | `2,964.6 us` / `23.79 ms` | **`863.7 us`** / **`12.62 ms`** | **`3.43x`** / **`1.88x`** (`566.1 GFLOPS` @ `n=512`) |
@@ -29,7 +30,7 @@ cmake -B build-sandrune -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DB
 On macOS, local AI tools like `llama.cpp` use Apple's Metal GPU and matrix hardware out of the box. On Asahi and Omarchy Linux, Apple GPUs run on Vulkan instead — leaving Apple's `0x6f` matrix units unused by default, running 1-bit and Mixture-of-Experts models slowly, and double-loading large model files into Linux's page cache until a 16 GB MacBook hits zram or OOM.
 
 **Sandrune fixes those three bottlenecks on top of `llama.cpp`:**
-- **Faster on Apple Silicon GPUs:** Tuned Vulkan compute kernels give **5.22x–5.75x** faster 1-bit (`Q1_0`) matvec (**2.33x** end-to-end decode on `Bonsai-27B`) and **1.88x–3.43x** faster MoE `MUL_MAT_ID`, plus an optional separate-prefix Mesa `27.0-dev` patch (`--coopmat`) driving Apple's `0x6f` hardware matrix units (**+46% to +80%** faster prefill) without modifying `/usr`.
+- **Faster on Apple Silicon GPUs:** Tuned Vulkan compute kernels give **5.22x–5.75x** faster 1-bit (`Q1_0`) matvec (**3.79x** end-to-end `tg64` decode on `Bonsai-27B`: `4.10 -> 15.53 t/s` on stock `Mesa 26.3.1`) and **1.88x–3.43x** faster MoE `MUL_MAT_ID`, plus an optional separate-prefix Mesa `27.0-dev` patch (`--coopmat`) driving Apple's `0x6f` hardware matrix units (**+46% to +80%** faster dense prefill) without modifying `/usr`.
 - **No duplicate RAM bloat on 16 GB Macs:** Streams weights directly into GPU-accessible buffers (`--load-mode dio` + `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()`) and leaves `0` duplicate pages pinned in Linux page cache.
 - **Built for Omarchy & desktop Linux:** Ships the `sandrune` CLI, a zero-dependency `curses` dashboard (`sandrune-tui`), a Waybar status widget, AUR `PKGBUILD`, and AC/battery `systemd --user` service presets with per-unit memory caps.
 - **How it compares to macOS Metal:** We have not yet run a same-machine macOS Metal head-to-head `llama-bench` comparison, so we make no direct speed claim against Metal. On 16 GB machines, Linux avoids macOS's default 75% wired-RAM cap and desktop daemon overhead; closing the remaining dense-decode (`66.3%` -> `75%+` DRAM bus) and `0x6f` prefill (`1.45` -> `2.0+ TFLOPS`) headroom is our explicit `v0.5` target.
@@ -107,13 +108,17 @@ Every rejected optimization we benchmarked on real Apple M1 Pro silicon is docum
 | **`q4_K`** (`nr=1, mult=4`) | `402.25 us` (`292.0 GFLOPS`) | **`398.76 us` (`294.5 GFLOPS`)** | Fixed `-10.3%` regression |
 | **`q6_K`** | `438.17 us` (`268.0 GFLOPS`) | **`431.62 us` (`272.1 GFLOPS`)** | **`+1.5%`** (`111.7 GB/s`, `66.3%` bus) |
 
-#### End-to-End 1-Bit Model Decode (`Bonsai-27B-Q1_0`)
+#### End-to-End 1-Bit Model Decode & Prefill (`Bonsai-27B-Q1_0`, `3.53 GiB`, `26.90 B`)
 
-| Workload | Stock | Sandrune `Q1_0` Popcount + SB8 | Speedup |
-| :--- | ---: | ---: | ---: |
-| `Bonsai-27B-Q1_0` (`tg64`, `llama-bench -ngl 99 -fa 1 -r 2`) | `6.17 t/s` | **`14.35 t/s`** | **`2.33x`** |
+Measured on `Apple MacBook Pro (14-inch, M1 Pro, 2021)` (`Apple M1 Pro (G13S C0)`, `Linux 7.2.12-3-1-ARCH`, `llama-bench -ngl 99 -fa 1 -p 16,512 -n 64 -r 3`):
 
-*(Note: `Q1_0` `tg64` is memory-bandwidth + `bitCount()` matvec bound; it runs identically with or without `--coopmat` on stock `Mesa 26.3.1`.)*
+| Workload | Stock (`--compare-stock`, `Mesa 26.3.1`) | Sandrune Default (`Mesa 26.3.1`) | Sandrune `--coopmat` (`Mesa 27.0-dev`) | Speedup vs Stock |
+| :--- | ---: | ---: | ---: | ---: |
+| `Bonsai-27B-Q1_0` (`tg64`) | `4.10 ± 0.02 t/s` | **`15.53 ± 0.03 t/s`** | **`15.83 ± 0.30 t/s`** | **`3.79x`** (`3.86x` w/ `Mesa 27.0-dev`) |
+| `Bonsai-27B-Q1_0` (`pp16`) | `5.63 ± 0.02 t/s` | **`33.27 ± 0.04 t/s`** | **`33.28 ± 0.03 t/s`** | **`5.91x`** |
+| `Bonsai-27B-Q1_0` (`pp512`) | `24.95 ± 0.01 t/s` | **`50.52 ± 0.06 t/s`** | `49.78 ± 0.17 t/s` | **`2.02x`** (`2.00x` w/ `--coopmat`) |
+
+*(Note: `Q1_0` decode and prefill run on Sandrune's integer `bitCount()` bit-plane popcount shaders, not FP16 `0x6f` matrix ops — so `Bonsai-27B-Q1_0` hits `15.53 t/s` `tg64` and `50.52 t/s` `pp512` out of the box on stock `Mesa 26.3.1` with no Mesa patch required. With `GGML_VK_DISABLE_Q1_0_POPCNT=1` alone and AGX tuning enabled, fallback `Q1_0` runs `4.64 ± 0.02 t/s` `tg64` and `16.79 ± 0.00 t/s` `pp16`.)*
 
 ### 3. MoE `MUL_MAT_ID` Batching & Tile Selection (`q4_K`, `Vulkan0`)
 

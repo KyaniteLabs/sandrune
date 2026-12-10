@@ -38,17 +38,17 @@ Canonical documentation, driver RFC patches, formal verification proofs, CLI/TUI
 
 - **[`tools/sandrune/sandrune`](../../tools/sandrune/sandrune)** — Control-plane CLI exposing `doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` (with `--moe-k`, `--loop`, `--loop-passes`, `--engram`, `--mmproj`, `--kv-type`, `--profile auto|ac|battery`, `--coopmat`, systemd cgroup limits), and `preload`. *(Planned v1.0 roadmap items not yet in `sandrune`: `pull`, `run`, `convert`, OS governor/wattage capping.)*
 - **[`tools/sandrune/sandrune-tui`](../../tools/sandrune/sandrune-tui)** — Pure-stdlib `curses` dashboard inheriting the Omarchy 16-color terminal palette, with `0x6f` status badge, UMA memory bar, `macsmc_hwmon` watts/fans, active `sandrune-*`/`llama*` systemd units, model inventory (`j`/`k` + `a` advise + `d` doctor + `r` refresh), and `--once` headless snapshot mode.
-- **[`tools/sandrune/verify_formal.py`](../../tools/sandrune/verify_formal.py)** — 8-part formal verification suite (`Z3` Theorems `1.1`–`1.5`, explicit-state BFS `VkPipelineCache` model check `2.1`, `SymPy` `3.1` SB8/Higham bounds, and `Hypothesis` `4.1` 1,200-case adversarial fuzzer).
+- **[`tools/sandrune/verify_formal.py`](../../tools/sandrune/verify_formal.py)** — 8-part verification & fuzz suite (`Z3` Theorems `1.1`–`1.5`, explicit-state BFS `VkPipelineCache` model check `2.1`, `SymPy` `3.1` SB8/Higham bounds, and `Hypothesis` `4.1` 1,700-case CLI fuzzer).
 - **[`tools/sandrune/omarchy/`](../../tools/sandrune/omarchy)** — Drop-in Omarchy desktop files: [`waybar-sandrune.jsonc`](../../tools/sandrune/omarchy/waybar-sandrune.jsonc), [`waybar-sandrune.css`](../../tools/sandrune/omarchy/waybar-sandrune.css), [`hyprland-sandrune.conf`](../../tools/sandrune/omarchy/hyprland-sandrune.conf), and Arch/Omarchy [`PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD).
 - **[`tools/sandrune/recipes/`](../../tools/sandrune/recipes/README.md)** — Declarative 16 GiB Mac TOML recipes: [`16gb-mac-coding-moe.toml`](../../tools/sandrune/recipes/16gb-mac-coding-moe.toml), [`16gb-mac-1bit-27b.toml`](../../tools/sandrune/recipes/16gb-mac-1bit-27b.toml), and [`16gb-mac-longctx-64k.toml`](../../tools/sandrune/recipes/16gb-mac-longctx-64k.toml).
 
 ---
 
-## Key Verified Milestones (`v0.4.0` / `HEAD = 3ffd14c6`)
+## Key Verified Milestones (`v0.4.0` — Apple MacBook Pro 14" M1 Pro `G13S C0`)
 
 - **Backend Op Correctness:** `15,268 / 15,268` `test-backend-ops` PASS (`0` failures) across `16` ops and `30` GGUF dtypes on Apple M1 Pro `Vulkan0` (`HK_ENABLE_COOPMAT=1`).
 - **Verification & Fuzz Suite:** `8 / 8` checks PASS (5 Z3 equation models, 1 abstract BFS model, 1 SymPy check, 1,700-case Hypothesis CLI fuzzer) in [`verify_formal.py`](../../tools/sandrune/verify_formal.py).
 - **AGX `0x6f` Matrix Cores (`VK_KHR_cooperative_matrix`):** `1.45 TFLOPS` `q8_0` (`+49.2%`), `1.41 TFLOPS` `q4_K` (`+48.0%`), `+57.6%` `LFM3-Omni-2B` `pp512`, `+79.8%` `embeddinggemma-2` `pp512`.
 - **MoE `MUL_MAT_ID` (`prefer_f16_b` + `MMID_BATCH` + 4-warp `64×16` `s_warptile`):** `3.43×` on `n=8` verify (`863.7 us`), `1.88×` on `n_mats=128, n_used=8, n=128`, and `+6.3%` (`566.1 GFLOPS`) from `prefer_f16_b` (`3ffd14c6`).
-- **1-Bit `Q1_0` Zero-`pcw` Bit-Plane Popcount + SB8 (`144 B`):** `5.75×` (`B=4`, `1.01 TFLOPS`) / `5.22×` (`B=8`, `919.5 GFLOPS`) matvec speedup; `2.33×` `tg64` (`14.35 t/s`) & `7.16×` `pp16` (`40.45 t/s`) on `Bonsai-27B-Q1_0`.
+- **1-Bit `Q1_0` Zero-`pcw` Bit-Plane Popcount + SB8 (`144 B`):** `5.75×` (`B=4`, `1.01 TFLOPS`) / `5.22×` (`B=8`, `919.5 GFLOPS`) matvec speedup; live `-r 3` rerun on `Bonsai-27B-Q1_0` hits **`15.53 ± 0.03 t/s`** `tg64` (`3.79×` vs `4.10 ± 0.02 t/s` stock, `15.83 ± 0.30 t/s` w/ `Mesa 27.0-dev`), **`33.27 t/s`** `pp16` (`5.91×`), and **`50.52 t/s`** `pp512` (`2.02×`).
 - **Zero-Bounce UMA & Self-Healing Cache:** `0 / 67,117` pages left in Linux page cache (`posix_fadvise(POSIX_FADV_DONTNEED)`) and atomic `.tmp.<pid>` + `rename()` `$XDG_CACHE_HOME/sandrune/vk_pipeline_cache_*.bin` persistence.
