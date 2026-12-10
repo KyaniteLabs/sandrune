@@ -2053,16 +2053,32 @@ bool llama_model_loader::load_all_data(
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
                 }
-#if defined(__linux__)
-                // Spinel Zero-Bounce UMA: drop duplicate Linux page-cache copy of GPU-uploaded GGUF
-                // so 15-16 GiB Apple Silicon Macs never pin 2x RAM (GEM + page cache).
-                static const bool disable_fadvise = getenv("SPINEL_DISABLE_UMA_FADVISE") && atoi(getenv("SPINEL_DISABLE_UMA_FADVISE")) != 0;
-                if (!disable_fadvise && (!lmlocks || lmlocks->empty()) && idx < files.size() && files[idx]) {
-                    posix_fadvise(files[idx]->file_id(), 0, 0, POSIX_FADV_DONTNEED);
-                }
-#endif
             }
         }
+#if defined(__linux__)
+        // Spinel Zero-Bounce UMA: drop duplicate Linux page-cache copy of GPU-uploaded GGUF
+        // across BOTH mmap and read() paths so 15-16 GiB Apple Silicon Macs never hold 2x RAM.
+        {
+            static const bool disable_fadvise = getenv("SPINEL_DISABLE_UMA_FADVISE") && atoi(getenv("SPINEL_DISABLE_UMA_FADVISE")) != 0;
+            if (!disable_fadvise && (!lmlocks || lmlocks->empty())) {
+                for (size_t idx = 0; idx < files.size(); idx++) {
+                    if (!files[idx]) continue;
+                    int fd = files[idx]->file_id();
+                    if (use_mmap && idx < mmaps_used.size()) {
+                        const auto & mu = mmaps_used.at(idx);
+                        if (mu.first > 0) {
+                            posix_fadvise(fd, 0, (off_t)mu.first, POSIX_FADV_DONTNEED);
+                        }
+                        if (mu.second != 0) {
+                            posix_fadvise(fd, (off_t)mu.second, 0, POSIX_FADV_DONTNEED);
+                        }
+                    } else {
+                        posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+                    }
+                }
+            }
+        }
+#endif
         if (progress_callback) {
             // Even though the model is done loading, we still honor
             // cancellation since we need to free allocations.
