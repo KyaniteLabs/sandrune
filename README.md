@@ -121,7 +121,7 @@ Measured on `Apple MacBook Pro (14-inch, M1 Pro, 2021)` (`Apple M1 Pro (G13S C0)
 - **Why `--compare-stock` (`4.10 t/s`) is slower than upstream `llama.cpp` (`6.03 t/s`):** `--compare-stock` disables all Sandrune kernels plus Honeykrisp dispatch tuning in the same binary (`4.10 t/s`, or `4.64 t/s` with only `Q1_0` popcount off), whereas unmodified upstream `ggml-org/llama.cpp` (`03ab4fa`) uses its own Vulkan `Q1_0` scalar dequant shader at `6.03 ± 0.02 t/s`. Headline speedups above compare against unmodified upstream `03ab4fa`.
 - **Output parity & perplexity check (`Bonsai-27B-Q1_0`, `B=8` popcount + `144 B` SB8 vs `GGML_VK_DISABLE_Q1_0_POPCNT=1` FP32 dequant reference):**
   - **64-token greedy output (`--temp 0 --seed 42`):** **100% bit-identical** (`sha256: ddfce75bbc52c03731718c402ba5199bd1d61df4bc6dcd8f760ff9e68174ed5e`).
-  - **Perplexity (`llama-perplexity -c 512 --chunks 4` on technical text):** FP32 reference `1.0344 ± 0.00158` (`83.51 s/pass`) vs Sandrune `B=8` **`1.0371 ± 0.00171`** (`40.83 s/pass`, `2.05x` faster pass, `delta = +0.0027` / `+0.26%`).
+  - **Perplexity sanity check (`llama-perplexity -c 512 --chunks 4` on a repeated synthetic technical paragraph, not WikiText-2):** FP32 reference `1.0344 ± 0.00158` (`83.51 s/pass`) vs Sandrune `B=8` **`1.0371 ± 0.00171`** (`40.83 s/pass`, `2.05x` faster pass, `delta = +0.0027` / `+0.26%`). Full WikiText-2 KL-divergence eval is tracked for `v0.5`.
 
 ### 3. MoE `MUL_MAT_ID` Batching & Tile Selection (`q4_K`, `Vulkan0`)
 
