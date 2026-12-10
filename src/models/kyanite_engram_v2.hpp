@@ -1,0 +1,2132 @@
+#pragma once
+// ============================================================================
+// Kyanite Engram v2 (`qwen4_ple Q8_0`, `.keng` v1) — Self-Contained C++17 Header
+// ============================================================================
+// Dual-mode header:
+//   1. Pure C++17 standalone core (`namespace kyanite::engram_v2`) — compiles with
+//      zero external headers (`g++ -O2 -std=c++17`) for parity & latency testing.
+//   2. `llama.cpp` / GGML integration (`#define KYANITE_ENGRAM_V2_WITH_GGML`
+//      after `#include "models.h"`) — provides `llm_graph_input_kyanite_engram_v2`,
+//      `attach_graph_input(...)`, and pure-CPU `ggml_custom1_op_t` helper.
+//
+// Zero GPU VRAM for the sparse N-gram table (host-RAM `mmap` read-only).
+// 100% no-op when `KYANITE_ENGRAM_PATH` (and `LFM2_ENGRAM_ADAPTER`) are unset.
+// ============================================================================
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH 1
+#else
+#define KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH 0
+#endif
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define KYANITE_ENGRAM_HAS_POSIX_MMAP 1
+#else
+#define KYANITE_ENGRAM_HAS_POSIX_MMAP 0
+#endif
+
+namespace kyanite {
+namespace engram_v2 {
+
+static constexpr int32_t  DSV41_ENGRAM_DEAD     = -1;
+static constexpr uint32_t KENG_VERSION          = 1;
+static constexpr uint32_t KENG_FLAG_TABLE_Q8_0  = 1u << 0;
+static constexpr uint32_t KENG_FLAG_DENSE_F16   = 1u << 1;
+static constexpr uint32_t KENG_FLAG_MASK_DEAD   = 1u << 2;
+static constexpr uint32_t KENG_FLAG_DENSE_Q8_0  = 1u << 3;
+static constexpr int      KENG_Q8_0_BLOCK_SIZE  = 32;
+
+enum class KengDenseDtype : uint8_t {
+    F32  = 0,
+    F16  = 1,
+    Q8_0 = 2,
+};
+
+// Exact 64-byte `.keng` v1 binary preamble (matches `convert_engram_v2_to_keng.py`)
+struct KengPreambleV1 {
+    char     magic[4];
+    uint32_t version;
+    uint32_t flags;
+    uint32_t alignment;
+    uint64_t header_json_off;
+    uint64_t header_json_len;
+    uint64_t payload_off;
+    uint64_t payload_len;
+    uint8_t  payload_sha256_16[16];
+};
+static_assert(sizeof(KengPreambleV1) == 64, "KengPreambleV1 must be exactly 64 bytes");
+
+// Exact GGML Q8_0 block (34 bytes per 32 weights)
+struct alignas(2) KengBlockQ8_0 {
+    uint16_t d;
+    int8_t   qs[32];
+};
+static_assert(sizeof(KengBlockQ8_0) == 34, "KengBlockQ8_0 must be exactly 34 bytes");
+
+// ----------------------------------------------------------------------------
+// 1. IEEE-754 FP16 -> FP32 256 KiB Lookup Table (Exact, Thread-Safe)
+// ----------------------------------------------------------------------------
+
+inline const float * fp16_to_fp32_lut() {
+    static float lut[65536];
+    static std::once_flag once;
+    std::call_once(once, []() {
+        for (uint32_t h = 0; h < 65536u; ++h) {
+            const uint32_t sign = (h & 0x8000u) << 16;
+            const uint32_t exp  = (h >> 10) & 0x1Fu;
+            uint32_t       mant = h & 0x03FFu;
+            uint32_t       bits = 0;
+            if (exp == 0u) {
+                if (mant == 0u) {
+                    bits = sign;
+                } else {
+                    int e = -14;
+                    while ((mant & 0x0400u) == 0u) {
+                        mant <<= 1;
+                        --e;
+                    }
+                    mant &= 0x03FFu;
+                    bits = sign | (uint32_t(e + 127) << 23) | (mant << 13);
+                }
+            } else if (exp == 31u) {
+                bits = sign | 0x7F800000u | (mant << 13);
+            } else {
+                bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+            }
+            float f = 0.0f;
+            std::memcpy(&f, &bits, sizeof(float));
+            lut[h] = f;
+        }
+    });
+    return lut;
+}
+
+inline float fp16_to_fp32(uint16_t h) {
+    return fp16_to_fp32_lut()[h];
+}
+
+// ----------------------------------------------------------------------------
+// 2. Self-Contained FIPS 180-4 SHA-256 (Zero External Crypto Deps)
+// ----------------------------------------------------------------------------
+
+inline std::array<uint8_t, 32> sha256_bytes(const uint8_t * data, size_t len) {
+    static constexpr uint32_t K[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t H[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    auto rotr = [](uint32_t x, uint32_t n) -> uint32_t { return (x >> n) | (x << (32u - n)); };
+    auto process_block = [&](const uint8_t * blk) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (uint32_t(blk[i * 4]) << 24) | (uint32_t(blk[i * 4 + 1]) << 16) |
+                   (uint32_t(blk[i * 4 + 2]) << 8) | uint32_t(blk[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1    = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch    = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = h + S1 + ch + K[i] + w[i];
+            const uint32_t S0    = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj   = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = S0 + maj;
+            h = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        H[0] += a; H[1] += b; H[2] += c; H[3] += d;
+        H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+    };
+
+    size_t off = 0;
+    while (off + 64 <= len) {
+        process_block(data + off);
+        off += 64;
+    }
+    uint8_t tail[128] = {};
+    const size_t rem = len - off;
+    if (rem > 0) {
+        std::memcpy(tail, data + off, rem);
+    }
+    tail[rem] = 0x80u;
+    const size_t padded_len = (rem < 56) ? 64 : 128;
+    const uint64_t bit_len = uint64_t(len) * 8u;
+    for (int i = 0; i < 8; ++i) {
+        tail[padded_len - 1 - i] = uint8_t((bit_len >> (8 * i)) & 0xFFu);
+    }
+    process_block(tail);
+    if (padded_len == 128) {
+        process_block(tail + 64);
+    }
+
+    std::array<uint8_t, 32> out{};
+    for (int i = 0; i < 8; ++i) {
+        out[i * 4 + 0] = uint8_t((H[i] >> 24) & 0xFFu);
+        out[i * 4 + 1] = uint8_t((H[i] >> 16) & 0xFFu);
+        out[i * 4 + 2] = uint8_t((H[i] >> 8) & 0xFFu);
+        out[i * 4 + 3] = uint8_t(H[i] & 0xFFu);
+    }
+    return out;
+}
+
+inline std::string sha256_hex(const std::array<uint8_t, 32> & digest) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string s(64, '0');
+    for (size_t i = 0; i < 32; ++i) {
+        s[2 * i]     = hex[(digest[i] >> 4) & 0xFu];
+        s[2 * i + 1] = hex[digest[i] & 0xFu];
+    }
+    return s;
+}
+
+// ----------------------------------------------------------------------------
+// 3. Minimal Recursive-Descent JSON Parser (Header Metadata Only)
+// ----------------------------------------------------------------------------
+
+struct JsonVal {
+    enum Type { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } type = J_NULL;
+    bool                               b = false;
+    double                             num = 0.0;
+    int64_t                            i64 = 0;
+    bool                               is_int = false;
+    std::string                        str;
+    std::vector<JsonVal>               arr;
+    std::map<std::string, JsonVal>     obj;
+
+    const JsonVal & at(const std::string & k) const {
+        if (type != J_OBJ) {
+            throw std::runtime_error("keng JSON: expected object for key " + k);
+        }
+        auto it = obj.find(k);
+        if (it == obj.end()) {
+            throw std::runtime_error("keng JSON: missing key " + k);
+        }
+        return it->second;
+    }
+
+    bool has(const std::string & k) const {
+        return type == J_OBJ && obj.find(k) != obj.end();
+    }
+
+    int64_t as_i64() const {
+        if (type != J_NUM) {
+            throw std::runtime_error("keng JSON: expected number");
+        }
+        return is_int ? i64 : static_cast<int64_t>(num);
+    }
+
+    uint64_t as_u64() const {
+        return static_cast<uint64_t>(as_i64());
+    }
+
+    double as_double() const {
+        if (type != J_NUM) {
+            throw std::runtime_error("keng JSON: expected number");
+        }
+        return num;
+    }
+
+    bool as_bool() const {
+        if (type != J_BOOL) {
+            throw std::runtime_error("keng JSON: expected bool");
+        }
+        return b;
+    }
+
+    const std::string & as_str() const {
+        if (type != J_STR) {
+            throw std::runtime_error("keng JSON: expected string");
+        }
+        return str;
+    }
+};
+
+class MiniJsonParser {
+public:
+    explicit MiniJsonParser(const char * data, size_t len) : p_(data), end_(data + len) {}
+
+    JsonVal parse() {
+        skip_ws();
+        JsonVal v = parse_val();
+        skip_ws();
+        if (p_ != end_) {
+            throw std::runtime_error("keng JSON: trailing garbage");
+        }
+        return v;
+    }
+
+private:
+    const char * p_;
+    const char * end_;
+
+    void skip_ws() {
+        while (p_ < end_ && (*p_ == ' ' || *p_ == '\t' || *p_ == '\n' || *p_ == '\r')) {
+            ++p_;
+        }
+    }
+
+    char peek() const {
+        if (p_ >= end_) {
+            throw std::runtime_error("keng JSON: unexpected EOF");
+        }
+        return *p_;
+    }
+
+    JsonVal parse_val() {
+        skip_ws();
+        const char c = peek();
+        if (c == '{') return parse_obj();
+        if (c == '[') return parse_arr();
+        if (c == '"') {
+            JsonVal v;
+            v.type = JsonVal::J_STR;
+            v.str  = parse_str();
+            return v;
+        }
+        if (c == 't') {
+            expect_lit("true");
+            JsonVal v; v.type = JsonVal::J_BOOL; v.b = true; return v;
+        }
+        if (c == 'f') {
+            expect_lit("false");
+            JsonVal v; v.type = JsonVal::J_BOOL; v.b = false; return v;
+        }
+        if (c == 'n') {
+            expect_lit("null");
+            return JsonVal{};
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            return parse_num();
+        }
+        throw std::runtime_error("keng JSON: unexpected token");
+    }
+
+    void expect_lit(const char * lit) {
+        while (*lit) {
+            if (p_ >= end_ || *p_ != *lit) {
+                throw std::runtime_error("keng JSON: invalid literal");
+            }
+            ++p_;
+            ++lit;
+        }
+    }
+
+    std::string parse_str() {
+        if (peek() != '"') throw std::runtime_error("keng JSON: expected '\"'");
+        ++p_;
+        std::string out;
+        while (p_ < end_) {
+            char c = *p_++;
+            if (c == '"') return out;
+            if (c == '\\') {
+                if (p_ >= end_) throw std::runtime_error("keng JSON: truncated escape");
+                char e = *p_++;
+                switch (e) {
+                    case '"':  out.push_back('"');  break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/');  break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    default:   out.push_back(e);    break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        throw std::runtime_error("keng JSON: unterminated string");
+    }
+
+    JsonVal parse_num() {
+        const char * start = p_;
+        if (*p_ == '-') ++p_;
+        bool is_float = false;
+        while (p_ < end_ && std::isdigit(static_cast<unsigned char>(*p_))) ++p_;
+        if (p_ < end_ && *p_ == '.') {
+            is_float = true;
+            ++p_;
+            while (p_ < end_ && std::isdigit(static_cast<unsigned char>(*p_))) ++p_;
+        }
+        if (p_ < end_ && (*p_ == 'e' || *p_ == 'E')) {
+            is_float = true;
+            ++p_;
+            if (p_ < end_ && (*p_ == '+' || *p_ == '-')) ++p_;
+            while (p_ < end_ && std::isdigit(static_cast<unsigned char>(*p_))) ++p_;
+        }
+        std::string tok(start, static_cast<size_t>(p_ - start));
+        JsonVal v;
+        v.type = JsonVal::J_NUM;
+        v.num  = std::strtod(tok.c_str(), nullptr);
+        if (!is_float) {
+            v.i64    = std::strtoll(tok.c_str(), nullptr, 10);
+            v.is_int = true;
+        }
+        return v;
+    }
+
+    JsonVal parse_arr() {
+        ++p_; // '['
+        JsonVal v;
+        v.type = JsonVal::J_ARR;
+        skip_ws();
+        if (peek() == ']') { ++p_; return v; }
+        while (true) {
+            v.arr.push_back(parse_val());
+            skip_ws();
+            char c = peek();
+            if (c == ']') { ++p_; return v; }
+            if (c != ',') throw std::runtime_error("keng JSON: expected ',' or ']'");
+            ++p_;
+        }
+    }
+
+    JsonVal parse_obj() {
+        ++p_; // '{'
+        JsonVal v;
+        v.type = JsonVal::J_OBJ;
+        skip_ws();
+        if (peek() == '}') { ++p_; return v; }
+        while (true) {
+            skip_ws();
+            std::string k = parse_str();
+            skip_ws();
+            if (peek() != ':') throw std::runtime_error("keng JSON: expected ':'");
+            ++p_;
+            v.obj.emplace(std::move(k), parse_val());
+            skip_ws();
+            char c = peek();
+            if (c == '}') { ++p_; return v; }
+            if (c != ',') throw std::runtime_error("keng JSON: expected ',' or '}'");
+            ++p_;
+        }
+    }
+};
+
+// ----------------------------------------------------------------------------
+// 4. Read-Only Host-RAM Mmap Container (0 MiB GPU VRAM)
+// ----------------------------------------------------------------------------
+
+class KengMmapFile {
+public:
+    KengMmapFile() = default;
+    ~KengMmapFile() { close_mapping(); }
+
+    KengMmapFile(const KengMmapFile &) = delete;
+    KengMmapFile & operator=(const KengMmapFile &) = delete;
+
+    void open_file(const std::string & path) {
+        close_mapping();
+#if KYANITE_ENGRAM_HAS_POSIX_MMAP
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: cannot open " + path);
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+            ::close(fd);
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: invalid file size for " + path);
+        }
+        const size_t fsize = static_cast<size_t>(st.st_size);
+        void * ptr = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (ptr == MAP_FAILED) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: mmap failed for " + path);
+        }
+        mapped_ptr_  = static_cast<const uint8_t *>(ptr);
+        mapped_size_ = fsize;
+        is_mmap_     = true;
+#else
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: cannot open " + path);
+        }
+        const std::streamsize sz = in.tellg();
+        if (sz <= 0) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: empty file " + path);
+        }
+        in.seekg(0, std::ios::beg);
+        owned_buf_.resize(static_cast<size_t>(sz));
+        if (!in.read(reinterpret_cast<char *>(owned_buf_.data()), sz)) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: read failed for " + path);
+        }
+        mapped_ptr_  = owned_buf_.data();
+        mapped_size_ = owned_buf_.size();
+        is_mmap_     = false;
+#endif
+    }
+
+    const uint8_t * data() const { return mapped_ptr_; }
+    size_t          size() const { return mapped_size_; }
+
+private:
+    void close_mapping() {
+#if KYANITE_ENGRAM_HAS_POSIX_MMAP
+        if (is_mmap_ && mapped_ptr_ != nullptr) {
+            ::munmap(const_cast<uint8_t *>(mapped_ptr_), mapped_size_);
+        }
+#endif
+        mapped_ptr_  = nullptr;
+        mapped_size_ = 0;
+        is_mmap_     = false;
+        owned_buf_.clear();
+    }
+
+    const uint8_t *      mapped_ptr_  = nullptr;
+    size_t               mapped_size_ = 0;
+    bool                 is_mmap_     = false;
+    std::vector<uint8_t> owned_buf_;
+};
+
+// ----------------------------------------------------------------------------
+// 5. Thread-Safe Per-Sequence Token History (Prefill + Autoregressive Decode)
+// ----------------------------------------------------------------------------
+
+class TokenHistoryCache {
+public:
+    void reset_all() {
+        std::lock_guard<std::mutex> lk(mu_);
+        seqs_.clear();
+    }
+
+    void reset_seq(int32_t seq_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        seqs_.erase(seq_id);
+    }
+
+    // Record current token at (seq_id, pos) and fetch `n_prev` lagged tokens [pos-1, ..., pos-n_prev].
+    void record_and_get_prev(
+        int32_t seq_id,
+        int32_t pos,
+        int32_t tok_or_dead,
+        int     n_prev,
+        int32_t * prev_out
+    ) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto & hist = seqs_[seq_id];
+        if (pos == 0) {
+            hist.clear();
+        }
+        if (pos >= 0) {
+            if (static_cast<size_t>(pos) >= hist.size()) {
+                hist.resize(static_cast<size_t>(pos) + 1, DSV41_ENGRAM_DEAD);
+            }
+            hist[static_cast<size_t>(pos)] = tok_or_dead;
+        }
+        for (int s = 1; s <= n_prev; ++s) {
+            const int32_t p = pos - s;
+            if (p >= 0 && static_cast<size_t>(p) < hist.size()) {
+                prev_out[s - 1] = hist[static_cast<size_t>(p)];
+            } else {
+                prev_out[s - 1] = DSV41_ENGRAM_DEAD;
+            }
+        }
+    }
+
+private:
+    std::mutex                                  mu_;
+    std::unordered_map<int32_t, std::vector<int32_t>> seqs_;
+};
+
+// ----------------------------------------------------------------------------
+// 6. Pass-Cached Per-Batch `(keys, value)` Projections (1 Lookup per Token!)
+// ----------------------------------------------------------------------------
+
+struct LayerKVCache {
+    int32_t            layer_id = -1;
+    std::vector<float> keys;  // [hc, n_tokens, H]  -> GGML contiguous [H, n_tokens, hc]!
+    std::vector<float> value; // [n_tokens, H]      -> GGML contiguous [H, n_tokens]!
+};
+
+struct PassKVCache {
+    int64_t                   n_tokens = 0;
+    std::vector<int32_t>      hash_ids; // [n_tokens, n_heads]
+    std::vector<uint8_t>      is_dead;  // [n_tokens] (1 if dead, 0 if active)
+    std::vector<float>        shared_emb; // [n_tokens, embed_dim] scratch
+    std::vector<float>        mid_buf;    // [ple_rank] scratch
+    std::vector<LayerKVCache> layers;     // indexed by hooked layer slot `m`
+};
+
+// ----------------------------------------------------------------------------
+// 7. Layer View & Core EngramV2Runtime (`qwen4_ple Q8_0`)
+// ----------------------------------------------------------------------------
+
+struct EngramLayerView {
+    int32_t            layer_id      = -1;
+    KengDenseDtype     dense_dtype   = KengDenseDtype::F32;
+    const void *       down_proj_ptr = nullptr; // [ple_rank, embed_dim] F32 / F16 / Q8_0
+    const void *       up_kv_ptr     = nullptr; // [(hc + 1) * H, ple_rank] F32 / F16 / Q8_0
+    const float *      egate         = nullptr; // [hc, H] F32
+    const float *      alpha_engram  = nullptr; // [hc] F32
+    std::vector<float> tanh_alpha;              // [hc] precomputed tanh(alpha_engram[p])
+};
+
+namespace detail {
+
+inline float dot_f32_f32(const float * __restrict a, const float * __restrict b, int n) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        s0 += a[i + 0] * b[i + 0];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+    }
+    float s = (s0 + s1) + (s2 + s3);
+    for (; i < n; ++i) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+
+inline float dot_f16_f32(const uint16_t * __restrict a, const float * __restrict b, int n, const float * __restrict lut) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        s0 += lut[a[i + 0]] * b[i + 0];
+        s1 += lut[a[i + 1]] * b[i + 1];
+        s2 += lut[a[i + 2]] * b[i + 2];
+        s3 += lut[a[i + 3]] * b[i + 3];
+    }
+    float s = (s0 + s1) + (s2 + s3);
+    for (; i < n; ++i) {
+        s += lut[a[i]] * b[i];
+    }
+    return s;
+}
+
+inline void matvec_4row_f32_scalar(
+    const float * __restrict W, // [M, K]
+    const float * __restrict x, // [K]
+    float * __restrict       y, // [M]
+    int                      M,
+    int                      K
+) {
+    int r = 0;
+    for (; r + 3 < M; r += 4) {
+        const float * w0 = W + (size_t) (r + 0) * (size_t) K;
+        const float * w1 = W + (size_t) (r + 1) * (size_t) K;
+        const float * w2 = W + (size_t) (r + 2) * (size_t) K;
+        const float * w3 = W + (size_t) (r + 3) * (size_t) K;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int j = 0; j < K; ++j) {
+            const float xj = x[j];
+            s0 += w0[j] * xj;
+            s1 += w1[j] * xj;
+            s2 += w2[j] * xj;
+            s3 += w3[j] * xj;
+        }
+        y[r + 0] = s0;
+        y[r + 1] = s1;
+        y[r + 2] = s2;
+        y[r + 3] = s3;
+    }
+    for (; r < M; ++r) {
+        y[r] = dot_f32_f32(W + (size_t) r * (size_t) K, x, K);
+    }
+}
+
+inline void matvec_4row_f16_scalar(
+    const uint16_t * __restrict W, // [M, K]
+    const float * __restrict    x, // [K]
+    float * __restrict          y, // [M]
+    int                         M,
+    int                         K,
+    const float * __restrict    lut
+) {
+    int r = 0;
+    for (; r + 3 < M; r += 4) {
+        const uint16_t * w0 = W + (size_t) (r + 0) * (size_t) K;
+        const uint16_t * w1 = W + (size_t) (r + 1) * (size_t) K;
+        const uint16_t * w2 = W + (size_t) (r + 2) * (size_t) K;
+        const uint16_t * w3 = W + (size_t) (r + 3) * (size_t) K;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int j = 0; j < K; ++j) {
+            const float xj = x[j];
+            s0 += lut[w0[j]] * xj;
+            s1 += lut[w1[j]] * xj;
+            s2 += lut[w2[j]] * xj;
+            s3 += lut[w3[j]] * xj;
+        }
+        y[r + 0] = s0;
+        y[r + 1] = s1;
+        y[r + 2] = s2;
+        y[r + 3] = s3;
+    }
+    for (; r < M; ++r) {
+        y[r] = dot_f16_f32(W + (size_t) r * (size_t) K, x, K, lut);
+    }
+}
+
+#if KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
+
+__attribute__((target("avx2,fma")))
+inline float hsum256_ps(__m256 v) {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+__attribute__((target("avx2,fma")))
+inline void matvec_4row_f32_avx2(
+    const float * __restrict W, // [M, K]
+    const float * __restrict x, // [K]
+    float * __restrict       y, // [M]
+    int                      M,
+    int                      K
+) {
+    int r = 0;
+    for (; r + 3 < M; r += 4) {
+        const float * w0 = W + (size_t) (r + 0) * (size_t) K;
+        const float * w1 = W + (size_t) (r + 1) * (size_t) K;
+        const float * w2 = W + (size_t) (r + 2) * (size_t) K;
+        const float * w3 = W + (size_t) (r + 3) * (size_t) K;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        int j = 0;
+        for (; j + 7 < K; j += 8) {
+            const __m256 vx = _mm256_loadu_ps(x + j);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + j), vx, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + j), vx, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + j), vx, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + j), vx, a3);
+        }
+        float s0 = hsum256_ps(a0);
+        float s1 = hsum256_ps(a1);
+        float s2 = hsum256_ps(a2);
+        float s3 = hsum256_ps(a3);
+        for (; j < K; ++j) {
+            const float xj = x[j];
+            s0 += w0[j] * xj;
+            s1 += w1[j] * xj;
+            s2 += w2[j] * xj;
+            s3 += w3[j] * xj;
+        }
+        y[r + 0] = s0;
+        y[r + 1] = s1;
+        y[r + 2] = s2;
+        y[r + 3] = s3;
+    }
+    for (; r < M; ++r) {
+        const float * w0 = W + (size_t) r * (size_t) K;
+        __m256 a0 = _mm256_setzero_ps();
+        int j = 0;
+        for (; j + 7 < K; j += 8) {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + j), _mm256_loadu_ps(x + j), a0);
+        }
+        float s0 = hsum256_ps(a0);
+        for (; j < K; ++j) {
+            s0 += w0[j] * x[j];
+        }
+        y[r] = s0;
+    }
+}
+
+__attribute__((target("avx2,fma,f16c")))
+inline void matvec_4row_f16_avx2_f16c(
+    const uint16_t * __restrict W, // [M, K]
+    const float * __restrict    x, // [K]
+    float * __restrict          y, // [M]
+    int                         M,
+    int                         K,
+    const float * __restrict    lut
+) {
+    int r = 0;
+    for (; r + 3 < M; r += 4) {
+        const uint16_t * w0 = W + (size_t) (r + 0) * (size_t) K;
+        const uint16_t * w1 = W + (size_t) (r + 1) * (size_t) K;
+        const uint16_t * w2 = W + (size_t) (r + 2) * (size_t) K;
+        const uint16_t * w3 = W + (size_t) (r + 3) * (size_t) K;
+        if (r + 7 < M) {
+            _mm_prefetch(reinterpret_cast<const char *>(w0 + 4 * K), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char *>(w1 + 4 * K), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char *>(w2 + 4 * K), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char *>(w3 + 4 * K), _MM_HINT_T0);
+        }
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        int j = 0;
+        for (; j + 15 < K; j += 16) {
+            const __m256 vx0 = _mm256_loadu_ps(x + j);
+            const __m256 vx1 = _mm256_loadu_ps(x + j + 8);
+            a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + j))),     vx0, a0);
+            a1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w1 + j))),     vx0, a1);
+            a2 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w2 + j))),     vx0, a2);
+            a3 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w3 + j))),     vx0, a3);
+            a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + j + 8))), vx1, a0);
+            a1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w1 + j + 8))), vx1, a1);
+            a2 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w2 + j + 8))), vx1, a2);
+            a3 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w3 + j + 8))), vx1, a3);
+        }
+        for (; j + 7 < K; j += 8) {
+            const __m256 vx = _mm256_loadu_ps(x + j);
+            a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + j))), vx, a0);
+            a1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w1 + j))), vx, a1);
+            a2 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w2 + j))), vx, a2);
+            a3 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w3 + j))), vx, a3);
+        }
+        float s0 = hsum256_ps(a0);
+        float s1 = hsum256_ps(a1);
+        float s2 = hsum256_ps(a2);
+        float s3 = hsum256_ps(a3);
+        for (; j < K; ++j) {
+            const float xj = x[j];
+            s0 += lut[w0[j]] * xj;
+            s1 += lut[w1[j]] * xj;
+            s2 += lut[w2[j]] * xj;
+            s3 += lut[w3[j]] * xj;
+        }
+        y[r + 0] = s0;
+        y[r + 1] = s1;
+        y[r + 2] = s2;
+        y[r + 3] = s3;
+    }
+    for (; r < M; ++r) {
+        const uint16_t * w0 = W + (size_t) r * (size_t) K;
+        __m256 a0 = _mm256_setzero_ps();
+        int j = 0;
+        for (; j + 7 < K; j += 8) {
+            a0 = _mm256_fmadd_ps(
+                _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + j))),
+                _mm256_loadu_ps(x + j),
+                a0);
+        }
+        float s0 = hsum256_ps(a0);
+        for (; j < K; ++j) {
+            s0 += lut[w0[j]] * x[j];
+        }
+        y[r] = s0;
+    }
+}
+
+inline bool cpu_has_avx2_fma() {
+    static const bool ok = (__builtin_cpu_supports("avx2") != 0) && (__builtin_cpu_supports("fma") != 0);
+    return ok;
+}
+
+inline bool cpu_has_avx2_fma_f16c() {
+    static const bool ok = cpu_has_avx2_fma() && (__builtin_cpu_supports("f16c") != 0);
+    return ok;
+}
+
+#endif // KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
+
+inline void matvec_4row_f32(const float * W, const float * x, float * y, int M, int K) {
+#if KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
+    if (cpu_has_avx2_fma()) {
+        matvec_4row_f32_avx2(W, x, y, M, K);
+        return;
+    }
+#endif
+    matvec_4row_f32_scalar(W, x, y, M, K);
+}
+
+inline void matvec_4row_f16(const uint16_t * W, const float * x, float * y, int M, int K, const float * lut) {
+#if KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
+    if (cpu_has_avx2_fma_f16c()) {
+        matvec_4row_f16_avx2_f16c(W, x, y, M, K, lut);
+        return;
+    }
+#endif
+    matvec_4row_f16_scalar(W, x, y, M, K, lut);
+}
+
+struct alignas(32) ActBlockQ8_0 {
+    float  d;
+    int8_t qs[32];
+};
+
+inline void quantize_act_q8_0(const float * __restrict x, ActBlockQ8_0 * __restrict out, int n_blocks) {
+    for (int b = 0; b < n_blocks; ++b) {
+        const float * xb = x + (size_t) b * 32u;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float a = std::fabs(xb[j]);
+            if (a > amax) amax = a;
+        }
+        const float d   = (amax > 1e-8f * 127.0f) ? (amax / 127.0f) : 1e-8f;
+        const float inv = 1.0f / d;
+        out[b].d = d;
+        for (int j = 0; j < 32; ++j) {
+            int q = (int) std::lrintf(xb[j] * inv);
+            if (q > 127) q = 127;
+            else if (q < -127) q = -127;
+            out[b].qs[j] = (int8_t) q;
+        }
+    }
+}
+
+inline void matvec_4row_q8_0_scalar(
+    const KengBlockQ8_0 * __restrict W, // [M, n_blocks]
+    const ActBlockQ8_0 * __restrict  x, // [n_blocks]
+    float * __restrict               y, // [M]
+    int                              M,
+    int                              n_blocks,
+    const float * __restrict         lut
+) {
+    for (int r = 0; r < M; ++r) {
+        const KengBlockQ8_0 * wr = W + (size_t) r * (size_t) n_blocks;
+        float sum = 0.0f;
+        for (int b = 0; b < n_blocks; ++b) {
+            int32_t isum = 0;
+            for (int j = 0; j < 32; ++j) {
+                isum += (int32_t) wr[b].qs[j] * (int32_t) x[b].qs[j];
+            }
+            sum += (lut[wr[b].d] * x[b].d) * (float) isum;
+        }
+        y[r] = sum;
+    }
+}
+
+#if KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
+
+__attribute__((target("avx2,fma")))
+inline void matvec_4row_q8_0_avx2(
+    const KengBlockQ8_0 * __restrict W, // [M, n_blocks]
+    const ActBlockQ8_0 * __restrict  x, // [n_blocks]
+    float * __restrict               y, // [M]
+    int                              M,
+    int                              n_blocks,
+    const float * __restrict         lut
+) {
+    const __m256i ones16 = _mm256_set1_epi16(1);
+
+    // Hot path for ple_rank == 128 (n_blocks == 4): hoist x[0..3] into YMM registers outside row loop
+    if (n_blocks == 4) {
+        const __m256i vx0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[0].qs));
+        const __m256i vx1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[1].qs));
+        const __m256i vx2 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[2].qs));
+        const __m256i vx3 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[3].qs));
+        const float   dx0 = x[0].d;
+        const float   dx1 = x[1].d;
+        const float   dx2 = x[2].d;
+        const float   dx3 = x[3].d;
+
+#define KYANITE_ACC4_ROW(WP, ACC) do { \
+            const __m256i vw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>((WP)[0].qs)); \
+            const __m256i p0  = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(vw0, vw0), _mm256_sign_epi8(vx0, vw0)), ones16); \
+            (ACC) = _mm256_mul_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(lut[(WP)[0].d] * dx0)); \
+            const __m256i vw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>((WP)[1].qs)); \
+            const __m256i p1  = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(vw1, vw1), _mm256_sign_epi8(vx1, vw1)), ones16); \
+            (ACC) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(lut[(WP)[1].d] * dx1), (ACC)); \
+            const __m256i vw2 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>((WP)[2].qs)); \
+            const __m256i p2  = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(vw2, vw2), _mm256_sign_epi8(vx2, vw2)), ones16); \
+            (ACC) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p2), _mm256_set1_ps(lut[(WP)[2].d] * dx2), (ACC)); \
+            const __m256i vw3 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>((WP)[3].qs)); \
+            const __m256i p3  = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(vw3, vw3), _mm256_sign_epi8(vx3, vw3)), ones16); \
+            (ACC) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p3), _mm256_set1_ps(lut[(WP)[3].d] * dx3), (ACC)); \
+        } while (0)
+
+        int r = 0;
+        for (; r + 3 < M; r += 4) {
+            const KengBlockQ8_0 * w0 = W + (size_t) (r + 0) * 4u;
+            const KengBlockQ8_0 * w1 = W + (size_t) (r + 1) * 4u;
+            const KengBlockQ8_0 * w2 = W + (size_t) (r + 2) * 4u;
+            const KengBlockQ8_0 * w3 = W + (size_t) (r + 3) * 4u;
+            if (r + 7 < M) {
+                _mm_prefetch(reinterpret_cast<const char *>(w0 + 16), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(w2 + 16), _MM_HINT_T0);
+            }
+            __m256 a0, a1, a2, a3;
+            KYANITE_ACC4_ROW(w0, a0);
+            KYANITE_ACC4_ROW(w1, a1);
+            KYANITE_ACC4_ROW(w2, a2);
+            KYANITE_ACC4_ROW(w3, a3);
+            y[r + 0] = hsum256_ps(a0);
+            y[r + 1] = hsum256_ps(a1);
+            y[r + 2] = hsum256_ps(a2);
+            y[r + 3] = hsum256_ps(a3);
+        }
+        for (; r < M; ++r) {
+            __m256 a0;
+            KYANITE_ACC4_ROW(W + (size_t) r * 4u, a0);
+            y[r] = hsum256_ps(a0);
+        }
+#undef KYANITE_ACC4_ROW
+        return;
+    }
+
+    int r = 0;
+    for (; r + 3 < M; r += 4) {
+        const KengBlockQ8_0 * w0 = W + (size_t) (r + 0) * (size_t) n_blocks;
+        const KengBlockQ8_0 * w1 = W + (size_t) (r + 1) * (size_t) n_blocks;
+        const KengBlockQ8_0 * w2 = W + (size_t) (r + 2) * (size_t) n_blocks;
+        const KengBlockQ8_0 * w3 = W + (size_t) (r + 3) * (size_t) n_blocks;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        for (int b = 0; b < n_blocks; ++b) {
+            const __m256i vx = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[b].qs));
+            const float   dx = x[b].d;
+
+#define KYANITE_ACC_Q8_BLK(WB, ACC) do { \
+                const __m256i vw  = _mm256_loadu_si256(reinterpret_cast<const __m256i *>((WB).qs)); \
+                const __m256i aw  = _mm256_sign_epi8(vw, vw); \
+                const __m256i sx  = _mm256_sign_epi8(vx, vw); \
+                const __m256i p16 = _mm256_maddubs_epi16(aw, sx); \
+                const __m256i p32 = _mm256_madd_epi16(p16, ones16); \
+                (ACC) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(lut[(WB).d] * dx), (ACC)); \
+            } while (0)
+
+            KYANITE_ACC_Q8_BLK(w0[b], a0);
+            KYANITE_ACC_Q8_BLK(w1[b], a1);
+            KYANITE_ACC_Q8_BLK(w2[b], a2);
+            KYANITE_ACC_Q8_BLK(w3[b], a3);
+#undef KYANITE_ACC_Q8_BLK
+        }
+        y[r + 0] = hsum256_ps(a0);
+        y[r + 1] = hsum256_ps(a1);
+        y[r + 2] = hsum256_ps(a2);
+        y[r + 3] = hsum256_ps(a3);
+    }
+    for (; r < M; ++r) {
+        const KengBlockQ8_0 * w0 = W + (size_t) r * (size_t) n_blocks;
+        __m256 a0 = _mm256_setzero_ps();
+        for (int b = 0; b < n_blocks; ++b) {
+            const __m256i vx  = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[b].qs));
+            const __m256i vw  = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w0[b].qs));
+            const __m256i aw  = _mm256_sign_epi8(vw, vw);
+            const __m256i sx  = _mm256_sign_epi8(vx, vw);
+            const __m256i p16 = _mm256_maddubs_epi16(aw, sx);
+            const __m256i p32 = _mm256_madd_epi16(p16, ones16);
+            a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(lut[w0[b].d] * x[b].d), a0);
+        }
+        y[r] = hsum256_ps(a0);
+    }
+}
+
+#endif // KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
+
+inline void matvec_4row_q8_0(
+    const KengBlockQ8_0 * W,
+    const ActBlockQ8_0 *  x,
+    float *               y,
+    int                   M,
+    int                   n_blocks,
+    const float *         lut
+) {
+#if KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
+    if (cpu_has_avx2_fma()) {
+        matvec_4row_q8_0_avx2(W, x, y, M, n_blocks, lut);
+        return;
+    }
+#endif
+    matvec_4row_q8_0_scalar(W, x, y, M, n_blocks, lut);
+}
+
+// Persistent low-latency worker pool (zero heap alloc per dispatch, spin-wait for sub-10us wakeup)
+class KengWorkerPool {
+public:
+    explicit KengWorkerPool(int n_threads) {
+        const int n_workers = std::max(0, n_threads - 1);
+        workers_.reserve((size_t) n_workers);
+        for (int w = 0; w < n_workers; ++w) {
+            workers_.emplace_back([this, w]() { worker_loop(w + 1); });
+        }
+    }
+
+    ~KengWorkerPool() {
+        stop_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            gen_.fetch_add(1, std::memory_order_release);
+        }
+        cv_start_.notify_all();
+        for (auto & t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    template <typename Fn>
+    void parallel_for(size_t count, const Fn & fn) {
+        if (count <= 1 || workers_.empty()) {
+            for (size_t i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        std::lock_guard<std::mutex> call_lk(call_mu_);
+        const int n_total = (int) workers_.size() + 1;
+        const int active  = std::min((int) count, n_total);
+        auto thunk = [](void * ctx, int tid, size_t cnt, int act) {
+            const Fn & f = *static_cast<const Fn *>(ctx);
+            for (size_t i = (size_t) tid; i < cnt; i += (size_t) act) {
+                f(i);
+            }
+        };
+        task_ctx_       = const_cast<Fn *>(&fn);
+        task_thunk_     = thunk;
+        task_count_     = count;
+        active_total_   = active;
+        active_workers_ = active - 1;
+        done_count_.store(0, std::memory_order_relaxed);
+        gen_.fetch_add(1, std::memory_order_release);
+        if (sleeping_workers_.load(std::memory_order_acquire) > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            cv_start_.notify_all();
+        }
+        thunk(task_ctx_, 0, count, active);
+        while (done_count_.load(std::memory_order_acquire) < active_workers_) {
+#if KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
+            _mm_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
+    }
+
+    static KengWorkerPool & global() {
+        static KengWorkerPool pool([]() {
+            unsigned int hw = std::thread::hardware_concurrency();
+            if (hw == 0) hw = 1;
+            if (const char * env_t = std::getenv("KYANITE_ENGRAM_THREADS")) {
+                int req = std::atoi(env_t);
+                if (req > 0) hw = (unsigned int) req;
+            }
+            return (int) std::min<unsigned int>(hw, 8u);
+        }());
+        return pool;
+    }
+
+private:
+    using ThunkFn = void (*)(void *, int, size_t, int);
+
+    void worker_loop(int tid) {
+        uint64_t my_gen = 0;
+        while (true) {
+            // Brief spin before sleeping for ultra-low wakeup latency during autoregressive decode
+            bool woke = false;
+            for (int spin = 0; spin < 256; ++spin) {
+                if (gen_.load(std::memory_order_acquire) != my_gen) {
+                    woke = true;
+                    break;
+                }
+#if KYANITE_ENGRAM_HAS_X86_AVX2_DISPATCH
+                _mm_pause();
+#endif
+            }
+            if (!woke) {
+                sleeping_workers_.fetch_add(1, std::memory_order_acq_rel);
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [&]() { return gen_.load(std::memory_order_acquire) != my_gen || stop_.load(std::memory_order_acquire); });
+                lk.unlock();
+                sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            if (stop_.load(std::memory_order_acquire)) return;
+            my_gen = gen_.load(std::memory_order_acquire);
+            if (tid <= active_workers_) {
+                task_thunk_(task_ctx_, tid, task_count_, active_total_);
+                done_count_.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
+
+    std::mutex               call_mu_;
+    std::mutex               mu_;
+    std::condition_variable  cv_start_;
+    std::vector<std::thread> workers_;
+    void *                   task_ctx_       = nullptr;
+    ThunkFn                  task_thunk_     = nullptr;
+    size_t                   task_count_     = 0;
+    int                      active_total_   = 1;
+    int                      active_workers_ = 0;
+    std::atomic<uint64_t>    gen_{0};
+    std::atomic<int>         done_count_{0};
+    std::atomic<int>         sleeping_workers_{0};
+    std::atomic<bool>        stop_{false};
+};
+
+} // namespace detail
+
+class EngramV2Runtime {
+public:
+    std::string path;
+    std::string mode;
+    int         hidden_size          = 0;
+    int         vocab_size           = 0;
+    int         canonical_vocab_size = 0;
+    int         core_start           = 0;
+    int         core_end             = 0;
+    int         max_passes           = 1;
+    int         ngram_size           = 4;
+    int         heads_per_ngram      = 8;
+    int         n_heads              = 24;
+    int         head_dim             = 64;
+    int         embed_dim            = 1536;
+    int         ple_rank             = 128;
+    int64_t     total_rows           = 0;
+    int32_t     engram_pad_id        = 0;
+    bool        mask_dead_tokens     = true;
+    float       norm_eps             = 1e-5f;
+    bool           table_is_q8_0        = true;
+    KengDenseDtype dense_dtype          = KengDenseDtype::F32;
+    std::string    payload_sha256;
+
+    const int32_t *        canonical_map    = nullptr;
+    const uint64_t *       multipliers      = nullptr;
+    const uint32_t *       head_vocab_sizes = nullptr;
+    const uint32_t *       head_offsets     = nullptr;
+    const KengBlockQ8_0 *  table_q8         = nullptr;
+    const float *          table_f32        = nullptr;
+
+    std::vector<EngramLayerView>     layers;
+    std::unordered_map<int, int>     layer_id_to_slot;
+    mutable TokenHistoryCache        history;
+    mutable std::atomic<uint64_t>    lookup_count{0};
+
+    static std::shared_ptr<EngramV2Runtime> load_file(const std::string & file_path, bool verify_sha256 = true) {
+        auto rt = std::make_shared<EngramV2Runtime>();
+        rt->init_from_file(file_path, verify_sha256);
+        return rt;
+    }
+
+    static std::shared_ptr<EngramV2Runtime> load_from_env(int64_t expected_hidden = -1, int64_t expected_vocab = -1) {
+        const char * env_path = std::getenv("KYANITE_ENGRAM_PATH");
+        if (!env_path || env_path[0] == '\0') {
+            env_path = std::getenv("LFM2_ENGRAM_ADAPTER");
+        }
+        if (!env_path || env_path[0] == '\0') {
+            return nullptr;
+        }
+        bool verify = true;
+        if (const char * env_v = std::getenv("KYANITE_ENGRAM_VERIFY_SHA256")) {
+            if (env_v[0] == '0') verify = false;
+        }
+        auto rt = load_file(env_path, verify);
+        if (expected_hidden > 0 && rt->hidden_size != (int) expected_hidden) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: hidden_size mismatch (" +
+                std::to_string(rt->hidden_size) + " vs model " + std::to_string(expected_hidden) + ")");
+        }
+        if (expected_vocab > 0 && rt->vocab_size != (int) expected_vocab) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: vocab_size mismatch (" +
+                std::to_string(rt->vocab_size) + " vs model " + std::to_string(expected_vocab) + ")");
+        }
+        return rt;
+    }
+
+    int find_layer_slot(int layer_id) const {
+        auto it = layer_id_to_slot.find(layer_id);
+        return (it == layer_id_to_slot.end()) ? -1 : it->second;
+    }
+
+    // Stateless exact hash over a single contiguous sequence `[0..n_tokens-1]` (matches PyTorch `[1, S]`)
+    void hash_sequence(
+        const int32_t * tokens,
+        int64_t         n_tokens,
+        int32_t *       ids_out,
+        uint8_t *       is_dead_out
+    ) const {
+        const int64_t pad = (int64_t) canonical_map[engram_pad_id];
+        auto cid = [&](int32_t t) -> int64_t {
+            return (t < 0 || t >= vocab_size) ? int64_t(DSV41_ENGRAM_DEAD) : (int64_t) canonical_map[t];
+        };
+        std::vector<uint64_t> toks((size_t) ngram_size);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            int64_t c = cid(tokens[i]);
+            bool blocked = (c == DSV41_ENGRAM_DEAD);
+            is_dead_out[i] = blocked ? uint8_t(1) : uint8_t(0);
+            toks[0] = (uint64_t) (blocked ? pad : c);
+            for (int s = 1; s < ngram_size; ++s) {
+                if (!blocked) {
+                    c = (i - s < 0) ? int64_t(DSV41_ENGRAM_DEAD) : cid(tokens[i - s]);
+                    blocked = (c == DSV41_ENGRAM_DEAD);
+                }
+                toks[(size_t) s] = (uint64_t) (blocked ? pad : c);
+            }
+            uint64_t rolling = toks[0] * multipliers[0];
+            for (int o = 1; o < ngram_size; ++o) {
+                rolling ^= toks[(size_t) o] * multipliers[(size_t) o];
+                for (int h = 0; h < heads_per_ngram; ++h) {
+                    const int col = (o - 1) * heads_per_ngram + h;
+                    ids_out[(size_t) i * (size_t) n_heads + (size_t) col] =
+                        (int32_t) ((rolling % (uint64_t) head_vocab_sizes[(size_t) col]) +
+                                   (uint64_t) head_offsets[(size_t) col]);
+                }
+            }
+        }
+    }
+
+    // Stateful hash using per-sequence TokenHistoryCache (supports prefill S>1 AND decode S=1!)
+    void hash_batch_with_history(
+        const int32_t * tokens,
+        const int32_t * pos,
+        const int32_t * seq_ids,
+        const uint8_t * is_embd,
+        int64_t         n_tokens,
+        int32_t *       ids_out,
+        uint8_t *       is_dead_out
+    ) const {
+        const int64_t pad    = (int64_t) canonical_map[engram_pad_id];
+        const int     n_prev = ngram_size - 1;
+        auto cid = [&](int32_t t) -> int64_t {
+            return (t < 0 || t >= vocab_size) ? int64_t(DSV41_ENGRAM_DEAD) : (int64_t) canonical_map[t];
+        };
+        std::vector<int32_t>  prev_buf((size_t) std::max(1, n_prev));
+        std::vector<uint64_t> toks((size_t) ngram_size);
+
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const bool    embd_flag = (!tokens) || (is_embd && is_embd[i] != 0);
+            const int32_t raw_tok   = embd_flag ? DSV41_ENGRAM_DEAD : tokens[i];
+            const int32_t p         = pos ? pos[i] : (int32_t) i;
+            const int32_t sid       = seq_ids ? seq_ids[i] : 0;
+
+            history.record_and_get_prev(sid, p, raw_tok, n_prev, prev_buf.data());
+
+            int64_t c = embd_flag ? int64_t(DSV41_ENGRAM_DEAD) : cid(raw_tok);
+            bool blocked = (c == DSV41_ENGRAM_DEAD);
+            is_dead_out[i] = blocked ? uint8_t(1) : uint8_t(0);
+            toks[0] = (uint64_t) (blocked ? pad : c);
+            for (int s = 1; s < ngram_size; ++s) {
+                if (!blocked) {
+                    c = (p - s < 0) ? int64_t(DSV41_ENGRAM_DEAD) : cid(prev_buf[(size_t) (s - 1)]);
+                    blocked = (c == DSV41_ENGRAM_DEAD);
+                }
+                toks[(size_t) s] = (uint64_t) (blocked ? pad : c);
+            }
+            uint64_t rolling = toks[0] * multipliers[0];
+            for (int o = 1; o < ngram_size; ++o) {
+                rolling ^= toks[(size_t) o] * multipliers[(size_t) o];
+                for (int h = 0; h < heads_per_ngram; ++h) {
+                    const int col = (o - 1) * heads_per_ngram + h;
+                    ids_out[(size_t) i * (size_t) n_heads + (size_t) col] =
+                        (int32_t) ((rolling % (uint64_t) head_vocab_sizes[(size_t) col]) +
+                                   (uint64_t) head_offsets[(size_t) col]);
+                }
+            }
+        }
+    }
+
+    // 1 CPU-resident shared table gather per batch (0 MiB GPU VRAM)
+    void gather_shared_table(
+        const int32_t * ids,
+        int64_t         n_tokens,
+        float *         emb_out
+    ) const {
+        lookup_count.fetch_add(1, std::memory_order_relaxed);
+        if (table_is_q8_0) {
+            const float * __restrict lut = fp16_to_fp32_lut();
+            const int blocks_per_row = head_dim / KENG_Q8_0_BLOCK_SIZE;
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                const int32_t * row_ids = ids + (size_t) t * (size_t) n_heads;
+                float *         t_dst   = emb_out + (size_t) t * (size_t) embed_dim;
+                for (int h = 0; h < n_heads; ++h) {
+                    const int64_t row = (int64_t) row_ids[h];
+                    const KengBlockQ8_0 * blk = table_q8 + (size_t) row * (size_t) blocks_per_row;
+                    float * dst = t_dst + (size_t) h * (size_t) head_dim;
+                    for (int b = 0; b < blocks_per_row; ++b) {
+                        const float scale = lut[blk[b].d];
+                        const int8_t * __restrict qs = blk[b].qs;
+                        float * __restrict out_b = dst + (size_t) b * KENG_Q8_0_BLOCK_SIZE;
+                        for (int j = 0; j < KENG_Q8_0_BLOCK_SIZE; ++j) {
+                            out_b[j] = scale * static_cast<float>(qs[j]);
+                        }
+                    }
+                }
+            }
+        } else {
+            const size_t row_bytes = (size_t) head_dim * sizeof(float);
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                const int32_t * row_ids = ids + (size_t) t * (size_t) n_heads;
+                float *         t_dst   = emb_out + (size_t) t * (size_t) embed_dim;
+                for (int h = 0; h < n_heads; ++h) {
+                    const int64_t row = (int64_t) row_ids[h];
+                    std::memcpy(t_dst + (size_t) h * (size_t) head_dim,
+                                table_f32 + (size_t) row * (size_t) head_dim,
+                                row_bytes);
+                }
+            }
+        }
+    }
+
+    // Prepare cached `(keys [hc, n_tokens, H], value [n_tokens, H])` ONCE per token batch across ALL hooked layers.
+    // When `outer_pass0_only` is true, outer preamble/coda layers (`layer_id < core_start || layer_id >= core_end`)
+    // only project key slot 0 + value (skipping unused pass>=1 keys for 25% lower bandwidth at zero accuracy loss).
+    void prepare_batch(
+        const int32_t * tokens,
+        int64_t         n_tokens,
+        const int32_t * pos,
+        const int32_t * seq_ids,
+        const uint8_t * is_embd,
+        PassKVCache &   cache,
+        bool            use_history      = true,
+        bool            outer_pass0_only = false
+    ) const {
+        cache.n_tokens = n_tokens;
+        cache.hash_ids.resize((size_t) n_tokens * (size_t) n_heads);
+        cache.is_dead.resize((size_t) n_tokens);
+        cache.shared_emb.resize((size_t) n_tokens * (size_t) embed_dim);
+        cache.mid_buf.resize((size_t) ple_rank);
+
+        if (use_history) {
+            hash_batch_with_history(tokens, pos, seq_ids, is_embd, n_tokens,
+                                    cache.hash_ids.data(), cache.is_dead.data());
+        } else {
+            hash_sequence(tokens, n_tokens, cache.hash_ids.data(), cache.is_dead.data());
+        }
+
+        // Single CPU shared-table gather model-wide!
+        gather_shared_table(cache.hash_ids.data(), n_tokens, cache.shared_emb.data());
+
+        const size_t n_layers = layers.size();
+        if (cache.layers.size() != n_layers) {
+            cache.layers.resize(n_layers);
+        }
+        for (size_t m = 0; m < n_layers; ++m) {
+            auto & lkv   = cache.layers[m];
+            lkv.layer_id = layers[m].layer_id;
+            lkv.keys.resize((size_t) max_passes * (size_t) n_tokens * (size_t) hidden_size);
+            lkv.value.resize((size_t) n_tokens * (size_t) hidden_size);
+        }
+
+        const int kv_out_dim     = (max_passes + 1) * hidden_size;
+        const int keys_dim       = max_passes * hidden_size;
+        const int emb_q8_blocks  = embed_dim / KENG_Q8_0_BLOCK_SIZE;
+        const int rank_q8_blocks = ple_rank / KENG_Q8_0_BLOCK_SIZE;
+        const float * lut        = fp16_to_fp32_lut();
+
+        // Pre-quantize shared_emb ONCE across all hooked layers when dense_dtype == Q8_0
+        detail::ActBlockQ8_0 emb_q8_stack[64];
+        std::vector<detail::ActBlockQ8_0> emb_q8_heap;
+        detail::ActBlockQ8_0 * emb_q8_all = nullptr;
+        if (dense_dtype == KengDenseDtype::Q8_0) {
+            const size_t need = (size_t) n_tokens * (size_t) emb_q8_blocks;
+            if (need <= 64) {
+                emb_q8_all = emb_q8_stack;
+            } else {
+                emb_q8_heap.resize(need);
+                emb_q8_all = emb_q8_heap.data();
+            }
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                detail::quantize_act_q8_0(
+                    cache.shared_emb.data() + (size_t) t * (size_t) embed_dim,
+                    emb_q8_all + (size_t) t * (size_t) emb_q8_blocks,
+                    emb_q8_blocks
+                );
+            }
+        }
+
+        // Fast balanced 2-phase dispatch for single-token autoregressive decode (n_tokens == 1):
+        //   Phase 1: parallel_for across L layers for down_proj + SiLU (+ optional Q8_0 act quant)
+        //   Phase 2: parallel_for across balanced H-sized up_kv slices (e.g. 12 equal slices across 4 cores!)
+        if (n_tokens == 1) {
+            std::vector<float>                all_mid(n_layers * (size_t) ple_rank);
+            std::vector<detail::ActBlockQ8_0> all_mid_q8;
+            if (dense_dtype == KengDenseDtype::Q8_0) {
+                all_mid_q8.resize(n_layers * (size_t) rank_q8_blocks);
+            }
+            const float * emb_0 = cache.shared_emb.data();
+
+            detail::KengWorkerPool::global().parallel_for(n_layers, [&](size_t m) {
+                const auto & lv = layers[m];
+                float * mid     = all_mid.data() + m * (size_t) ple_rank;
+                if (lv.dense_dtype == KengDenseDtype::Q8_0) {
+                    detail::matvec_4row_q8_0(
+                        static_cast<const KengBlockQ8_0 *>(lv.down_proj_ptr),
+                        emb_q8_all, mid, ple_rank, emb_q8_blocks, lut);
+                } else if (lv.dense_dtype == KengDenseDtype::F16) {
+                    detail::matvec_4row_f16(static_cast<const uint16_t *>(lv.down_proj_ptr),
+                                            emb_0, mid, ple_rank, embed_dim, lut);
+                } else {
+                    detail::matvec_4row_f32(static_cast<const float *>(lv.down_proj_ptr),
+                                            emb_0, mid, ple_rank, embed_dim);
+                }
+                for (int r = 0; r < ple_rank; ++r) {
+                    const float x = mid[r];
+                    mid[r] = x / (1.0f + std::exp(-x));
+                }
+                if (lv.dense_dtype == KengDenseDtype::Q8_0) {
+                    detail::quantize_act_q8_0(mid, all_mid_q8.data() + m * (size_t) rank_q8_blocks, rank_q8_blocks);
+                }
+            });
+
+            struct UpJob {
+                size_t  m;
+                int     w_row_off; // row offset in up_kv
+                float * dst;       // [hidden_size]
+            };
+            UpJob jobs_stack[64];
+            std::vector<UpJob> jobs_heap;
+            size_t n_jobs = 0;
+            for (size_t m = 0; m < n_layers; ++m) {
+                const bool in_core = (layers[m].layer_id >= core_start && layers[m].layer_id < core_end);
+                const int  hc_proj = (outer_pass0_only && !in_core) ? 1 : max_passes;
+                n_jobs += (size_t) hc_proj + 1u;
+            }
+            UpJob * jobs = jobs_stack;
+            if (n_jobs > 64) {
+                jobs_heap.resize(n_jobs);
+                jobs = jobs_heap.data();
+            }
+            size_t ji = 0;
+            for (size_t m = 0; m < n_layers; ++m) {
+                const bool in_core = (layers[m].layer_id >= core_start && layers[m].layer_id < core_end);
+                const int  hc_proj = (outer_pass0_only && !in_core) ? 1 : max_passes;
+                auto & lkv = cache.layers[m];
+                for (int s = 0; s < hc_proj; ++s) {
+                    jobs[ji++] = UpJob{m, s * hidden_size, lkv.keys.data() + (size_t) s * (size_t) hidden_size};
+                }
+                jobs[ji++] = UpJob{m, keys_dim, lkv.value.data()};
+            }
+
+            detail::KengWorkerPool::global().parallel_for(n_jobs, [&](size_t idx) {
+                const auto & jb = jobs[idx];
+                const auto & lv = layers[jb.m];
+                if (lv.dense_dtype == KengDenseDtype::Q8_0) {
+                    const auto * up_q8 = static_cast<const KengBlockQ8_0 *>(lv.up_kv_ptr);
+                    detail::matvec_4row_q8_0(
+                        up_q8 + (size_t) jb.w_row_off * (size_t) rank_q8_blocks,
+                        all_mid_q8.data() + jb.m * (size_t) rank_q8_blocks,
+                        jb.dst, hidden_size, rank_q8_blocks, lut);
+                } else if (lv.dense_dtype == KengDenseDtype::F16) {
+                    const auto * up_f16 = static_cast<const uint16_t *>(lv.up_kv_ptr);
+                    detail::matvec_4row_f16(
+                        up_f16 + (size_t) jb.w_row_off * (size_t) ple_rank,
+                        all_mid.data() + jb.m * (size_t) ple_rank,
+                        jb.dst, hidden_size, ple_rank, lut);
+                } else {
+                    const auto * up_f32 = static_cast<const float *>(lv.up_kv_ptr);
+                    detail::matvec_4row_f32(
+                        up_f32 + (size_t) jb.w_row_off * (size_t) ple_rank,
+                        all_mid.data() + jb.m * (size_t) ple_rank,
+                        jb.dst, hidden_size, ple_rank);
+                }
+            });
+            return;
+        }
+
+        auto project_one_layer = [&](size_t m) {
+            const auto & lv = layers[m];
+            auto & lkv      = cache.layers[m];
+            const bool in_core = (lv.layer_id >= core_start && lv.layer_id < core_end);
+            const int  hc_proj = (outer_pass0_only && !in_core) ? 1 : max_passes;
+            const int  layer_keys_dim = hc_proj * hidden_size;
+            // Zero-alloc stack buffers for common ple_rank <= 512
+            float mid_stack[512];
+            std::vector<float> mid_heap;
+            float * mid = mid_stack;
+            if (ple_rank > 512) {
+                mid_heap.resize((size_t) ple_rank);
+                mid = mid_heap.data();
+            }
+            detail::ActBlockQ8_0 mid_q8_stack[16];
+            std::vector<detail::ActBlockQ8_0> mid_q8_heap;
+            detail::ActBlockQ8_0 * mid_q8 = mid_q8_stack;
+            if (lv.dense_dtype == KengDenseDtype::Q8_0 && rank_q8_blocks > 16) {
+                mid_q8_heap.resize((size_t) rank_q8_blocks);
+                mid_q8 = mid_q8_heap.data();
+            }
+            std::vector<float> kv_tok;
+            if (n_tokens > 1) {
+                kv_tok.resize((size_t) kv_out_dim);
+            }
+
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                const float * emb_t = cache.shared_emb.data() + (size_t) t * (size_t) embed_dim;
+
+                // 1. low-rank down_proj: [ple_rank, embed_dim] @ [embed_dim] -> [ple_rank]
+                if (lv.dense_dtype == KengDenseDtype::Q8_0) {
+                    detail::matvec_4row_q8_0(
+                        static_cast<const KengBlockQ8_0 *>(lv.down_proj_ptr),
+                        emb_q8_all + (size_t) t * (size_t) emb_q8_blocks,
+                        mid, ple_rank, emb_q8_blocks, lut);
+                } else if (lv.dense_dtype == KengDenseDtype::F16) {
+                    detail::matvec_4row_f16(static_cast<const uint16_t *>(lv.down_proj_ptr),
+                                            emb_t, mid, ple_rank, embed_dim, lut);
+                } else {
+                    detail::matvec_4row_f32(static_cast<const float *>(lv.down_proj_ptr),
+                                            emb_t, mid, ple_rank, embed_dim);
+                }
+
+                // 2. SiLU activation (exact match with `engram_v2.py::project_kv`: `up_kv(F.silu(down_proj(emb)))`)
+                for (int r = 0; r < ple_rank; ++r) {
+                    const float x = mid[r];
+                    mid[r] = x / (1.0f + std::exp(-x));
+                }
+
+                if (lv.dense_dtype == KengDenseDtype::Q8_0) {
+                    detail::quantize_act_q8_0(mid, mid_q8, rank_q8_blocks);
+                }
+
+                // 3. up_kv: [(hc + 1) * H, ple_rank] @ [ple_rank] -> [(hc + 1) * H]
+                if (n_tokens == 1) {
+                    // Zero-copy direct write into contiguous keys [hc, 1, H] and value [1, H]
+                    if (lv.dense_dtype == KengDenseDtype::Q8_0) {
+                        const auto * up_q8 = static_cast<const KengBlockQ8_0 *>(lv.up_kv_ptr);
+                        detail::matvec_4row_q8_0(up_q8, mid_q8, lkv.keys.data(), layer_keys_dim, rank_q8_blocks, lut);
+                        detail::matvec_4row_q8_0(up_q8 + (size_t) keys_dim * (size_t) rank_q8_blocks,
+                                                 mid_q8, lkv.value.data(), hidden_size, rank_q8_blocks, lut);
+                    } else if (lv.dense_dtype == KengDenseDtype::F16) {
+                        const auto * up_f16 = static_cast<const uint16_t *>(lv.up_kv_ptr);
+                        detail::matvec_4row_f16(up_f16, mid, lkv.keys.data(), layer_keys_dim, ple_rank, lut);
+                        detail::matvec_4row_f16(up_f16 + (size_t) keys_dim * (size_t) ple_rank,
+                                                mid, lkv.value.data(), hidden_size, ple_rank, lut);
+                    } else {
+                        const auto * up_f32 = static_cast<const float *>(lv.up_kv_ptr);
+                        detail::matvec_4row_f32(up_f32, mid, lkv.keys.data(), layer_keys_dim, ple_rank);
+                        detail::matvec_4row_f32(up_f32 + (size_t) keys_dim * (size_t) ple_rank,
+                                                mid, lkv.value.data(), hidden_size, ple_rank);
+                    }
+                } else {
+                    if (lv.dense_dtype == KengDenseDtype::Q8_0) {
+                        const auto * up_q8 = static_cast<const KengBlockQ8_0 *>(lv.up_kv_ptr);
+                        detail::matvec_4row_q8_0(up_q8, mid_q8, kv_tok.data(), layer_keys_dim, rank_q8_blocks, lut);
+                        detail::matvec_4row_q8_0(up_q8 + (size_t) keys_dim * (size_t) rank_q8_blocks,
+                                                 mid_q8, kv_tok.data() + (size_t) keys_dim, hidden_size, rank_q8_blocks, lut);
+                    } else if (lv.dense_dtype == KengDenseDtype::F16) {
+                        const auto * up_f16 = static_cast<const uint16_t *>(lv.up_kv_ptr);
+                        detail::matvec_4row_f16(up_f16, mid, kv_tok.data(), layer_keys_dim, ple_rank, lut);
+                        detail::matvec_4row_f16(up_f16 + (size_t) keys_dim * (size_t) ple_rank,
+                                                mid, kv_tok.data() + (size_t) keys_dim, hidden_size, ple_rank, lut);
+                    } else {
+                        const auto * up_f32 = static_cast<const float *>(lv.up_kv_ptr);
+                        detail::matvec_4row_f32(up_f32, mid, kv_tok.data(), layer_keys_dim, ple_rank);
+                        detail::matvec_4row_f32(up_f32 + (size_t) keys_dim * (size_t) ple_rank,
+                                                mid, kv_tok.data() + (size_t) keys_dim, hidden_size, ple_rank);
+                    }
+                    const size_t h_bytes = (size_t) hidden_size * sizeof(float);
+                    for (int slot = 0; slot < hc_proj; ++slot) {
+                        std::memcpy(
+                            lkv.keys.data() + ((size_t) slot * (size_t) n_tokens + (size_t) t) * (size_t) hidden_size,
+                            kv_tok.data() + (size_t) slot * (size_t) hidden_size,
+                            h_bytes
+                        );
+                    }
+                    std::memcpy(
+                        lkv.value.data() + (size_t) t * (size_t) hidden_size,
+                        kv_tok.data() + (size_t) max_passes * (size_t) hidden_size,
+                        h_bytes
+                    );
+                }
+            }
+        };
+
+        detail::KengWorkerPool::global().parallel_for(n_layers, project_one_layer);
+    }
+
+    // Apply cached `(k_p, v)` for `(layer_id, pass_idx)` with exact DeepSeek-V4.1 signed-sqrt gate (0 extra table reads!)
+    void apply_layer_cpu(
+        int                 layer_id,
+        int                 pass_idx,
+        const float *       h_in,
+        float *             h_out,
+        const PassKVCache & cache
+    ) const {
+        const int m = find_layer_slot(layer_id);
+        const size_t total_elems = (size_t) cache.n_tokens * (size_t) hidden_size;
+        if (m < 0) {
+            if (h_out != h_in) {
+                std::memcpy(h_out, h_in, total_elems * sizeof(float));
+            }
+            return;
+        }
+        const auto & lv  = layers[(size_t) m];
+        const auto & lkv = cache.layers[(size_t) m];
+        const int slot = std::min(std::max(pass_idx, 0), max_passes - 1);
+        const float tanh_alpha = lv.tanh_alpha[(size_t) slot];
+        if (tanh_alpha == 0.0f) {
+            if (h_out != h_in) {
+                std::memcpy(h_out, h_in, total_elems * sizeof(float));
+            }
+            return;
+        }
+
+        const float   inv_sqrt_h = 1.0f / std::sqrt((float) hidden_size);
+        const float * eg         = lv.egate + (size_t) slot * (size_t) hidden_size;
+        const int64_t nt         = cache.n_tokens;
+
+        for (int64_t t = 0; t < nt; ++t) {
+            const float * x = h_in  + (size_t) t * (size_t) hidden_size;
+            float *       y = h_out + (size_t) t * (size_t) hidden_size;
+            if (mask_dead_tokens && cache.is_dead[(size_t) t] != 0) {
+                if (y != x) {
+                    std::memcpy(y, x, (size_t) hidden_size * sizeof(float));
+                }
+                continue;
+            }
+            const float * k = lkv.keys.data() + ((size_t) slot * (size_t) nt + (size_t) t) * (size_t) hidden_size;
+            const float * v = lkv.value.data() + (size_t) t * (size_t) hidden_size;
+
+            double sum_x2 = 0.0;
+            double sum_k2 = 0.0;
+            for (int j = 0; j < hidden_size; ++j) {
+                const float xj = x[j];
+                const float kj = k[j];
+                sum_x2 += (double) xj * (double) xj;
+                sum_k2 += (double) kj * (double) kj;
+            }
+            const float x_inv_rms = 1.0f / std::sqrt((float) (sum_x2 / (double) hidden_size) + norm_eps);
+            const float k_inv_rms = 1.0f / std::sqrt((float) (sum_k2 / (double) hidden_size) + norm_eps);
+
+            double dot_acc = 0.0;
+            for (int j = 0; j < hidden_size; ++j) {
+                dot_acc += (double) ((x[j] * x_inv_rms) * (k[j] * k_inv_rms) * eg[j]);
+            }
+            const float dot        = (float) dot_acc * inv_sqrt_h;
+            const float mag        = std::sqrt(std::fmax(std::fabs(dot), 1e-6f));
+            const float signed_mag = (dot < 0.0f) ? -mag : mag; // exact sign(0) = +1!
+            const float gate       = 1.0f / (1.0f + std::exp(-signed_mag));
+            const float scale      = tanh_alpha * gate;
+            for (int j = 0; j < hidden_size; ++j) {
+                y[j] = x[j] + scale * v[j];
+            }
+        }
+    }
+
+private:
+    KengMmapFile mmap_;
+
+    const uint8_t * section_ptr(const JsonVal & sec, size_t expected_bytes, uint64_t payload_off, uint64_t payload_len) const {
+        const uint64_t off    = sec.at("offset").as_u64();
+        const uint64_t nbytes = sec.at("nbytes").as_u64();
+        if (nbytes != expected_bytes) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: section size mismatch (" +
+                std::to_string(nbytes) + " vs expected " + std::to_string(expected_bytes) + ")");
+        }
+        if (off > payload_len || nbytes > payload_len - off) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: section out of payload bounds");
+        }
+        return mmap_.data() + payload_off + off;
+    }
+
+    void init_from_file(const std::string & file_path, bool verify_sha256) {
+        path = file_path;
+        mmap_.open_file(file_path);
+        if (mmap_.size() < sizeof(KengPreambleV1)) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: truncated preamble in " + file_path);
+        }
+
+        KengPreambleV1 pre{};
+        std::memcpy(&pre, mmap_.data(), sizeof(KengPreambleV1));
+        if (std::memcmp(pre.magic, "KENG", 4) != 0) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: invalid magic (expected KENG) in " + file_path);
+        }
+        if (pre.version != KENG_VERSION) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: unsupported version " + std::to_string(pre.version));
+        }
+        if (pre.alignment == 0 || (pre.alignment & (pre.alignment - 1u)) != 0u) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: invalid alignment");
+        }
+        if (pre.header_json_off + pre.header_json_len > pre.payload_off ||
+            pre.payload_off + pre.payload_len > mmap_.size()) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: corrupted section bounds in " + file_path);
+        }
+
+        const char * json_ptr = reinterpret_cast<const char *>(mmap_.data() + pre.header_json_off);
+        const JsonVal hdr = MiniJsonParser(json_ptr, static_cast<size_t>(pre.header_json_len)).parse();
+
+        mode                 = hdr.at("mode").as_str();
+        if (mode != "qwen4_ple") {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: expected mode='qwen4_ple', got " + mode);
+        }
+        hidden_size          = (int) hdr.at("hidden_size").as_i64();
+        vocab_size           = (int) hdr.at("vocab_size").as_i64();
+        canonical_vocab_size = (int) hdr.at("canonical_vocab_size").as_i64();
+        core_start           = (int) hdr.at("core_start").as_i64();
+        core_end             = (int) hdr.at("core_end").as_i64();
+        max_passes           = std::max(1, (int) hdr.at("max_passes").as_i64());
+        ngram_size           = (int) hdr.at("ngram_size").as_i64();
+        heads_per_ngram      = (int) hdr.at("heads_per_ngram").as_i64();
+        n_heads              = (int) hdr.at("n_heads").as_i64();
+        head_dim             = (int) hdr.at("head_dim").as_i64();
+        embed_dim            = (int) hdr.at("embed_dim").as_i64();
+        ple_rank             = (int) hdr.at("ple_rank").as_i64();
+        total_rows           = hdr.at("total_rows").as_i64();
+        engram_pad_id        = (int32_t) hdr.at("engram_pad_id").as_i64();
+        mask_dead_tokens     = hdr.at("mask_dead_tokens").as_bool();
+        norm_eps             = static_cast<float>(hdr.at("norm_eps").as_double());
+        table_is_q8_0        = (hdr.at("table_dtype").as_str() == "q8_0");
+        const std::string dense_dt_str = hdr.at("dense_dtype").as_str();
+        if (dense_dt_str == "f32") {
+            dense_dtype = KengDenseDtype::F32;
+        } else if (dense_dt_str == "f16") {
+            dense_dtype = KengDenseDtype::F16;
+        } else if (dense_dt_str == "q8_0") {
+            dense_dtype = KengDenseDtype::Q8_0;
+        } else {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: unsupported dense_dtype " + dense_dt_str);
+        }
+        payload_sha256       = hdr.at("payload_sha256").as_str();
+
+        if (n_heads != (ngram_size - 1) * heads_per_ngram || embed_dim != n_heads * head_dim) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: inconsistent head/embed dims");
+        }
+        if (table_is_q8_0 && (head_dim % KENG_Q8_0_BLOCK_SIZE != 0)) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: Q8_0 requires head_dim % 32 == 0");
+        }
+        if (dense_dtype == KengDenseDtype::Q8_0 &&
+            ((embed_dim % KENG_Q8_0_BLOCK_SIZE != 0) || (ple_rank % KENG_Q8_0_BLOCK_SIZE != 0))) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: Q8_0 dense requires embed_dim and ple_rank divisible by 32");
+        }
+        if (engram_pad_id < 0 || engram_pad_id >= vocab_size) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: engram_pad_id out of range");
+        }
+
+        if (verify_sha256) {
+            const auto digest = sha256_bytes(mmap_.data() + pre.payload_off, static_cast<size_t>(pre.payload_len));
+            if (std::memcmp(digest.data(), pre.payload_sha256_16, 16) != 0 ||
+                sha256_hex(digest) != payload_sha256) {
+                throw std::runtime_error("KYANITE_ENGRAM_PATH: SHA-256 integrity check failed for " + file_path);
+            }
+        }
+
+        const auto & secs = hdr.at("sections");
+        canonical_map = reinterpret_cast<const int32_t *>(
+            section_ptr(secs.at("canonical_map"), (size_t) vocab_size * sizeof(int32_t), pre.payload_off, pre.payload_len));
+        if (canonical_map[engram_pad_id] < 0) {
+            throw std::runtime_error("KYANITE_ENGRAM_PATH: canonical_map[engram_pad_id] must be >= 0");
+        }
+        multipliers = reinterpret_cast<const uint64_t *>(
+            section_ptr(secs.at("shared_multipliers"), (size_t) ngram_size * sizeof(uint64_t), pre.payload_off, pre.payload_len));
+        head_vocab_sizes = reinterpret_cast<const uint32_t *>(
+            section_ptr(secs.at("shared_head_vocab_sizes"), (size_t) n_heads * sizeof(uint32_t), pre.payload_off, pre.payload_len));
+        head_offsets = reinterpret_cast<const uint32_t *>(
+            section_ptr(secs.at("shared_head_offsets"), (size_t) n_heads * sizeof(uint32_t), pre.payload_off, pre.payload_len));
+
+        for (int h = 0; h < n_heads; ++h) {
+            if ((int64_t) head_offsets[h] + (int64_t) head_vocab_sizes[h] > total_rows) {
+                throw std::runtime_error("KYANITE_ENGRAM_PATH: head offset + vocab_size exceeds total_rows");
+            }
+        }
+
+        if (table_is_q8_0) {
+            const size_t n_blocks = (size_t) total_rows * (size_t) (head_dim / KENG_Q8_0_BLOCK_SIZE);
+            table_q8 = reinterpret_cast<const KengBlockQ8_0 *>(
+                section_ptr(secs.at("shared_table"), n_blocks * sizeof(KengBlockQ8_0), pre.payload_off, pre.payload_len));
+        } else {
+            const size_t n_elems = (size_t) total_rows * (size_t) head_dim;
+            table_f32 = reinterpret_cast<const float *>(
+                section_ptr(secs.at("shared_table"), n_elems * sizeof(float), pre.payload_off, pre.payload_len));
+        }
+
+        const auto & layers_arr = secs.at("layers").arr;
+        layers.clear();
+        layer_id_to_slot.clear();
+        layers.reserve(layers_arr.size());
+
+        auto dense_matrix_bytes = [&](size_t rows, size_t cols) -> size_t {
+            if (dense_dtype == KengDenseDtype::Q8_0) {
+                return rows * (cols / (size_t) KENG_Q8_0_BLOCK_SIZE) * sizeof(KengBlockQ8_0);
+            }
+            return rows * cols * (dense_dtype == KengDenseDtype::F16 ? sizeof(uint16_t) : sizeof(float));
+        };
+
+        for (size_t m = 0; m < layers_arr.size(); ++m) {
+            const auto & lobj = layers_arr[m];
+            EngramLayerView lv{};
+            lv.layer_id      = (int32_t) lobj.at("layer_id").as_i64();
+            lv.dense_dtype   = dense_dtype;
+            lv.down_proj_ptr = section_ptr(
+                lobj.at("down_proj"), dense_matrix_bytes((size_t) ple_rank, (size_t) embed_dim), pre.payload_off, pre.payload_len);
+            lv.up_kv_ptr = section_ptr(
+                lobj.at("up_kv"), dense_matrix_bytes((size_t) (max_passes + 1) * (size_t) hidden_size, (size_t) ple_rank), pre.payload_off, pre.payload_len);
+            lv.egate = reinterpret_cast<const float *>(
+                section_ptr(lobj.at("egate"), (size_t) max_passes * (size_t) hidden_size * sizeof(float), pre.payload_off, pre.payload_len));
+            lv.alpha_engram = reinterpret_cast<const float *>(
+                section_ptr(lobj.at("alpha_engram"), (size_t) max_passes * sizeof(float), pre.payload_off, pre.payload_len));
+            lv.tanh_alpha.resize((size_t) max_passes);
+            for (int p = 0; p < max_passes; ++p) {
+                lv.tanh_alpha[(size_t) p] = std::tanh(lv.alpha_engram[p]);
+            }
+            layer_id_to_slot[lv.layer_id] = (int) m;
+            layers.push_back(std::move(lv));
+        }
+    }
+};
+
+// ----------------------------------------------------------------------------
+// 8. Thread-Safe Model Registry (100% No-Op When KYANITE_ENGRAM_PATH Is Unset)
+// ----------------------------------------------------------------------------
+
+class Registry {
+public:
+    static std::shared_ptr<EngramV2Runtime> attach(const void * model_key, int64_t n_embd, int64_t n_vocab) {
+        auto rt = EngramV2Runtime::load_from_env(n_embd, n_vocab);
+        if (!rt) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lk(mutex());
+        table()[model_key] = rt;
+        return rt;
+    }
+
+    static std::shared_ptr<EngramV2Runtime> get(const void * model_key) {
+        std::lock_guard<std::mutex> lk(mutex());
+        auto it = table().find(model_key);
+        return (it == table().end()) ? nullptr : it->second;
+    }
+
+    static void detach(const void * model_key) {
+        std::lock_guard<std::mutex> lk(mutex());
+        table().erase(model_key);
+    }
+
+private:
+    static std::mutex & mutex() {
+        static std::mutex m;
+        return m;
+    }
+
+    static std::unordered_map<const void *, std::shared_ptr<EngramV2Runtime>> & table() {
+        static std::unordered_map<const void *, std::shared_ptr<EngramV2Runtime>> t;
+        return t;
+    }
+};
+
+// ============================================================================
+// 9. Optional `llama.cpp` / GGML Graph Integration
+// ============================================================================
+#if defined(KYANITE_ENGRAM_V2_WITH_GGML)
+
+// Pure-CPU GGML custom1 op entrypoint (for CPU-only custom-op graph testing/usage)
+struct EngramCustom1Args {
+    const EngramV2Runtime * rt       = nullptr;
+    const PassKVCache *     cache    = nullptr;
+    int                     layer_id = -1;
+    int                     pass_idx = 0;
+};
+
+inline void engram_v2_custom1_cpu_op(
+    struct ggml_tensor *       dst,
+    const struct ggml_tensor * a,
+    int                        ith,
+    int                        nth,
+    void *                     userdata
+) {
+    if (ith != 0) {
+        return; // single-threaded slice or extend via token sharding if nth > 1
+    }
+    (void) nth;
+    const auto * args = static_cast<const EngramCustom1Args *>(userdata);
+    if (!args || !args->rt || !args->cache) {
+        return;
+    }
+    args->rt->apply_layer_cpu(
+        args->layer_id,
+        args->pass_idx,
+        static_cast<const float *>(a->data),
+        static_cast<float *>(dst->data),
+        *args->cache
+    );
+}
+
+// Backend-agnostic `llm_graph_input_i`:
+//   - Runs 1 CPU hash + 1 CPU Q8_0 table gather + 1 low-rank projection per hooked layer in `set_input()`
+//     (0 MiB GPU VRAM for the sparse table!)
+//   - Uploads tiny per-batch `(keys [H, n_tokens, hc], value [H, n_tokens], egate [H, hc], keep [1, n_tokens])`
+//   - `build_apply(ctx0, cur, phys_il, pass_idx, inp_out_ids)` slices cached `k_p` with zero copies and
+//     computes the exact DeepSeek-V4.1 signed-sqrt gate natively on CPU / Vulkan / CUDA / Metal!
+class llm_graph_input_kyanite_engram_v2 : public llm_graph_input_i {
+public:
+    llm_graph_input_kyanite_engram_v2(
+        std::shared_ptr<EngramV2Runtime> rt_in,
+        int64_t                          n_tokens_in
+    ) : rt(std::move(rt_in)), n_tokens(n_tokens_in) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (!rt || !ubatch || ubatch->n_tokens == 0) {
+            return;
+        }
+        const int64_t nt = (int64_t) ubatch->n_tokens;
+        std::vector<int32_t> toks(nt, DSV41_ENGRAM_DEAD);
+        std::vector<int32_t> poss(nt, 0);
+        std::vector<int32_t> sids(nt, 0);
+        std::vector<uint8_t> embd(nt, 0);
+
+        for (int64_t i = 0; i < nt; ++i) {
+            const bool is_e = (!ubatch->token) || (ubatch->is_mixed() && ubatch->type[i] != 0);
+            embd[(size_t) i] = is_e ? uint8_t(1) : uint8_t(0);
+            toks[(size_t) i] = is_e ? DSV41_ENGRAM_DEAD : (int32_t) ubatch->token[i];
+            poss[(size_t) i] = ubatch->pos ? (int32_t) ubatch->pos[i] : (int32_t) i;
+            sids[(size_t) i] = (ubatch->seq_id && ubatch->seq_id[i]) ? (int32_t) ubatch->seq_id[i][0] : 0;
+        }
+
+        rt->prepare_batch(toks.data(), nt, poss.data(), sids.data(), embd.data(), cache,
+                          /*use_history=*/true, /*outer_pass0_only=*/true);
+
+        if (keep_t && keep_t->buffer) {
+            std::vector<float> keep_vals((size_t) nt);
+            for (int64_t i = 0; i < nt; ++i) {
+                keep_vals[(size_t) i] = (cache.is_dead[(size_t) i] != 0) ? 0.0f : 1.0f;
+            }
+            ggml_backend_tensor_set(keep_t, keep_vals.data(), 0, keep_vals.size() * sizeof(float));
+        }
+
+        for (size_t m = 0; m < rt->layers.size(); ++m) {
+            const auto & lv  = rt->layers[m];
+            const auto & lkv = cache.layers[m];
+            if (keys_t[m] && keys_t[m]->buffer) {
+                ggml_backend_tensor_set(keys_t[m], lkv.keys.data(), 0, lkv.keys.size() * sizeof(float));
+            }
+            if (val_t[m] && val_t[m]->buffer) {
+                ggml_backend_tensor_set(val_t[m], lkv.value.data(), 0, lkv.value.size() * sizeof(float));
+            }
+            if (egate_t[m] && egate_t[m]->buffer) {
+                const size_t eg_bytes = (size_t) rt->max_passes * (size_t) rt->hidden_size * sizeof(float);
+                ggml_backend_tensor_set(egate_t[m], lv.egate, 0, eg_bytes);
+            }
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return rt != nullptr && n_tokens == (int64_t) params.ubatch.n_tokens;
+    }
+
+    ggml_tensor * build_apply(
+        ggml_context * ctx0,
+        ggml_tensor *  cur,
+        int            phys_il,
+        int            pass_idx,
+        ggml_tensor *  inp_out_ids = nullptr
+    ) const {
+        if (!rt) {
+            return cur;
+        }
+        const int m = rt->find_layer_slot(phys_il);
+        if (m < 0) {
+            return cur;
+        }
+        const int   slot       = std::min(std::max(pass_idx, 0), rt->max_passes - 1);
+        const float tanh_alpha = rt->layers[(size_t) m].tanh_alpha[(size_t) slot];
+        if (tanh_alpha == 0.0f) {
+            return cur; // Exact step-0 zero-init bypass (0 extra graph nodes!)
+        }
+
+        const int64_t H = (int64_t) rt->hidden_size;
+        // Zero-copy contiguous [H, n_tokens] view for pass `slot`
+        ggml_tensor * k_p = ggml_view_2d(ctx0, keys_t[(size_t) m], H, n_tokens,
+                                         keys_t[(size_t) m]->nb[1],
+                                         (size_t) slot * keys_t[(size_t) m]->nb[2]);
+        ggml_tensor * v   = val_t[(size_t) m];
+        ggml_tensor * eg  = ggml_view_1d(ctx0, egate_t[(size_t) m], H,
+                                         (size_t) slot * egate_t[(size_t) m]->nb[1]);
+        ggml_tensor * kp  = keep_t;
+
+        if (inp_out_ids != nullptr && cur->ne[1] != n_tokens) {
+            k_p = ggml_get_rows(ctx0, k_p, inp_out_ids);
+            v   = ggml_get_rows(ctx0, v,   inp_out_ids);
+            if (kp) {
+                kp = ggml_get_rows(ctx0, kp, inp_out_ids);
+            }
+        }
+
+        ggml_tensor * xn   = ggml_rms_norm(ctx0, cur, rt->norm_eps);
+        ggml_tensor * kn   = ggml_rms_norm(ctx0, k_p, rt->norm_eps);
+        ggml_tensor * prod = ggml_mul(ctx0, ggml_mul(ctx0, xn, kn), eg);
+        ggml_tensor * dot  = ggml_scale(ctx0, ggml_sum_rows(ctx0, prod), 1.0f / std::sqrt((float) H));
+
+        // Exact deepseek41.cpp signed-sqrt gate: sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)), sign(0) = +1
+        ggml_tensor * mag  = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_abs(ctx0, dot), 1e-6f, INFINITY));
+        ggml_tensor * sign = ggml_scale_bias(ctx0, ggml_step(ctx0, ggml_neg(ctx0, dot)), -2.0f, 1.0f);
+        ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, mag, sign));
+        if (kp) {
+            gate = ggml_mul(ctx0, gate, kp);
+        }
+
+        ggml_tensor * delta = ggml_scale(ctx0, ggml_mul(ctx0, v, gate), tanh_alpha);
+        return ggml_add(ctx0, cur, delta);
+    }
+
+    std::shared_ptr<EngramV2Runtime> rt;
+    int64_t                          n_tokens = 0;
+    ggml_tensor *                    keep_t   = nullptr;
+    std::vector<ggml_tensor *>       keys_t;
+    std::vector<ggml_tensor *>       val_t;
+    std::vector<ggml_tensor *>       egate_t;
+    PassKVCache                      cache;
+};
+
+inline llm_graph_input_kyanite_engram_v2 * attach_graph_input(
+    ggml_context *       ctx0,
+    llm_graph_result *   res,
+    const llama_model *  model,
+    const llama_ubatch & ubatch,
+    int64_t              n_tokens
+) {
+    (void) ubatch;
+    auto rt = Registry::get(model);
+    if (!rt) {
+        return nullptr; // 100% no-op when KYANITE_ENGRAM_PATH is unset!
+    }
+    auto inp = std::make_unique<llm_graph_input_kyanite_engram_v2>(rt, n_tokens);
+    const size_t n_layers = rt->layers.size();
+    inp->keys_t.resize(n_layers, nullptr);
+    inp->val_t.resize(n_layers, nullptr);
+    inp->egate_t.resize(n_layers, nullptr);
+
+    if (rt->mask_dead_tokens) {
+        inp->keep_t = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
+        ggml_set_name(inp->keep_t, "keng.keep");
+        ggml_set_input(inp->keep_t);
+    }
+
+    for (size_t m = 0; m < n_layers; ++m) {
+        const int lid = rt->layers[m].layer_id;
+        inp->keys_t[m]  = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, rt->hidden_size, n_tokens, rt->max_passes);
+        inp->val_t[m]   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rt->hidden_size, n_tokens);
+        inp->egate_t[m] = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rt->hidden_size, rt->max_passes);
+        ggml_format_name(inp->keys_t[m],  "keng.l%d.keys",  lid);
+        ggml_format_name(inp->val_t[m],   "keng.l%d.val",   lid);
+        ggml_format_name(inp->egate_t[m], "keng.l%d.egate", lid);
+        ggml_set_input(inp->keys_t[m]);
+        ggml_set_input(inp->val_t[m]);
+        ggml_set_input(inp->egate_t[m]);
+    }
+
+    auto * raw = inp.get();
+    res->add_input(std::move(inp));
+    return raw;
+}
+
+#endif // KYANITE_ENGRAM_V2_WITH_GGML
+
+} // namespace engram_v2
+} // namespace kyanite

@@ -1,0 +1,132 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+void calc_superblock(const uint a_offset, const uint b_offset, const uint ql_offset, const uint qh_offset, const uint s_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y_idx = i * QUANT_K + y_offset;
+    const f16vec2 c1056 = f16vec2(-1056.0);
+
+    f16vec2 by0_e[NUM_COLS], by0_o[NUM_COLS];
+    f16vec2 by32_e[NUM_COLS], by32_o[NUM_COLS];
+    f16vec2 by64_e[NUM_COLS], by64_o[NUM_COLS];
+    f16vec2 by96_e[NUM_COLS], by96_o[NUM_COLS];
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint b0 = (j*p.batch_stride_b + b_offset + y_idx) >> 2u;
+        const vec4 v0  = vec4(data_b_v4[b0     ]);
+        const vec4 v32 = vec4(data_b_v4[b0 +  8u]);
+        const vec4 v64 = vec4(data_b_v4[b0 + 16u]);
+        const vec4 v96 = vec4(data_b_v4[b0 + 24u]);
+        by0_e[j]  = f16vec2(v0.xz);  by0_o[j]  = f16vec2(v0.yw);
+        by32_e[j] = f16vec2(v32.xz); by32_o[j] = f16vec2(v32.yw);
+        by64_e[j] = f16vec2(v64.xz); by64_o[j] = f16vec2(v64.yw);
+        by96_e[j] = f16vec2(v96.xz); by96_o[j] = f16vec2(v96.yw);
+    }
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+
+        const uint32_t ql0_u32  = uint32_t(data_a_packed16[ib].ql[ql_offset / 2]) | (uint32_t(data_a_packed16[ib].ql[ql_offset / 2 + 1]) << 16);
+        const uint32_t ql32_u32 = uint32_t(data_a_packed16[ib].ql[ql_offset / 2 + 16]) | (uint32_t(data_a_packed16[ib].ql[ql_offset / 2 + 17]) << 16);
+        const uint32_t qh_u32   = uint32_t(data_a_packed16[ib].qh[qh_offset / 2]) | (uint32_t(data_a_packed16[ib].qh[qh_offset / 2 + 1]) << 16);
+
+        const uint32_t q0_u32 = (ql0_u32  & 0x0F0F0F0Fu) | ((qh_u32 & 0x03030303u) << 4u);
+        const uint32_t q1_u32 = (ql32_u32 & 0x0F0F0F0Fu) | ((qh_u32 & 0x0C0C0C0Cu) << 2u);
+        const uint32_t q2_u32 = ((ql0_u32  >> 4u) & 0x0F0F0F0Fu) | (qh_u32 & 0x30303030u);
+        const uint32_t q3_u32 = ((ql32_u32 >> 4u) & 0x0F0F0F0Fu) | ((qh_u32 & 0xC0C0C0C0u) >> 2u);
+
+        const f16vec2 q0_e = unpackFloat2x16((q0_u32 & 0x003F003Fu) | 0x64006400u) + c1056;
+        const f16vec2 q0_o = unpackFloat2x16(((q0_u32 >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
+        const f16vec2 q1_e = unpackFloat2x16((q1_u32 & 0x003F003Fu) | 0x64006400u) + c1056;
+        const f16vec2 q1_o = unpackFloat2x16(((q1_u32 >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
+        const f16vec2 q2_e = unpackFloat2x16((q2_u32 & 0x003F003Fu) | 0x64006400u) + c1056;
+        const f16vec2 q2_o = unpackFloat2x16(((q2_u32 >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
+        const f16vec2 q3_e = unpackFloat2x16((q3_u32 & 0x003F003Fu) | 0x64006400u) + c1056;
+        const f16vec2 q3_o = unpackFloat2x16(((q3_u32 >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
+
+        const FLOAT_TYPE sc0 = FLOAT_TYPE(data_a[ib].scales[s_offset]);
+        const FLOAT_TYPE sc2 = FLOAT_TYPE(data_a[ib].scales[s_offset + 2]);
+        const FLOAT_TYPE sc4 = FLOAT_TYPE(data_a[ib].scales[s_offset + 4]);
+        const FLOAT_TYPE sc6 = FLOAT_TYPE(data_a[ib].scales[s_offset + 6]);
+        const FLOAT_TYPE d   = FLOAT_TYPE(data_a[ib].d);
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const f16vec2 p0 = fma(q0_e, by0_e[j],  q0_o * by0_o[j]);
+            const f16vec2 p1 = fma(q1_e, by32_e[j], q1_o * by32_o[j]);
+            const f16vec2 p2 = fma(q2_e, by64_e[j], q2_o * by64_o[j]);
+            const f16vec2 p3 = fma(q3_e, by96_e[j], q3_o * by96_o[j]);
+
+            const FLOAT_TYPE s0 = FLOAT_TYPE(p0.x) + FLOAT_TYPE(p0.y);
+            const FLOAT_TYPE s1 = FLOAT_TYPE(p1.x) + FLOAT_TYPE(p1.y);
+            const FLOAT_TYPE s2 = FLOAT_TYPE(p2.x) + FLOAT_TYPE(p2.y);
+            const FLOAT_TYPE s3 = FLOAT_TYPE(p3.x) + FLOAT_TYPE(p3.y);
+
+            temp[j][n] = fma(fma(s0, sc0, fma(s1, sc2, fma(s2, sc4, s3 * sc6))), d, temp[j][n]);
+        }
+    }
+}
+
+void compute_outputs(const uint first_row, const uint num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    const uint it_size = 2u; // 32 threads per subgroup = 2 blocks in parallel
+    const uint tid = gl_LocalInvocationID.x & 31u;
+#else
+    const uint it_size = gl_WorkGroupSize.x/16;
+    const uint tid = gl_LocalInvocationID.x;
+#endif
+    const uint itid = tid%16;
+    const uint ix = tid/16;
+
+    const uint v_im = itid/8;
+    const uint v_in = itid - 8*v_im;
+
+    const uint l0 = 4 * v_in;
+    const uint is = v_in / 4;
+
+    const uint ql_offset = 64*v_im + l0;
+    const uint qh_offset = 32*v_im + l0;
+    const uint s_offset  =  8*v_im + is;
+    const uint y_offset = 128*v_im + l0;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    for (uint i = ix; i < num_blocks_per_row; i += it_size)
+        calc_superblock(a_offset, b_offset, ql_offset, qh_offset, s_offset, y_offset, i, num_blocks_per_row, first_row, num_rows);
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u;
+    const uint sg_id = gl_LocalInvocationID.x >> 5u;
+    const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg + sg_id);
+#else
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+#endif
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

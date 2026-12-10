@@ -1,0 +1,388 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "mul_mat_vec_base.glsl"
+#include "dequant_funcs.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+#define AGX_EFF_BS 32u
+#else
+#define AGX_EFF_BS BLOCK_SIZE
+#endif
+
+#if !defined(DATA_A_F32) && !defined(DATA_A_F16) && !defined(DATA_A_BF16) && !defined(DATA_A_F8_E4M3)
+#define K_PER_ITER 8
+#else
+#define K_PER_ITER 4
+#endif
+
+
+uint a_offset, b_offset, d_offset, y_offset;
+
+#if (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || defined(DATA_A_Q4_0)
+shared f16vec2 sh_agx_pair[256]; // 1 KB: sh_agx_pair[byte] = (val(lo), val(hi))
+void init_agx_pair_lut() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupSize.x;
+    for (uint i = lid; i < 256u; i += wg) {
+#if defined(DATA_A_MXFP4)
+        sh_agx_pair[i] = f16vec2(
+            float16_t(kvalues_mxfp4_const[i & 15u]) * float16_t(0.5),
+            float16_t(kvalues_mxfp4_const[i >> 4u]) * float16_t(0.5));
+#else
+        sh_agx_pair[i] = f16vec2(
+            float16_t(int(i & 15u) - 8),
+            float16_t(int(i >> 4u) - 8));
+#endif
+    }
+    barrier();
+}
+#endif
+
+vec4 load_b(const uint j, const uint iybs, const uint iqs, const bool lastiter, out bool OOB_y, out bool OOB_z, out bool OOB_w) {
+    // Check if the latter elements are OOB, and don't fetch B or accumulate it.
+    OOB_y = lastiter && (iybs + iqs + y_offset >= p.ncols);
+    OOB_z = lastiter && (iybs + iqs + y_offset*2 >= p.ncols);
+    OOB_w = lastiter && (iybs + iqs + y_offset*3 >= p.ncols);
+
+    if (!OOB_w) {
+        return vec4(FLOAT_TYPE(data_b[j*p.batch_stride_b + b_offset + iybs + iqs]),
+                 FLOAT_TYPE(data_b[j*p.batch_stride_b + b_offset + iybs + iqs + y_offset]),
+                 FLOAT_TYPE(data_b[j*p.batch_stride_b + b_offset + iybs + iqs + y_offset*2]),
+                 FLOAT_TYPE(data_b[j*p.batch_stride_b + b_offset + iybs + iqs + y_offset*3]));
+    } else if (!OOB_z) {
+        return vec4(FLOAT_TYPE(data_b[j*p.batch_stride_b + b_offset + iybs + iqs]),
+                 FLOAT_TYPE(data_b[j*p.batch_stride_b + b_offset + iybs + iqs + y_offset]),
+                 FLOAT_TYPE(data_b[j*p.batch_stride_b + b_offset + iybs + iqs + y_offset*2]),
+                 0);
+    } else if (!OOB_y) {
+        return vec4(FLOAT_TYPE(data_b[j*p.batch_stride_b + b_offset + iybs + iqs]),
+                 FLOAT_TYPE(data_b[j*p.batch_stride_b + b_offset + iybs + iqs + y_offset]),
+                 0, 0);
+    } else {
+        return vec4(FLOAT_TYPE(data_b[j*p.batch_stride_b + b_offset + iybs + iqs]),
+                 0, 0, 0);
+    }
+}
+
+void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i, bool lastiter)
+{
+    const uint col = i*AGX_EFF_BS + K_PER_ITER*tid;
+    const uint iqs = (col%QUANT_K)/QUANT_R; // quant index
+    const uint iybs = col - col%QUANT_K; // y block start index
+
+#if K_PER_ITER == 8
+#if defined(DATA_A_Q8_0)
+    f16vec2 b00[NUM_COLS], b01[NUM_COLS], b10[NUM_COLS], b11[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint bidx = (j*p.batch_stride_b + b_offset + iybs + iqs) >> 2u;
+        const B_TYPEV4 bv0 = data_b_v4[bidx];
+        const B_TYPEV4 bv1 = data_b_v4[bidx + 1u];
+        b00[j] = f16vec2(bv0.xy);
+        b01[j] = f16vec2(bv0.zw);
+        b10[j] = f16vec2(bv1.xy);
+        b11[j] = f16vec2(bv1.zw);
+    }
+    uint ibi = first_row*p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = (ibi + col)/QUANT_K;
+        ibi += p.ncols;
+        const uint qoff = iqs >> 1u;
+        const f16vec2 v00 = f16vec2(unpack8(int32_t(data_a_packed16[a_offset + ib].qs[qoff])).xy);
+        const f16vec2 v01 = f16vec2(unpack8(int32_t(data_a_packed16[a_offset + ib].qs[qoff + 1u])).xy);
+        const f16vec2 v10 = f16vec2(unpack8(int32_t(data_a_packed16[a_offset + ib].qs[qoff + 2u])).xy);
+        const f16vec2 v11 = f16vec2(unpack8(int32_t(data_a_packed16[a_offset + ib].qs[qoff + 3u])).xy);
+        const FLOAT_TYPE d = FLOAT_TYPE(data_a[a_offset + ib].d);
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const f16vec2 acc = fma(b00[j], v00, fma(b01[j], v01, fma(b10[j], v10, b11[j] * v11)));
+            temp[j][n] = fma(d, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+        }
+    }
+#elif (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || defined(DATA_A_Q4_0)
+    f16vec2 bp0[NUM_COLS], bp1[NUM_COLS], bp2[NUM_COLS], bp3[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const vec4 bv02 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) >> 2u]);
+        const vec4 bv13 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs + y_offset) >> 2u]);
+        bp0[j] = f16vec2(bv02.x, bv13.x);
+        bp1[j] = f16vec2(bv02.y, bv13.y);
+        bp2[j] = f16vec2(bv02.z, bv13.z);
+        bp3[j] = f16vec2(bv02.w, bv13.w);
+    }
+    FLOAT_TYPE ds[NUM_ROWS];
+    uvec4 qb[NUM_ROWS];
+    uint ibi = first_row * p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = (ibi + col) / QUANT_K;
+        ibi += p.ncols;
+#if defined(DATA_A_MXFP4)
+        ds[n] = FLOAT_TYPE(e8m0_to_fp32(data_a[a_offset + ib].e));
+        qb[n] = uvec4(
+            uint(data_a[a_offset + ib].qs[iqs + 0u]),
+            uint(data_a[a_offset + ib].qs[iqs + 1u]),
+            uint(data_a[a_offset + ib].qs[iqs + 2u]),
+            uint(data_a[a_offset + ib].qs[iqs + 3u]));
+#else
+        ds[n] = FLOAT_TYPE(data_a[a_offset + ib].d);
+        const uint p0 = uint(data_a_packed16[a_offset + ib].qs[iqs >> 1u]);
+        const uint p1 = uint(data_a_packed16[a_offset + ib].qs[(iqs >> 1u) + 1u]);
+        qb[n] = uvec4(p0 & 0xFFu, p0 >> 8u, p1 & 0xFFu, p1 >> 8u);
+#endif
+    }
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const f16vec2 v0 = sh_agx_pair[qb[n].x];
+        const f16vec2 v1 = sh_agx_pair[qb[n].y];
+        const f16vec2 v2 = sh_agx_pair[qb[n].z];
+        const f16vec2 v3 = sh_agx_pair[qb[n].w];
+        const FLOAT_TYPE d = ds[n];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const f16vec2 acc = fma(bp0[j], v0, fma(bp1[j], v1, fma(bp2[j], v2, bp3[j] * v3)));
+            temp[j][n] = fma(d, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+        }
+    }
+#else
+    vec4 bv0s[NUM_COLS], bv1s[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+#if QUANT_R == 2
+        const vec4 bv02 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
+        const vec4 bv13 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs + y_offset) / 4]);
+        bv0s[j] = vec4(bv02.x, bv13.x, bv02.y, bv13.y);
+        bv1s[j] = vec4(bv02.z, bv13.z, bv02.w, bv13.w);
+#else
+        bv0s[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
+        bv1s[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4 + 1]);
+#endif
+    }
+    uint ibi = first_row*p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = (ibi + col)/QUANT_K;
+        ibi += p.ncols;
+        vec4 v = dequantize4(ib, iqs, a_offset);
+        vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
+        const vec2 dm = get_dm(ib, a_offset);
+        if (dm.y != 0) {
+            v = v * dm.x + dm.y;
+            v2 = v2 * dm.x + dm.y;
+        }
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            FLOAT_TYPE rowtmp = dot(bv0s[j], v) + dot(bv1s[j], v2);
+            if (dm.y == 0)
+                rowtmp *= dm.x;
+            temp[j][n] += rowtmp;
+        }
+    }
+#endif
+#else
+#if defined(DATA_A_F32)
+    if (!lastiter && ((p.ncols | a_offset | b_offset | p.batch_stride_b) & 3u) == 0u) {
+        vec4 bs[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            bs[j] = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + col) >> 2u]);
+        }
+        uint ibi = a_offset + first_row * p.ncols + col;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const vec4 v = data_a_packed128[ibi >> 2u];
+            ibi += p.ncols;
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                temp[j][n] += dot(v, bs[j]);
+            }
+        }
+        return;
+    }
+#endif
+    bool OOB_y, OOB_z, OOB_w;
+    vec4 bs[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        bs[j] = load_b(j, iybs, iqs, lastiter, OOB_y, OOB_z, OOB_w);
+    }
+    uint ibi = first_row*p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = (ibi + col)/QUANT_K;
+        ibi += p.ncols;
+        if (!OOB_w) {
+            const vec4 v = dequantize4(ib, iqs, a_offset);
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                temp[j][n] += dot(v, bs[j]);
+            }
+        } else if (!OOB_z) {
+            const vec2 v0 = dequantize(ib, iqs, a_offset);
+            const FLOAT_TYPE v1 = dequantize1(ib + 2/QUANT_R, iqs, a_offset);
+            const vec3 v = vec3(v0.x, v0.y, v1);
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                temp[j][n] += dot(v, bs[j].xyz);
+            }
+        } else if (!OOB_y) {
+            const vec2 v0 = dequantize(ib, iqs, a_offset);
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                temp[j][n] += dot(v0, bs[j].xy);
+            }
+        } else {
+            const FLOAT_TYPE v = dequantize1(ib, iqs, a_offset);
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                temp[j][n] = fma(v, bs[j].x, temp[j][n]);
+            }
+        }
+    }
+#endif
+}
+
+#if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16) || defined(DATA_A_F8_E4M3)
+void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint tid, const uint i)
+{
+    const uint col = i*AGX_EFF_BS + K_PER_ITER*tid;
+    const uint iqs = 0;
+    const uint iybs = col;
+    vec4 bs[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        bs[j] = data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4];
+    }
+    uint ibi = first_row*p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint ib = (ibi + col)/QUANT_K;
+        ibi += p.ncols;
+        const vec4 v = dequantize4_2aligned(ib, iqs, a_offset);
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            temp[j][n] += dot(v, bs[j]);
+        }
+    }
+}
+#endif
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    const uint tid = gl_LocalInvocationID.x & 31u;
+#else
+    const uint tid = gl_LocalInvocationID.x;
+#endif
+
+    get_offsets(a_offset, b_offset, d_offset);
+    const bool is_aligned_nonquant =
+        p.batch_stride_b % 4 == 0 && p.ncols % 4 == 0 &&
+        a_offset % 4 == 0 && b_offset % 4 == 0 &&
+        AGX_EFF_BS % 4 == 0 && K_PER_ITER == 4;
+
+    y_offset = QUANT_R == 1 ? 1 : QUANT_K/2;
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    uint num_iters = p.ncols / (K_PER_ITER * AGX_EFF_BS);
+    if (num_iters * K_PER_ITER * AGX_EFF_BS + K_PER_ITER*tid < p.ncols) {
+        num_iters++;
+    }
+    int unroll_count = 4;
+    uint unrolled_iters = num_iters & ~(unroll_count - 1);
+
+    uint i = 0;
+
+#if K_PER_ITER == 4
+    // If the K dimension is odd, we need lastiter==true on the last iteration
+    // so OOB is computed correctly. Skip some unrolling to make that happen.
+    if ((p.ncols & 3) != 0 &&
+        unrolled_iters == num_iters &&
+        unrolled_iters > 0) {
+        unrolled_iters -= unroll_count;
+    }
+    if (is_aligned_nonquant) {
+        while (i < unrolled_iters) {
+            // Manually partially unroll the loop
+            [[unroll]] for (uint k = 0; k < unroll_count; ++k) {
+                iter_aligned_nonquant(temp, first_row, num_rows, tid, i*K_PER_ITER);
+                i++;
+            }
+        }
+    } else {
+#endif
+    while (i < unrolled_iters) {
+        // Manually partially unroll the loop
+        [[unroll]] for (uint k = 0; k < unroll_count; ++k) {
+            iter(temp, first_row, num_rows, tid, i*K_PER_ITER, false);
+            i++;
+        }
+    }
+#if K_PER_ITER == 4
+    }
+#endif
+
+    unroll_count = 2;
+    unrolled_iters = num_iters & ~(unroll_count - 1);
+
+#if K_PER_ITER == 4
+    if ((p.ncols & 3) != 0 &&
+        unrolled_iters == num_iters &&
+        unrolled_iters > 0) {
+        unrolled_iters -= unroll_count;
+    }
+
+    if (is_aligned_nonquant) {
+        while (i < unrolled_iters && is_aligned_nonquant) {
+            // Manually partially unroll the loop
+            [[unroll]] for (uint k = 0; k < unroll_count; ++k) {
+                iter_aligned_nonquant(temp, first_row, num_rows, tid, i*K_PER_ITER);
+                i++;
+            }
+        }
+    } else {
+#endif
+    while (i < unrolled_iters) {
+        // Manually partially unroll the loop
+        [[unroll]] for (uint k = 0; k < unroll_count; ++k) {
+            iter(temp, first_row, num_rows, tid, i*K_PER_ITER, false);
+            i++;
+        }
+    }
+#if K_PER_ITER == 4
+    }
+#endif
+
+#if K_PER_ITER == 4
+    if (is_aligned_nonquant) {
+        while (i < num_iters) {
+            iter_aligned_nonquant(temp, first_row, num_rows, tid, i*K_PER_ITER);
+            i++;
+        }
+    } else {
+#endif
+    while (i < num_iters) {
+        iter(temp, first_row, num_rows, tid, i*K_PER_ITER, true);
+        i++;
+    }
+#if K_PER_ITER == 4
+    }
+#endif
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u;
+    const uint sg_id = gl_LocalInvocationID.x >> 5u;
+    const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg + sg_id);
+#else
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+#endif
+
+#if (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || defined(DATA_A_Q4_0)
+    init_agx_pair_lut();
+#elif defined(NEEDS_INIT_IQ_SHMEM)
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, min(NUM_ROWS, p.stride_d - first_row));
+    }
+}

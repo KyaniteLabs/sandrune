@@ -1,0 +1,906 @@
+#include "models.h"
+#define KYANITE_ENGRAM_V2_WITH_GGML
+#include "kyanite_engram_v2.hpp"
+
+#include "../llama-impl.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+
+static thread_local int32_t g_minicpm5_active_passes_override = 0;
+
+extern "C" {
+void llama_minicpm5_set_active_passes(int32_t passes) {
+    g_minicpm5_active_passes_override = passes;
+}
+int32_t llama_minicpm5_get_active_passes(void) {
+    return g_minicpm5_active_passes_override;
+}
+}
+
+namespace {
+
+static const char * getenv_minicpm5_or_lfm2(const char * primary, const char * fallback) {
+    const char * v = std::getenv(primary);
+    if (v && v[0] != '\0') {
+        return v;
+    }
+    v = std::getenv(fallback);
+    if (v && v[0] != '\0') {
+        return v;
+    }
+    return nullptr;
+}
+
+// Legacy 40-byte KLOOP4 (v4) header: struct.pack("<8sIIIIIIII", ...)
+struct kloop_legacy_v4_header {
+    char     magic[8];
+    uint32_t version;
+    uint32_t hidden_size;
+    uint32_t core_start;
+    uint32_t core_end;
+    uint32_t mixer_rank;
+    uint32_t delta_rms_match;
+    uint32_t n_mixers;
+    uint32_t reserved;
+};
+static_assert(sizeof(kloop_legacy_v4_header) == 40, "kloop_legacy_v4_header must be 40 bytes");
+
+// Canonical 64-byte KLOP v1/v2 header: exact bit-for-bit match with
+// v5/convert_loop_to_kloop_v2.py HEADER_FMT = "<4sIIIIIIIIIIIIfII"
+struct kloop_v2_header {
+    char     magic[4];          // "KLOP"
+    uint32_t version;           // 1 or 2 (or 4 when normalized from legacy KLOOP4)
+    uint32_t flags;             // bitmask of minicpm5_kloop_flags
+    uint32_t hidden_size;       // e.g. 2048
+    uint32_t core_start;        // e.g. 3 (MiniCPM5-15B-A2.5B)
+    uint32_t core_end;          // e.g. 23 (half-open [3, 23) = 20 core MoE layers)
+    uint32_t mixer_rank;        // e.g. 128
+    uint32_t n_mixers;          // e.g. 6: entry + sparse mixers (6, 10, 14, 18, 22)
+    uint32_t max_passes;        // e.g. 6 -> n_pass_slots = max_passes - 1
+    uint32_t num_moe_layers;    // e.g. 20 (or 0 if no router deltas)
+    uint32_t num_experts;       // e.g. 160 (or 0 if no router deltas)
+    uint32_t router_delta_rank; // e.g. 0 (bias-only) or 8 (bias + rank-8 gate delta)
+    uint32_t depth_scale_mode;  // 0=none, 1=inv_sqrt_pass, 2=inv_sqrt_T
+    float    halt_threshold;    // default 0.5f
+    uint32_t reserved0;         // 0
+    uint32_t reserved1;         // 0
+};
+static_assert(sizeof(kloop_v2_header) == 64, "kloop_v2_header must be 64 bytes");
+static_assert(offsetof(kloop_v2_header, flags) == 8, "flags offset mismatch");
+static_assert(offsetof(kloop_v2_header, max_passes) == 32, "max_passes offset mismatch");
+static_assert(offsetof(kloop_v2_header, depth_scale_mode) == 48, "depth_scale_mode offset mismatch");
+static_assert(offsetof(kloop_v2_header, halt_threshold) == 52, "halt_threshold offset mismatch");
+static_assert(offsetof(kloop_v2_header, reserved1) == 60, "reserved1 offset mismatch");
+
+static kloop_v2_header read_kloop_header_stream(std::ifstream & in, const std::string & path, bool & is_legacy_v4) {
+    char peek[8] = {};
+    if (!in.read(peek, sizeof(peek))) {
+        throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated magic in " + path);
+    }
+
+    if (std::memcmp(peek, "KLOOP4\0\0", 8) == 0) {
+        kloop_legacy_v4_header leg{};
+        std::memcpy(leg.magic, peek, 8);
+        if (!in.read(reinterpret_cast<char *>(&leg) + 8, sizeof(leg) - 8)) {
+            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated KLOOP4 header in " + path);
+        }
+        if (leg.version != 4) {
+            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: unsupported KLOOP4 version in " + path);
+        }
+        kloop_v2_header hdr{};
+        std::memcpy(hdr.magic, "KLOP", 4);
+        hdr.version           = 4;
+        hdr.flags             = leg.delta_rms_match ? MINICPM5_KLOOP_FLAG_DELTA_RMS_MATCH : 0u;
+        hdr.hidden_size       = leg.hidden_size;
+        hdr.core_start        = leg.core_start;
+        hdr.core_end          = leg.core_end;
+        hdr.mixer_rank        = leg.mixer_rank;
+        hdr.n_mixers          = leg.n_mixers;
+        hdr.max_passes        = 2;
+        hdr.num_moe_layers    = 0;
+        hdr.num_experts       = 0;
+        hdr.router_delta_rank = 0;
+        hdr.depth_scale_mode  = 0;
+        hdr.halt_threshold    = 0.5f;
+        hdr.reserved0         = 0;
+        hdr.reserved1         = 0;
+        is_legacy_v4          = true;
+        return hdr;
+    }
+
+    if (std::memcmp(peek, "KLOP", 4) == 0) {
+        kloop_v2_header hdr{};
+        std::memcpy(&hdr, peek, 8);
+        if (!in.read(reinterpret_cast<char *>(&hdr) + 8, sizeof(hdr) - 8)) {
+            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated KLOP header in " + path);
+        }
+        if (hdr.version != 1 && hdr.version != 2) {
+            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: unsupported KLOP version in " + path);
+        }
+        is_legacy_v4 = false;
+        return hdr;
+    }
+
+    throw std::runtime_error("MINICPM5_LOOP_ADAPTER: unrecognized magic in " + path);
+}
+
+static kloop_v2_header read_kloop_header_file(const std::string & path, bool & is_legacy_v4) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("MINICPM5_LOOP_ADAPTER: cannot open " + path);
+    }
+    return read_kloop_header_stream(in, path, is_legacy_v4);
+}
+
+} // namespace
+
+llama_model_minicpm5_moe::~llama_model_minicpm5_moe() {
+    if (loop_buf) {
+        ggml_backend_buffer_free(loop_buf);
+        loop_buf = nullptr;
+    }
+    if (loop_ctx) {
+        ggml_free(loop_ctx);
+        loop_ctx = nullptr;
+    }
+}
+
+void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
+    if (hparams.n_embd_head_k_full != hparams.n_embd_head_v_full) {
+        throw std::runtime_error("MiniCPM5 MoE requires equal key and value head sizes");
+    }
+
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead);
+    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
+    ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale);
+    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm);
+    ml.get_key(LLM_KV_EXPERT_GATING_FUNC,         hparams.expert_gating_func, false);
+
+    if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
+        hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
+    }
+
+    // Dynamic physical layer count (28L on MiniCPM5-15B-A2.5B, or any N-layer MiniCPM5-MoE)
+    loop_n_phys = (int) hparams.n_layer();
+    type = LLM_TYPE_UNKNOWN;
+
+    const char * env_adapter = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_ADAPTER", "LFM2_LOOP_ADAPTER");
+    if (env_adapter != nullptr) {
+        int passes = 2;
+        if (const char * env_p = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_PASSES", "LFM2_LOOP_PASSES")) {
+            passes = std::atoi(env_p);
+        }
+        float omega = 0.0f;
+        if (const char * env_o = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_CD_OMEGA", "LFM2_LOOP_CD_OMEGA")) {
+            omega = std::strtof(env_o, nullptr);
+        }
+        bool use_router_deltas = true;
+        if (const char * env_rd = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_ROUTER_DELTAS", "LFM2_LOOP_ROUTER_DELTAS")) {
+            use_router_deltas = std::atoi(env_rd) != 0;
+        }
+        // Ouro halting head is OFF by default; enabled explicitly via
+        // MINICPM5_LOOP_HALT_THRESH (> 0) or MINICPM5_LOOP_EARLY_EXIT=1 (or LFM2_* aliases).
+        bool  halt_requested  = false;
+        float halt_thresh_env = -1.0f;
+        if (const char * env_ee = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_EARLY_EXIT", "LFM2_LOOP_EARLY_EXIT")) {
+            if (std::atoi(env_ee) != 0) {
+                halt_requested = true;
+            }
+        }
+        if (const char * env_ht = getenv_minicpm5_or_lfm2("MINICPM5_LOOP_HALT_THRESH", "LFM2_LOOP_HALT_THRESH")) {
+            const float val = std::strtof(env_ht, nullptr);
+            if (val > 0.0f) {
+                halt_thresh_env = val;
+                halt_requested  = true;
+            } else {
+                halt_requested = false;
+            }
+        }
+
+        if (passes >= 2) {
+            bool is_legacy_v4 = false;
+            const kloop_v2_header hdr = read_kloop_header_file(env_adapter, is_legacy_v4);
+            if ((int64_t) hdr.hidden_size != (int64_t) hparams.n_embd) {
+                throw std::runtime_error("MINICPM5_LOOP_ADAPTER: hidden_size mismatch");
+            }
+            if (!(0 < (int) hdr.core_start && (int) hdr.core_start < (int) hdr.core_end && (int) hdr.core_end <= loop_n_phys)) {
+                throw std::runtime_error("MINICPM5_LOOP_ADAPTER: invalid core range for model n_layer");
+            }
+
+            loop_adapter_path      = env_adapter;
+            loop_passes            = passes;
+            loop_cd_omega          = omega;
+            loop_core_start        = (int) hdr.core_start;
+            loop_core_end          = (int) hdr.core_end;
+            loop_mixer_rank        = (int) hdr.mixer_rank;
+            loop_max_passes        = std::max(2, (int) hdr.max_passes);
+            loop_depth_scale_mode  = hdr.depth_scale_mode;
+            loop_flags             = hdr.flags;
+            loop_format_version    = hdr.version;
+            loop_is_legacy_v4      = is_legacy_v4;
+            loop_delta_rms_match   = (hdr.flags & MINICPM5_KLOOP_FLAG_DELTA_RMS_MATCH) != 0;
+            loop_use_cd            = std::fabs(omega) > 1e-6f;
+            loop_use_router_deltas = use_router_deltas;
+            loop_halt_requested    = halt_requested;
+            loop_halt_thresh_env   = halt_thresh_env;
+
+            // Pure KV-cache virtual layer expansion (MiniCPM5 has ZERO ShortConv / recurrent layers)
+            const int n_core  = loop_core_end - loop_core_start;
+            const int n_coda  = loop_n_phys - loop_core_end;
+            const int n_total = loop_n_phys + (loop_passes - 1) * n_core + (loop_use_cd ? n_coda : 0);
+            GGML_ASSERT(n_total <= (int) LLAMA_MAX_LAYERS);
+
+            auto copy_layer_hparams = [&](int dst, int src) {
+                hparams.n_head_arr[dst]        = hparams.n_head_arr[src];
+                hparams.n_head_kv_arr[dst]     = hparams.n_head_kv_arr[src];
+                hparams.n_ff_arr[dst]          = hparams.n_ff_arr[src];
+                hparams.n_ff_exp_arr[dst]      = hparams.n_ff_exp_arr[src];
+                hparams.n_expert_used_arr[dst] = hparams.n_expert_used_arr[src];
+                hparams.is_swa_impl[dst]       = hparams.is_swa_impl[src];
+                hparams.is_recr_impl[dst]      = hparams.is_recr_impl[src];
+            };
+
+            for (int p = 1; p < loop_passes; ++p) {
+                for (int il = loop_core_start; il < loop_core_end; ++il) {
+                    copy_layer_hparams(loop_core_slot(p, il), il);
+                }
+            }
+            if (loop_use_cd) {
+                for (int il = loop_core_end; il < loop_n_phys; ++il) {
+                    copy_layer_hparams(loop_cd_coda_slot(il), il);
+                }
+            }
+            hparams.n_layer_all = (uint32_t) n_total;
+
+            LLAMA_LOG_INFO("%s: Open-Channel v5 MiniCPM5 loop enabled: fmt=%s v%u flags=0x%x adapter=%s T=%d omega=%.3f core=[%d,%d) phys=%d -> logical=%d depth_mode=%u router_deltas=%d halt_req=%d\n",
+                __func__, loop_is_legacy_v4 ? "KLOOP4" : "KLOP", loop_format_version, loop_flags,
+                loop_adapter_path.c_str(), loop_passes, loop_cd_omega,
+                loop_core_start, loop_core_end, loop_n_phys, n_total,
+                loop_depth_scale_mode, loop_use_router_deltas ? 1 : 0, loop_halt_requested ? 1 : 0);
+        }
+    }
+}
+
+void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
+    LLAMA_LOAD_LOCALS;
+    const int64_t n_expert_shared = hparams.n_expert_shared;
+
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+    // output
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+
+    // if output is NULL, init from the input tok embed
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
+
+    const int64_t n_ff_exp = hparams.n_ff_exp();
+
+    const int n_phys = loop_n_phys > 0 ? loop_n_phys : n_layer;
+    for (int i = 0; i < n_phys; ++i) {
+        auto & layer = layers[i];
+
+        // attention pre-normalization
+        layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), {n_embd}, 0);
+
+        // attention projections
+        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+        // attention gating
+        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head_k * n_head}, 0);
+
+        // FFN pre-normalization
+        layer.ffn_norm      = create_tensor(tn(LLM_TENSOR_FFN_NORM,      "weight", i), {n_embd}, 0);
+
+        if (static_cast<uint32_t>(i) >= hparams.n_layer_dense_lead) {
+            // MoE layers
+            layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
+            layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), {n_expert}, 0);
+
+            // grouped expert weights
+            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+
+            // shared expert
+            if (n_expert_shared > 0) {
+                const int64_t n_ff_shexp = n_ff_exp * n_expert_shared;
+                layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp}, 0);
+                layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);
+                layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, 0);
+            }
+        } else {
+            // Dense layers
+            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+        }
+    }
+
+    // Share physical weights across virtual loop/LoopCD slots; each slot keeps isolated full-attention KV cache.
+    if (loop_active()) {
+        for (int p = 1; p < loop_passes; ++p) {
+            for (int il = loop_core_start; il < loop_core_end; ++il) {
+                layers[loop_core_slot(p, il)] = layers[il];
+            }
+        }
+        if (loop_use_cd) {
+            for (int il = loop_core_end; il < n_phys; ++il) {
+                layers[loop_cd_coda_slot(il)] = layers[il];
+            }
+        }
+
+        // Load .kloop (legacy KLOOP4 v4 or KLOP v1/v2) tensors directly onto target layer device
+        std::ifstream in(loop_adapter_path, std::ios::binary);
+        if (!in) {
+            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: cannot reopen " + loop_adapter_path);
+        }
+        bool is_legacy_v4 = false;
+        const kloop_v2_header hdr = read_kloop_header_stream(in, loop_adapter_path, is_legacy_v4);
+
+        const int64_t D            = (int64_t) hdr.hidden_size;
+        const int64_t R            = (int64_t) hdr.mixer_rank;
+        const size_t  n_mix        = (size_t) hdr.n_mixers;
+        const int     n_pass_slots = std::max(1, (int) hdr.max_passes - 1);
+
+        const bool has_pass_scales  = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_PASS_SCALES) != 0);
+        const bool has_router_bias  = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_ROUTER_BIAS) != 0)
+                                      && hdr.num_moe_layers > 0 && hdr.num_experts > 0;
+        const bool has_router_lora  = has_router_bias && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_ROUTER_LORA) != 0)
+                                      && hdr.router_delta_rank > 0;
+        const bool has_halting_head = !is_legacy_v4 && hdr.version >= 2 && ((hdr.flags & MINICPM5_KLOOP_FLAG_HAS_HALTING_HEAD) != 0);
+
+        // Section 1: Open-Channel mixers (+ optional per-pass scales)
+        struct raw_mixer_blob {
+            int32_t            layer_id;
+            float              tanh_ds;
+            std::vector<float> norm_h;
+            std::vector<float> norm_s;
+            std::vector<float> w_down;
+            std::vector<float> w_up;
+            std::vector<float> tanh_gate;
+            std::vector<float> pass_scales;
+        };
+        std::vector<raw_mixer_blob> blobs(n_mix);
+        for (size_t m = 0; m < n_mix; ++m) {
+            auto & b = blobs[m];
+            in.read(reinterpret_cast<char *>(&b.layer_id), sizeof(b.layer_id));
+            in.read(reinterpret_cast<char *>(&b.tanh_ds),  sizeof(b.tanh_ds));
+            b.norm_h.resize((size_t) D);
+            b.norm_s.resize((size_t) D);
+            b.w_down.resize((size_t) (R * 2 * D));
+            b.w_up.resize((size_t) (D * R));
+            b.tanh_gate.resize((size_t) D);
+            in.read(reinterpret_cast<char *>(b.norm_h.data()),    (std::streamsize) (b.norm_h.size()    * sizeof(float)));
+            in.read(reinterpret_cast<char *>(b.norm_s.data()),    (std::streamsize) (b.norm_s.size()    * sizeof(float)));
+            in.read(reinterpret_cast<char *>(b.w_down.data()),    (std::streamsize) (b.w_down.size()    * sizeof(float)));
+            in.read(reinterpret_cast<char *>(b.w_up.data()),      (std::streamsize) (b.w_up.size()      * sizeof(float)));
+            in.read(reinterpret_cast<char *>(b.tanh_gate.data()), (std::streamsize) (b.tanh_gate.size() * sizeof(float)));
+            if (has_pass_scales) {
+                b.pass_scales.resize((size_t) n_pass_slots);
+                in.read(reinterpret_cast<char *>(b.pass_scales.data()), (std::streamsize) (b.pass_scales.size() * sizeof(float)));
+            }
+            if (!in) {
+                throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated mixer data in " + loop_adapter_path);
+            }
+        }
+
+        // Section 2: Pass-Conditioned MoE Router Deltas (bias + optional rank-r LoRA)
+        std::vector<int32_t> raw_moe_layer_ids;
+        std::vector<float>   raw_router_bias;
+        std::vector<float>   raw_router_lora_down;
+        std::vector<float>   raw_router_lora_up;
+        const int64_t n_moe_l  = (int64_t) hdr.num_moe_layers;
+        const int64_t n_exp    = (int64_t) hdr.num_experts;
+        const int64_t r_rank   = (int64_t) hdr.router_delta_rank;
+        if (has_router_bias) {
+            if (n_exp != (int64_t) hparams.n_expert) {
+                throw std::runtime_error("MINICPM5_LOOP_ADAPTER: router num_experts mismatch");
+            }
+            raw_moe_layer_ids.resize((size_t) n_moe_l);
+            raw_router_bias.resize((size_t) (n_pass_slots * n_moe_l * n_exp));
+            in.read(reinterpret_cast<char *>(raw_moe_layer_ids.data()), (std::streamsize) (raw_moe_layer_ids.size() * sizeof(int32_t)));
+            in.read(reinterpret_cast<char *>(raw_router_bias.data()),   (std::streamsize) (raw_router_bias.size()   * sizeof(float)));
+            if (has_router_lora) {
+                raw_router_lora_down.resize((size_t) (n_pass_slots * r_rank * D));
+                raw_router_lora_up.resize((size_t) (n_pass_slots * n_moe_l * n_exp * r_rank));
+                in.read(reinterpret_cast<char *>(raw_router_lora_down.data()), (std::streamsize) (raw_router_lora_down.size() * sizeof(float)));
+                in.read(reinterpret_cast<char *>(raw_router_lora_up.data()),   (std::streamsize) (raw_router_lora_up.size()   * sizeof(float)));
+            }
+            if (!in) {
+                throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated router delta data in " + loop_adapter_path);
+            }
+        }
+
+        // Section 3: Optional Ouro Halting Head
+        std::vector<float> raw_halt_norm;
+        std::vector<float> raw_halt_proj_w;
+        std::vector<float> raw_halt_proj_b;
+        if (has_halting_head) {
+            raw_halt_norm.resize((size_t) D);
+            raw_halt_proj_w.resize((size_t) D);
+            raw_halt_proj_b.resize(1);
+            in.read(reinterpret_cast<char *>(raw_halt_norm.data()),   (std::streamsize) (raw_halt_norm.size()   * sizeof(float)));
+            in.read(reinterpret_cast<char *>(raw_halt_proj_w.data()), (std::streamsize) (raw_halt_proj_w.size() * sizeof(float)));
+            in.read(reinterpret_cast<char *>(raw_halt_proj_b.data()), (std::streamsize) (raw_halt_proj_b.size() * sizeof(float)));
+            if (!in) {
+                throw std::runtime_error("MINICPM5_LOOP_ADAPTER: truncated halting head data in " + loop_adapter_path);
+            }
+        }
+
+        const size_t n_tensors =
+            n_mix * 5
+            + (has_router_bias ? (size_t) (n_pass_slots * n_moe_l) : 0)
+            + (has_router_lora ? (size_t) (n_pass_slots + n_pass_slots * n_moe_l) : 0)
+            + (has_halting_head ? 3 : 0)
+            + 16;
+
+        ggml_init_params gp = {
+            /*.mem_size   =*/ n_tensors * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        loop_ctx = ggml_init(gp);
+        if (!loop_ctx) {
+            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: ggml_init failed");
+        }
+
+        loop_layer_mixers.assign((size_t) n_phys, minicpm5_v5_mixer{});
+        std::vector<minicpm5_v5_mixer *> targets;
+        targets.reserve(n_mix);
+
+        for (size_t m = 0; m < n_mix; ++m) {
+            const auto & b = blobs[m];
+            minicpm5_v5_mixer * dst = nullptr;
+            if (b.layer_id == -1) {
+                dst = &loop_entry_mixer;
+            } else if (b.layer_id >= 0 && b.layer_id < n_phys) {
+                dst = &loop_layer_mixers[(size_t) b.layer_id];
+            } else {
+                throw std::runtime_error("MINICPM5_LOOP_ADAPTER: mixer layer_id out of range");
+            }
+            dst->layer_id         = b.layer_id;
+            dst->tanh_delta_scale = b.tanh_ds;
+            dst->pass_scales      = b.pass_scales;
+            dst->norm_h           = ggml_new_tensor_1d(loop_ctx, GGML_TYPE_F32, D);
+            dst->norm_s           = ggml_new_tensor_1d(loop_ctx, GGML_TYPE_F32, D);
+            dst->w_down           = ggml_new_tensor_2d(loop_ctx, GGML_TYPE_F32, 2 * D, R);
+            dst->w_up             = ggml_new_tensor_2d(loop_ctx, GGML_TYPE_F32, R, D);
+            dst->tanh_gate        = ggml_new_tensor_1d(loop_ctx, GGML_TYPE_F32, D);
+            ggml_format_name(dst->norm_h,    "kloop.m%d.norm_h",    b.layer_id);
+            ggml_format_name(dst->norm_s,    "kloop.m%d.norm_s",    b.layer_id);
+            ggml_format_name(dst->w_down,    "kloop.m%d.w_down",    b.layer_id);
+            ggml_format_name(dst->w_up,      "kloop.m%d.w_up",      b.layer_id);
+            ggml_format_name(dst->tanh_gate, "kloop.m%d.tanh_gate", b.layer_id);
+            targets.push_back(dst);
+        }
+
+        loop_router = minicpm5_router_deltas{};
+        if (has_router_bias) {
+            loop_router.max_pass_slots    = n_pass_slots;
+            loop_router.num_moe_layers    = (int32_t) n_moe_l;
+            loop_router.num_experts       = (int32_t) n_exp;
+            loop_router.router_delta_rank = has_router_lora ? (int32_t) r_rank : 0;
+            loop_router.phys_to_moe_idx.assign((size_t) n_phys, -1);
+            for (int64_t l = 0; l < n_moe_l; ++l) {
+                const int32_t lid = raw_moe_layer_ids[(size_t) l];
+                if (lid < 0 || lid >= n_phys) {
+                    throw std::runtime_error("MINICPM5_LOOP_ADAPTER: moe_layer_id out of range");
+                }
+                loop_router.phys_to_moe_idx[(size_t) lid] = (int32_t) l;
+            }
+            loop_router.bias.resize((size_t) (n_pass_slots * n_moe_l), nullptr);
+            for (int p = 0; p < n_pass_slots; ++p) {
+                for (int64_t l = 0; l < n_moe_l; ++l) {
+                    const size_t flat = (size_t) (p * n_moe_l + l);
+                    ggml_tensor * tb = ggml_new_tensor_1d(loop_ctx, GGML_TYPE_F32, n_exp);
+                    ggml_format_name(tb, "kloop.r_bias.p%d.l%d", p + 1, raw_moe_layer_ids[(size_t) l]);
+                    loop_router.bias[flat] = tb;
+                }
+            }
+            if (has_router_lora) {
+                loop_router.lora_down.resize((size_t) n_pass_slots, nullptr);
+                loop_router.lora_up.resize((size_t) (n_pass_slots * n_moe_l), nullptr);
+                for (int p = 0; p < n_pass_slots; ++p) {
+                    ggml_tensor * td = ggml_new_tensor_2d(loop_ctx, GGML_TYPE_F32, D, r_rank);
+                    ggml_format_name(td, "kloop.r_lora_down.p%d", p + 1);
+                    loop_router.lora_down[(size_t) p] = td;
+                    for (int64_t l = 0; l < n_moe_l; ++l) {
+                        const size_t flat = (size_t) (p * n_moe_l + l);
+                        ggml_tensor * tu = ggml_new_tensor_2d(loop_ctx, GGML_TYPE_F32, r_rank, n_exp);
+                        ggml_format_name(tu, "kloop.r_lora_up.p%d.l%d", p + 1, raw_moe_layer_ids[(size_t) l]);
+                        loop_router.lora_up[flat] = tu;
+                    }
+                }
+            }
+        }
+
+        loop_halt = minicpm5_halting_head{};
+        if (has_halting_head) {
+            loop_halt.loaded         = true;
+            loop_halt.halt_threshold = (loop_halt_thresh_env > 0.0f) ? loop_halt_thresh_env : hdr.halt_threshold;
+            loop_halt.enabled        = loop_halt_requested;
+            loop_halt.norm_weight    = ggml_new_tensor_1d(loop_ctx, GGML_TYPE_F32, D);
+            loop_halt.proj_weight    = ggml_new_tensor_2d(loop_ctx, GGML_TYPE_F32, D, 1);
+            loop_halt.proj_bias      = ggml_new_tensor_1d(loop_ctx, GGML_TYPE_F32, 1);
+            ggml_set_name(loop_halt.norm_weight, "kloop.halt.norm_weight");
+            ggml_set_name(loop_halt.proj_weight, "kloop.halt.proj_weight");
+            ggml_set_name(loop_halt.proj_bias,   "kloop.halt.proj_bias");
+        }
+
+        auto * dev  = dev_layer(loop_core_start);
+        auto * buft = dev ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
+        loop_buf    = ggml_backend_alloc_ctx_tensors_from_buft(loop_ctx, buft);
+        if (!loop_buf) {
+            throw std::runtime_error("MINICPM5_LOOP_ADAPTER: backend tensor alloc failed");
+        }
+        ggml_backend_buffer_set_usage(loop_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        for (size_t m = 0; m < n_mix; ++m) {
+            const auto & b = blobs[m];
+            minicpm5_v5_mixer * dst = targets[m];
+            ggml_backend_tensor_set(dst->norm_h,    b.norm_h.data(),    0, b.norm_h.size()    * sizeof(float));
+            ggml_backend_tensor_set(dst->norm_s,    b.norm_s.data(),    0, b.norm_s.size()    * sizeof(float));
+            ggml_backend_tensor_set(dst->w_down,    b.w_down.data(),    0, b.w_down.size()    * sizeof(float));
+            ggml_backend_tensor_set(dst->w_up,      b.w_up.data(),      0, b.w_up.size()      * sizeof(float));
+            ggml_backend_tensor_set(dst->tanh_gate, b.tanh_gate.data(), 0, b.tanh_gate.size() * sizeof(float));
+        }
+
+        if (has_router_bias) {
+            for (int p = 0; p < n_pass_slots; ++p) {
+                for (int64_t l = 0; l < n_moe_l; ++l) {
+                    const size_t flat   = (size_t) (p * n_moe_l + l);
+                    const size_t offset = flat * (size_t) n_exp;
+                    ggml_backend_tensor_set(loop_router.bias[flat], raw_router_bias.data() + offset, 0, (size_t) n_exp * sizeof(float));
+                }
+            }
+            if (has_router_lora) {
+                for (int p = 0; p < n_pass_slots; ++p) {
+                    const size_t down_off = (size_t) p * (size_t) (r_rank * D);
+                    ggml_backend_tensor_set(loop_router.lora_down[(size_t) p], raw_router_lora_down.data() + down_off, 0, (size_t) (r_rank * D) * sizeof(float));
+                    for (int64_t l = 0; l < n_moe_l; ++l) {
+                        const size_t flat   = (size_t) (p * n_moe_l + l);
+                        const size_t up_off = flat * (size_t) (n_exp * r_rank);
+                        ggml_backend_tensor_set(loop_router.lora_up[flat], raw_router_lora_up.data() + up_off, 0, (size_t) (n_exp * r_rank) * sizeof(float));
+                    }
+                }
+            }
+        }
+
+        if (has_halting_head) {
+            ggml_backend_tensor_set(loop_halt.norm_weight, raw_halt_norm.data(),   0, raw_halt_norm.size()   * sizeof(float));
+            ggml_backend_tensor_set(loop_halt.proj_weight, raw_halt_proj_w.data(), 0, raw_halt_proj_w.size() * sizeof(float));
+            ggml_backend_tensor_set(loop_halt.proj_bias,   raw_halt_proj_b.data(), 0, raw_halt_proj_b.size() * sizeof(float));
+        }
+
+        LLAMA_LOG_INFO("%s: loaded %zu MiniCPM5 mixers (pass_scales=%d), router_bias=%d (lora_r=%lld, moe_layers=%lld, experts=%lld), halt_head=%d (enabled=%d, thresh=%.3f), total=%.2f MiB on %s\n",
+            __func__, n_mix, has_pass_scales ? 1 : 0,
+            has_router_bias ? 1 : 0, (long long) (has_router_lora ? r_rank : 0), (long long) n_moe_l, (long long) n_exp,
+            has_halting_head ? 1 : 0, loop_halt.enabled ? 1 : 0, loop_halt.halt_threshold,
+            ggml_backend_buffer_get_size(loop_buf) / (1024.0 * 1024.0),
+            ggml_backend_buffer_name(loop_buf));
+    }
+    // Kyanite Engram v2 (qwen4_ple Q8_0) — 100% no-op unless KYANITE_ENGRAM_PATH is set
+    kyanite::engram_v2::Registry::attach(this, n_embd, n_vocab);
+}
+
+std::unique_ptr<llm_graph_context> llama_model_minicpm5_moe::build_arch_graph(const llm_graph_params & params) const {
+    return std::make_unique<graph>(params);
+}
+
+llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+
+    ggml_tensor * cur;
+    ggml_tensor * inpL;
+
+    inpL = build_inp_embd(model.tok_embd);
+
+    // inp_pos - contains the positions
+    ggml_tensor * inp_pos = build_inp_pos();
+    auto * inp_attn = build_attn_inp_kv();
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    // Kyanite Engram v2 (qwen4_ple Q8_0) — nullptr & zero overhead unless KYANITE_ENGRAM_PATH is set
+    auto * keng_inp = kyanite::engram_v2::attach_graph_input(ctx0, res, &model, ubatch, n_tokens);
+
+    const float kq_scale = 1.0f/sqrtf(float(n_embd_head));
+
+    const auto * mcpm5 = dynamic_cast<const llama_model_minicpm5_moe *>(&model);
+
+    auto run_minicpm5_layer = [&](ggml_tensor * h_in, int phys_il, int slot, int pass_idx, bool apply_out_ids) -> ggml_tensor * {
+        res->t_layer_inp[slot] = h_in;
+
+        ggml_tensor * inpSA = h_in;
+
+        // attention pre-normalization (pre)
+        ggml_tensor * h_norm = build_norm(h_in,
+                model.layers[slot].attn_norm, NULL,
+                LLM_NORM_RMS, slot);
+        cb(h_norm, "attn_norm", slot);
+
+        // self-attention (100% full gated-GQA attention, pure KV-cache slot remapping)
+        ggml_tensor * h_attn = nullptr;
+        {
+            ggml_tensor * attn_inp = h_norm;  // save input for gate computation
+
+            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[slot], h_norm,
+                    n_embd_head, n_head, n_head_kv, slot);
+
+            // compute gate from input
+            ggml_tensor * gate = build_lora_mm(model.layers[slot].wqkv_gate, attn_inp);
+            cb(gate, "attn_gate_proj", slot);
+
+            Qcur = build_rope(Qcur, inp_pos, slot);
+            cb(Qcur, "Qcur_rope", slot);
+
+            Kcur = build_rope(Kcur, inp_pos, slot);
+            cb(Kcur, "Kcur_rope", slot);
+
+            h_attn = build_attn(inp_attn,
+                    NULL, NULL,  // wo will be applied after gating
+                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, slot);
+            cb(h_attn, "attn_out", slot);
+
+            // attention gating: attn_out * sigmoid(gate) BEFORE o_proj
+            gate = ggml_sigmoid(ctx0, gate);
+            cb(gate, "attn_gate_sig", slot);
+            h_attn = ggml_mul(ctx0, h_attn, gate);
+            cb(h_attn, "attn_gated", slot);
+
+            // now apply output projection
+            h_attn = build_lora_mm(model.layers[slot].wo, h_attn);
+            cb(h_attn, "attn_o_proj", slot);
+        }
+
+        if (apply_out_ids && inp_out_ids) {
+            h_attn = ggml_get_rows(ctx0, h_attn, inp_out_ids);
+            inpSA  = ggml_get_rows(ctx0, inpSA,  inp_out_ids);
+        }
+
+        ggml_tensor * ffn_inp = ggml_add(ctx0, h_attn, inpSA);
+        cb(ffn_inp, "ffn_inp", slot);
+
+        // FFN pre-normalization (pre)
+        ggml_tensor * h_ffn = build_norm(ffn_inp,
+                model.layers[slot].ffn_norm, NULL,
+                LLM_NORM_RMS, slot);
+        cb(h_ffn, "ffn_norm", slot);
+
+        // MoE or dense FFN
+        ggml_tensor * h_mlp = nullptr;
+        if (static_cast<uint32_t>(phys_il) >= hparams.n_layer_dense_lead) {
+            // Pass 1 (pass_idx == 0) is STRICTLY bypassed — zero extra graph nodes, bitwise identical to stock.
+            ggml_tensor * router_logits_in = nullptr;
+            if (pass_idx >= 1 && mcpm5 && mcpm5->loop_use_router_deltas &&
+                mcpm5->loop_router.num_moe_layers > 0 &&
+                phys_il >= 0 && phys_il < (int) mcpm5->loop_router.phys_to_moe_idx.size()) {
+                const int moe_idx = mcpm5->loop_router.phys_to_moe_idx[(size_t) phys_il];
+                if (moe_idx >= 0) {
+                    const int p_slot = std::min(pass_idx - 1, mcpm5->loop_router.max_pass_slots - 1);
+                    const int flat   = p_slot * mcpm5->loop_router.num_moe_layers + moe_idx;
+
+                    // Standard router projection: [n_expert, n_tokens]
+                    ggml_tensor * r_logits = build_lora_mm(model.layers[slot].ffn_gate_inp, h_ffn);
+                    cb(r_logits, "ffn_moe_logits", slot);
+
+                    // 1. Additive per-pass router bias: [E] broadcast over [E, N]
+                    r_logits = ggml_add(ctx0, r_logits, mcpm5->loop_router.bias[(size_t) flat]);
+
+                    // 2. Optional rank-r input-dependent gate delta (matches PassConditionedRouterDeltas)
+                    if (mcpm5->loop_router.router_delta_rank > 0 &&
+                        !mcpm5->loop_router.lora_down.empty() &&
+                        !mcpm5->loop_router.lora_up.empty()) {
+                        ggml_tensor * h_ffn_norm = ggml_rms_norm(ctx0, h_ffn, 1e-6f);
+                        ggml_tensor * proj       = ggml_mul_mat(ctx0, mcpm5->loop_router.lora_down[(size_t) p_slot], h_ffn_norm);
+                        ggml_tensor * lora_delta = ggml_mul_mat(ctx0, mcpm5->loop_router.lora_up[(size_t) flat], proj);
+                        r_logits = ggml_add(ctx0, r_logits, lora_delta);
+                    }
+                    cb(r_logits, "ffn_moe_logits_kloop_v5", slot);
+                    router_logits_in = r_logits;
+                }
+            }
+
+            // Inject modified logits via probs_in so build_moe_ffn runs:
+            //   sigmoid(logits_eff) + ffn_exp_probs_b -> top-k -> norm -> * routed_scaling_factor -> expert FFN
+            ggml_tensor * moe_out = build_moe_ffn(h_ffn,
+                    model.layers[slot].ffn_gate_inp,
+                    model.layers[slot].ffn_up_exps,
+                    model.layers[slot].ffn_gate_exps,
+                    model.layers[slot].ffn_down_exps,
+                    model.layers[slot].ffn_exp_probs_b,
+                    n_expert, n_expert_used,
+                    LLM_FFN_SILU,
+                    hparams.expert_weights_norm,
+                    hparams.expert_weights_scale,
+                    (llama_expert_gating_func_type) hparams.expert_gating_func,
+                    slot,
+                    router_logits_in);
+            cb(moe_out, "ffn_moe_out", slot);
+
+            // shared expert
+            if (hparams.n_expert_shared > 0) {
+                ggml_tensor * ffn_shexp = build_ffn(h_ffn,
+                        model.layers[slot].ffn_up_shexp,   NULL,
+                        model.layers[slot].ffn_gate_shexp, NULL,
+                        model.layers[slot].ffn_down_shexp, NULL,
+                        NULL,
+                        LLM_FFN_SILU, LLM_FFN_PAR, slot);
+                cb(ffn_shexp, "ffn_shexp", slot);
+
+                h_mlp = ggml_add(ctx0, moe_out, ffn_shexp);
+                cb(h_mlp, "ffn_out", slot);
+            } else {
+                h_mlp = moe_out;
+            }
+        } else {
+            // dense layer
+            h_mlp = build_ffn(h_ffn,
+                    model.layers[slot].ffn_up,   NULL,
+                    model.layers[slot].ffn_gate, NULL,
+                    model.layers[slot].ffn_down, NULL,
+                    NULL,
+                    LLM_FFN_SILU, LLM_FFN_PAR, slot);
+            cb(h_mlp, "ffn_out", slot);
+        }
+
+        ggml_tensor * h_out = ggml_add(ctx0, h_mlp, ffn_inp);
+        h_out = build_cvec(h_out, phys_il);
+        if (keng_inp) {
+            h_out = keng_inp->build_apply(ctx0, h_out, phys_il, pass_idx, apply_out_ids ? inp_out_ids : nullptr);
+        }
+        cb(h_out, "l_out", slot);
+        return h_out;
+    };
+
+    const int32_t minicpm5_eff_passes = (mcpm5 && mcpm5->loop_active())
+        ? (g_minicpm5_active_passes_override > 0
+            ? std::min<int32_t>(g_minicpm5_active_passes_override, mcpm5->loop_passes)
+            : mcpm5->loop_passes)
+        : 1;
+
+    if (!mcpm5 || !mcpm5->loop_active() || minicpm5_eff_passes <= 1) {
+        const int n_run = (mcpm5 && mcpm5->loop_n_phys > 0) ? mcpm5->loop_n_phys : (int) n_layer;
+        for (int il = 0; il < n_run; ++il) {
+            inpL = run_minicpm5_layer(inpL, il, il, 0, il == n_run - 1);
+        }
+    } else {
+        auto build_v5_mixer = [&](const minicpm5_v5_mixer & m, ggml_tensor * h, ggml_tensor * s_prev, int pass_idx, int total_passes) -> ggml_tensor * {
+            // h, s_prev: [D, N] F32
+            ggml_tensor * h_rms = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, h)), 1.0f, 1e-6f));
+            ggml_tensor * s_rms = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, s_prev)), 1.0f, 1e-6f));
+            ggml_tensor * sf_matched = ggml_mul(ctx0, s_prev, ggml_div(ctx0, h_rms, s_rms));
+
+            ggml_tensor * nh  = ggml_mul(ctx0, ggml_rms_norm(ctx0, h, 1e-6f),          m.norm_h);
+            ggml_tensor * ns  = ggml_mul(ctx0, ggml_rms_norm(ctx0, sf_matched, 1e-6f), m.norm_s);
+            ggml_tensor * cat = ggml_concat(ctx0, nh, ns, 0); // [2*D, N]
+
+            ggml_tensor * hid       = ggml_silu(ctx0, ggml_mul_mat(ctx0, m.w_down, cat)); // [R, N]
+            ggml_tensor * raw_delta = ggml_mul_mat(ctx0, m.w_up, hid);                    // [D, N]
+
+            // Depth-safe v5 scaling: learned pass_scales[p-1] * causal 1/sqrt(pass_idx) (or 1/sqrt(T-1))
+            float learned_scale = 1.0f;
+            if (!m.pass_scales.empty()) {
+                const int p_slot = std::min(std::max(pass_idx - 1, 0), (int) m.pass_scales.size() - 1);
+                learned_scale = m.pass_scales[(size_t) p_slot];
+            }
+            float decay = 1.0f;
+            if (mcpm5->loop_depth_scale_mode == 1) {
+                decay = 1.0f / std::sqrt((float) std::max(1, pass_idx));
+            } else if (mcpm5->loop_depth_scale_mode == 2) {
+                decay = 1.0f / std::sqrt((float) std::max(1, total_passes - 1));
+            }
+            const float p_factor = learned_scale * decay;
+
+            ggml_tensor * delta = nullptr;
+            if (mcpm5->loop_delta_rms_match) {
+                ggml_tensor * d_rms         = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, raw_delta)), 1.0f, 1e-6f));
+                ggml_tensor * d_rms_clamped = ggml_clamp(ctx0, d_rms, 1.0f, 1e30f);
+                const float   eff_scale     = m.tanh_delta_scale * p_factor;
+                ggml_tensor * scale         = ggml_scale(ctx0, ggml_div(ctx0, h_rms, d_rms_clamped), eff_scale);
+                delta = ggml_mul(ctx0, ggml_mul(ctx0, raw_delta, scale), m.tanh_gate);
+            } else {
+                delta = ggml_mul(ctx0, ggml_scale(ctx0, raw_delta, p_factor), m.tanh_gate);
+            }
+            return ggml_add(ctx0, h, delta);
+        };
+
+        const int n_phys     = mcpm5->loop_n_phys;
+        const int core_start = mcpm5->loop_core_start;
+        const int core_end   = mcpm5->loop_core_end;
+        const int passes     = minicpm5_eff_passes;
+
+        // 1. Preamble (L0 .. core_start - 1) — pass_idx = 0 (stock identity)
+        for (int il = 0; il < core_start; ++il) {
+            inpL = run_minicpm5_layer(inpL, il, il, 0, false);
+        }
+
+        // 2. Recurrent Core (core_start .. core_end - 1) x T passes with strict per-pass KV isolation
+        ggml_tensor * h_entry = inpL;
+        std::vector<ggml_tensor *> prev_pass_states((size_t) n_phys, nullptr);
+        ggml_tensor * h_prev_end         = nullptr;
+        ggml_tensor * h_pass1_core       = nullptr;
+        ggml_tensor * h_before_last_pass = nullptr;
+
+        for (int p = 0; p < passes; ++p) {
+            ggml_tensor * h_cur = (p == 0)
+                ? h_entry
+                : build_v5_mixer(mcpm5->loop_entry_mixer, h_entry, h_prev_end, p, passes);
+            std::vector<ggml_tensor *> cur_pass_states((size_t) n_phys, nullptr);
+
+            for (int il = core_start; il < core_end; ++il) {
+                const int slot = mcpm5->loop_core_slot(p, il);
+                h_cur = run_minicpm5_layer(h_cur, il, slot, p, false);
+                if (il < (int) mcpm5->loop_layer_mixers.size() && mcpm5->loop_layer_mixers[(size_t) il].layer_id == il) {
+                    if (p > 0 && prev_pass_states[(size_t) il] != nullptr) {
+                        h_cur = build_v5_mixer(mcpm5->loop_layer_mixers[(size_t) il], h_cur, prev_pass_states[(size_t) il], p, passes);
+                    }
+                    cur_pass_states[(size_t) il] = h_cur;
+                }
+            }
+
+            if (p == 0) {
+                h_pass1_core = h_cur;
+            }
+            if (p == passes - 2) {
+                h_before_last_pass = h_cur;
+            }
+            prev_pass_states = std::move(cur_pass_states);
+            h_prev_end       = h_cur;
+        }
+
+        // Optional Ouro halting head evaluated on post-Pass-1 core state (env-gated via MINICPM5_LOOP_HALT_THRESH)
+        if (mcpm5->loop_halt.loaded && mcpm5->loop_halt.enabled && h_pass1_core != nullptr) {
+            ggml_tensor * hn    = ggml_mul(ctx0, ggml_rms_norm(ctx0, h_pass1_core, 1e-6f), mcpm5->loop_halt.norm_weight);
+            ggml_tensor * hlog  = ggml_add(ctx0, ggml_mul_mat(ctx0, mcpm5->loop_halt.proj_weight, hn), mcpm5->loop_halt.proj_bias);
+            ggml_tensor * phalt = ggml_sigmoid(ctx0, hlog); // [1, n_tokens]
+            ggml_set_name(phalt, "kloop.p_halt");
+            ggml_set_output(phalt);
+            ggml_build_forward_expand(gf, phalt);
+            cb(phalt, "kloop.p_halt", -1);
+        }
+
+        // 3. Final Coda (core_end .. n_phys - 1) — pass_idx = 0
+        ggml_tensor * h_final = h_prev_end;
+        for (int il = core_end; il < n_phys; ++il) {
+            h_final = run_minicpm5_layer(h_final, il, il, 0, il == n_phys - 1);
+        }
+
+        // 4. Optional LoopCD-Hidden contrastive decoding (h_final + omega * (h_final - h_prev_coda))
+        if (mcpm5->loop_use_cd && h_before_last_pass != nullptr) {
+            ggml_tensor * h_prev_coda = h_before_last_pass;
+            for (int il = core_end; il < n_phys; ++il) {
+                const int slot = mcpm5->loop_cd_coda_slot(il);
+                h_prev_coda = run_minicpm5_layer(h_prev_coda, il, slot, 0, il == n_phys - 1);
+            }
+            h_final = ggml_add(ctx0, h_final, ggml_scale(ctx0, ggml_sub(ctx0, h_final, h_prev_coda), mcpm5->loop_cd_omega));
+        }
+
+        inpL = h_final;
+    }
+
+    cur = inpL;
+
+    cur = build_norm(cur,
+            model.output_norm, NULL,
+            LLM_NORM_RMS, -1);
+    cb(cur, "result_norm", -1);
+
+    res->t_embd = cur;
+
+    // lm_head
+    cur = build_lora_mm(model.output, cur);
+    cb(cur, "result_output", -1);
+    res->t_logits = cur;
+}

@@ -1,0 +1,126 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+const float16_t KVALS_IQ4NL_INIT[16] = float16_t[16](
+    float16_t(-127.0), float16_t(-104.0), float16_t(-83.0), float16_t(-65.0),
+    float16_t(-49.0),  float16_t(-35.0),  float16_t(-22.0), float16_t(-10.0),
+    float16_t(1.0),    float16_t(13.0),   float16_t(25.0),  float16_t(38.0),
+    float16_t(53.0),   float16_t(69.0),   float16_t(89.0),  float16_t(113.0)
+);
+shared f16vec2 sh_kvals2[256]; // 1 KB: sh_kvals2[b] = (KVALS[b & 15], KVALS[b >> 4])
+
+void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint ib32 = itid >> 1u;
+    const uint half_id = itid & 1u; // 0 -> l=0,1; 1 -> l=2,3
+    const uint l0 = half_id * 2u;
+    const uint y_idx = i * QUANT_K + 32u * ib32;
+
+    // Preload B paired as (b0[k], b1[k]) to match sh_kvals2[byte] = (q0[k], q1[k])
+    f16vec2 bp0[NUM_COLS][2], bp1[NUM_COLS][2], bp2[NUM_COLS][2], bp3[NUM_COLS][2];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint base_b = (j * p.batch_stride_b + b_offset + y_idx) >> 2u;
+        [[unroll]] for (uint ll = 0; ll < 2u; ++ll) {
+            const uint l = l0 + ll;
+            const vec4 b0 = vec4(data_b_v4[base_b + l]);
+            const vec4 b1 = vec4(data_b_v4[base_b + 4u + l]);
+            bp0[j][ll] = f16vec2(b0.x, b1.x);
+            bp1[j][ll] = f16vec2(b0.y, b1.y);
+            bp2[j][ll] = f16vec2(b0.z, b1.z);
+            bp3[j][ll] = f16vec2(b0.w, b1.w);
+        }
+    }
+
+    // Hoist weight loads across num_rows to hide DRAM latency on AGX
+    FLOAT_TYPE dscales[NUM_ROWS];
+    uint w0s[NUM_ROWS], w1s[NUM_ROWS];
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const float d = float(data_a[ibi].d);
+        const uint sl = (data_a[ibi].scales_l[ib32 >> 1u] >> (4u * (ib32 & 1u))) & 0xFu;
+        const uint sh = (data_a[ibi].scales_h >> (2u * ib32)) & 3u;
+        dscales[n] = FLOAT_TYPE(d * float(int(sl | (sh << 4u)) - 32));
+        w0s[n] = data_a_packed32[ibi].qs[4u * ib32 + l0];
+        w1s[n] = data_a_packed32[ibi].qs[4u * ib32 + l0 + 1u];
+        ibi += num_blocks_per_row;
+    }
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        f16vec2 acc[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            acc[j] = f16vec2(0.0);
+        }
+        [[unroll]] for (uint ll = 0; ll < 2u; ++ll) {
+            const uint w = (ll == 0u) ? w0s[n] : w1s[n];
+            const f16vec2 q0 = sh_kvals2[w & 0xFFu];
+            const f16vec2 q1 = sh_kvals2[(w >> 8u)  & 0xFFu];
+            const f16vec2 q2 = sh_kvals2[(w >> 16u) & 0xFFu];
+            const f16vec2 q3 = sh_kvals2[w >> 24u];
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                acc[j] = fma(bp0[j][ll], q0,
+                         fma(bp1[j][ll], q1,
+                         fma(bp2[j][ll], q2,
+                         fma(bp3[j][ll], q3, acc[j]))));
+            }
+        }
+        const FLOAT_TYPE ds = dscales[n];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            temp[j][n] = fma(ds, FLOAT_TYPE(acc[j].x) + FLOAT_TYPE(acc[j].y), temp[j][n]);
+        }
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    const uint blocks_per_wg = 2u;
+    const uint tid = gl_LocalInvocationID.x & 31u;
+#else
+    const uint blocks_per_wg = gl_WorkGroupSize.x / 16u;
+    const uint tid = gl_LocalInvocationID.x;
+#endif
+    const uint itid = tid & 15u;
+    const uint ix = tid >> 4u;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
+        calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupSize.x;
+    for (uint i = lid; i < 256u; i += wg) {
+        sh_kvals2[i] = f16vec2(KVALS_IQ4NL_INIT[i & 15u], KVALS_IQ4NL_INIT[i >> 4u]);
+    }
+    barrier();
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u;
+    const uint sg_id = gl_LocalInvocationID.x >> 5u;
+    const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg + sg_id);
+#else
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+#endif
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) return;
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}
