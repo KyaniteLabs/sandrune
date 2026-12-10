@@ -45,7 +45,7 @@ sandrune doctor --coopmat && sandrune-tui --once
 ### Build Sandrune (Vulkan + Shared Libs)
 
 ```bash
-cmake -B build-sandrune -G Ninja \
+cmake -B build-sandrune \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_VULKAN=ON \
   -DBUILD_SHARED_LIBS=ON

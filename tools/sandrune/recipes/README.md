@@ -35,7 +35,8 @@ Combined with **Mesa Honeykrisp `0x6f` cooperative matrix** (`--coopmat`),
 1. **Check host hardware, UMA budget & `0x6f` readiness:**
 
    ```bash
-   sandrune doctor --coopmat
+   sandrune doctor
+   sandrune doctor --coopmat   # optional: only if you built the separate-prefix Mesa 0x6f ICD
    ```
 
 2. **Inspect your local model against the Mac's UMA & DRAM bandwidth roofline:**
@@ -47,7 +48,7 @@ Combined with **Mesa Honeykrisp `0x6f` cooperative matrix** (`--coopmat`),
 3. **Benchmark with live `macsmc_hwmon` watts & roofline efficiency:**
 
    ```bash
-   sandrune bench ~/models/your-model.gguf --coopmat --compare-stock
+   sandrune bench ~/models/your-model.gguf --compare-stock
    ```
 
 4. **Generate & preview a cgroup-safe systemd user unit (matching the recipe):**

@@ -91,8 +91,6 @@ Maintainers reserve the right to decline review or close pull requests for any r
 - Tensors store data in row-major order. We refer to dimension 0 as columns, 1 as rows, 2 as matrices
 - Matrix multiplication is unconventional: [`C = ggml_mul_mat(ctx, A, B)`](https://github.com/ggml-org/llama.cpp/blob/880e352277fc017df4d5794f0c21c44e1eae2b84/ggml.h#L1058-L1064) means $C^T = A B^T \Leftrightarrow C = B A^T.$
 
-![matmul](media/matmul.png)
-
 # Naming guidelines
 
 - Use `snake_case` for function, variable and type names

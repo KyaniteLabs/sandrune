@@ -7,7 +7,7 @@
 #   4. AGX 0x6f coopmat accelerates prompt evaluation
 #
 # Benchmark 1-bit popcount speedup vs stock:
-#   sandrune bench ~/models/model-27b-Q1_0.gguf --coopmat --compare-stock
+#   sandrune bench ~/models/model-27b-Q1_0.gguf --compare-stock
 #
 # Run dry-run unit generation:
 #   sandrune serve ~/models/model-27b-Q1_0.gguf \

@@ -27,14 +27,18 @@ import threading
 import time
 from pathlib import Path
 
+_REPO_ROOT = Path(__file__).resolve().parents[2] if len(Path(__file__).resolve().parents) >= 3 else Path.cwd()
+
 SANDRUNE_BIN_FALLBACKS = [
-    "/srv/expanded/data/sandrune/build-sandrune/bin",
-    "/opt/sandrune/bin",
+    str(Path.cwd() / "build-sandrune/bin"),
+    str(_REPO_ROOT / "build-sandrune/bin"),
+    str(Path.cwd() / "build/bin"),
+    str(_REPO_ROOT / "build/bin"),
     str(Path.home() / ".local/lib/sandrune/bin"),
+    "/opt/sandrune/bin",
 ]
 
 MODEL_DIRS_DEFAULT = [
-    "/srv/expanded/models",
     str(Path.home() / "models"),
 ]
 
@@ -56,14 +60,13 @@ APPLE_SUSTAINED_BW_GBS = {
     "M1": 58.0,
 }
 
-ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+ALIAS_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 COOPMAT_ICD_CANDIDATES = [
     str(Path.home() / ".local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json"),
     str(Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")) / "sandrune/asahi_icd.json"),
     "/opt/sandrune/share/vulkan/icd.d/sandrune_asahi_icd.json",
-    "/srv/expanded/data/sandrune_asahi_icd.json",
 ]
 
 KV_TYPES_VALID = {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"}
@@ -696,9 +699,20 @@ def cmd_waybar(args):
     print(json.dumps({"text": text, "tooltip": tooltip, "class": cls}))
 
 
+def _parse_int_csv(val: str, label: str) -> str:
+    parts = [p.strip() for p in str(val).split(",") if p.strip()]
+    if not parts:
+        raise SystemExit(f"ERROR: {label} must be a non-negative integer or comma-separated list")
+    for p in parts:
+        if not p.isdigit():
+            raise SystemExit(f"ERROR: {label} entry {p!r} must be a non-negative integer")
+    return ",".join(parts)
+
+
 def cmd_bench(args):
-    if args.pp < 0 or args.tg < 0 or args.reps < 1 or args.timeout <= 0:
-        raise SystemExit("ERROR: --pp >= 0, --tg >= 0, --reps >= 1, and --timeout > 0 are required")
+    pp_arg = _parse_int_csv(args.pp, "--pp")
+    if args.tg < 0 or args.reps < 1 or args.timeout <= 0:
+        raise SystemExit("ERROR: --tg >= 0, --reps >= 1, and --timeout > 0 are required")
     model_path = require_model_file(args.model)
     bdir = find_sandrune_bin("llama-bench")
     vk = get_vulkan_summary()
@@ -713,9 +727,9 @@ def cmd_bench(args):
         cmd = [
             str(bdir / "llama-bench"),
             "-m", str(model_path),
-            "-ngl", "999",
+            "-ngl", "99",
             "-fa", "1",
-            "-p", str(args.pp),
+            "-p", pp_arg,
             "-n", str(args.tg),
             "-r", str(args.reps),
         ] + extra
@@ -758,7 +772,7 @@ def cmd_bench(args):
         allow_env_cm=True,
     )
     if args.compare_stock:
-        run_once("STOCK OFF (AGX tuning + popcnt + push_desc + UMA fadvise + coopmat disabled)", {
+        run_once("SANDRUNE KERNELS OFF (same binary: AGX tuning, Q1_0 popcnt/SB8, MMID, push_desc, UMA fadvise, coopmat disabled)", {
             "GGML_VK_DISABLE_AGX_TUNING": "1",
             "GGML_VK_DISABLE_Q1_0_POPCNT": "1",
             "GGML_VK_DISABLE_Q1_0_SB8": "1",
@@ -972,9 +986,9 @@ def main():
 
     pb = sub.add_parser("bench")
     pb.add_argument("model")
-    pb.add_argument("--pp", type=int, default=128)
+    pb.add_argument("--pp", default="16,512", help="Prompt sizes (comma-separated ints, default: 16,512)")
     pb.add_argument("--tg", type=int, default=64)
-    pb.add_argument("--reps", type=int, default=2)
+    pb.add_argument("--reps", type=int, default=3)
     pb.add_argument("--timeout", type=int, default=600)
     pb.add_argument("--compare-stock", action="store_true")
     pb.add_argument("--coopmat", action="store_true", help="Enable Sandrune Mesa Honeykrisp AGX 0x6f matrix cores")

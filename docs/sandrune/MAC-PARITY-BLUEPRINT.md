@@ -55,7 +55,7 @@
    - **Payoff:** Zero-distortion unserialized per-kernel GPU timeline (replaces `GGML_VK_PERF_LOGGER` which injected `+24%` false sync overhead) + direct inspection of compiled AGX register count, spill bytes, and occupancy on every Sandrune shader.
 
 6. **Push 1-Bit / Sub-2-Bit (`Q1_0`, `TQ1_0`, `TQ2_0`, `IQ1_M`) from `32%` Toward `65%+` DRAM Roofline**
-   - `Q1_0` already achieves **`7.98×`** matvec speedup (`242.3 us` vs `1,934.0 us`, `484.7 GFLOPS`), yet `Bonsai-27B-Q1_0` (`14.35 t/s`) sits at `~32%` of M1 Pro's `168.6 GB/s` bus (`~44 t/s` ceiling) because 8 bit-plane popcount passes are ALU-bound.
+   - `Q1_0` achieves **`5.22×` (`B=8`) – `5.75×` (`B=4`, `1.01 TFLOPS`)** matvec speedup and **`15.53 t/s`** (`2.58×` vs upstream `6.03 t/s`) on `Bonsai-27B-Q1_0`, sitting at `~33%` of M1 Pro's `168.6 GB/s` bus (`~44 t/s` theoretical ceiling) because 8 bit-plane popcount passes are ALU-bound.
    - **Levers:**
      - `B=6` bit-planes (`25%` fewer popcount passes; measure KL-divergence gate vs `B=8`).
      - **`T-MAC` 4-bit LUT in AGX `32 KiB` threadgroup SRAM** (replaces bit-plane popcount with 16-entry LUT lookups — huge win for both `Q1_0` and `BitNet TQ1_0/TQ2_0`).
@@ -94,7 +94,7 @@ Because **Sandrune** owns both the **GGML Vulkan backend (`libsandrune` / `libgg
 | **Dense LLMs** | `Llama 3/4`, `Qwen 2.5/3`, `Gemma 3/4`, `Mistral 3/4`, `SmolLM3` | Works (`Q4_K`/`Q6_K`/`Q8_0` tuned; `F16`/`Q5_K`/`IQ*`/`MXFP4` untuned) | Full quant `agx_sg_mult` + `MUL_MAT+ADD` fusion + `coopmat` prefill |
 | **Sparse MoE LLMs** | **`MiniCPM5-15B`**, **`LFM2.5-24B`**, `Qwen3/4-MoE`, `DeepSeek V3/V4`, `GLM-5`, `Llama 4` | `MiniCPM5_MOE` missing in `ba8becb`; `mul_mat_vec_id` has `agx_sg_mult=False` | Rebase onto Sandrune unified llama.cpp branch + `agx_sg_mult` on `mul_mat_vecq_id` + `MOE_REDUCE` fusion (`28.5 → 55–70+ t/s` target) |
 | **Hybrid / SSM / Linear Attn** | **`Qwopus3.5-4B`**, `Qwen3.5`, `LFM2`, **`LFM3`**, `Mamba2`, `RWKV7`, `Kimi-Linear` | `LFM3` missing; GDN wave-32 tuned, `GDN_CACHE` unfused | Rebase (`LFM3`) + `GDN_CACHE` fusion + `ssm_conv`/`ssm_scan` AGX subgroup tuning |
-| **1-Bit & Ternary** | **`Bonsai-27B-Q1_0`**, `BitNet b1.58` (`TQ1_0`/`TQ2_0`), `IQ1_S`/`IQ1_M`, `PQ1_0`/`PTQ1_0` | `Q1_0` **`7.98×`** matvec win (`14.35 t/s`); `TQ1_0`/`TQ2_0`/`IQ1_*` untuned | `B=6` + `T-MAC LUT4` (`25–35+ t/s` on 27B!) + extend SB8/LUT4 to `TQ1_0`/`TQ2_0`/`IQ1_M` |
+| **1-Bit & Ternary** | **`Bonsai-27B-Q1_0`**, `BitNet b1.58` (`TQ1_0`/`TQ2_0`), `IQ1_S`/`IQ1_M`, `PQ1_0`/`PTQ1_0` | `Q1_0` **`5.75×`** matvec win (`15.53 t/s`, `2.58×` vs upstream `6.03 t/s`); `TQ1_0` `+13.5%` | `B=6` tuning + extend SB8 popcount to `TQ1_0`/`TQ2_0`/`IQ1_M` |
 | **Looped & Memory-Aug** | **`KLOP v2` (`.kloop`)**, **`Engram v2` (`.keng`)**, `Inkling2-Loop` | Only in `Sandrune unified llama.cpp branch` / `loop-v5`, not yet in Sandrune | Unify `.kloop` + `.keng` (CPU Firestorm L2 + AGX GPU) directly into Sandrune |
 | **Multimodal VLM & Omni** | **`LFM3-Omni-2B`**, **`LFM3-VL-2B`**, **`LFM3-Audio-2B`**, `Qwen3-VL`, `Gemma4-VL`, `PaddleOCR` | `libmtmd` builds, `LFM3` missing, `F16`/`BF16` ViT encoder slow without `coopmat` | Rebase (`LFM3`) + `F16`/`BF16` `agx_sg_mult` + `conv2d` tuning + `coopmat` |
 | **Speech-to-Text (ASR)** | **`whisper.cpp`** (`voxtype.service` already live on `M1 Pro host`!) | Works via stock `ggml-vulkan` | Drop-in `libsandrune` (`F16`/`Q5_0`/`Q8_0` + `conv1d` + `flash_attn` tuning) |
@@ -115,7 +115,7 @@ Because **Sandrune** owns both the **GGML Vulkan backend (`libsandrune` / `libgg
 
 - **Phase 2 — Metal-Parity Graph Fusions, 1-Bit Roofline & Zero-Bounce UMA (`v0.3`):**
   1. Port `MOE_REDUCE`, `MUL_MAT + ADD`, `GDN_CACHE`, and `ADD + RMS_NORM + MUL` fusions to `ggml-vulkan`.
-  2. Sweep `B=6` + `T-MAC LUT4` (`32 KiB` TG SRAM) for `Q1_0` and `BitNet TQ1_0/TQ2_0` (`Bonsai-27B`: `14.35 → 25–35+ t/s`).
+  2. Sweep `B=6` and extend SB8 popcount to `BitNet TQ1_0/TQ2_0` (building on `Bonsai-27B` `15.53 t/s`).
   3. Add direct `pread -> vkMapMemory` streaming loader (no double RAM spike on 15 GiB Macs) + `sandrune-omarchy` systemd/cgroup/thermal profiles + drop-in `libsandrune` test on `whisper.cpp` (`voxtype`).
 
 - **Phase 3 — Mesa Honeykrisp Driver Breakthrough (`v1.0` — True macOS Metal Parity):**
