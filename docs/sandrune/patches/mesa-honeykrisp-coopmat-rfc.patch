@@ -175,7 +175,7 @@ index 0000000..7f1bf45
 +++ w/src/asahi/vulkan/hk_nir_lower_cooperative_matrix.c
 @@ -0,0 +1,388 @@
 +/*
-+ * Copyright © 2026 KyaniteLabs (Spinel Project)
++ * Copyright © 2026 KyaniteLabs (Sandrune Project)
 + * Based on Mesa panvk/radv cooperative matrix lowering (MIT)
 + * SPDX-License-Identifier: MIT
 + */
@@ -188,7 +188,7 @@ index 0000000..7f1bf45
 + * Apple AGX simdgroup_multiply_accumulate (opcode 0x6f) operates on an 8x8x8
 + * tile across a 32-lane subgroup. Every matrix operand (A, B, C, D) uses the
 + * identical 2-elements-per-lane layout (verified in Apple MLX BaseMMAFrag<T,8,8>
-+ * and proven bijective in Spinel Z3 Theorem 1.1):
++ * and proven bijective in Sandrune Z3 Theorem 1.1):
 + *
 + *   qid  = lane / 4                            (0..7)
 + *   row  = (qid & 4) | ((lane / 2) & 3)        (0..7)
