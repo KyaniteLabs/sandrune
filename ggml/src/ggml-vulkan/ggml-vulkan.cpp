@@ -2386,13 +2386,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_align =  64;
         s_align =  32;
 
-        if (ggml_vk_is_honeykrisp(device->driver_id) && !device->coopmat_support) {
-            s_warptile       = { 128, 64, 16, 16, 16, 16, 2, 2, 2, 1, 32 };
-            s_warptile_mmq   = { 128, 64, 16, 32, 16, 16, 2, 2, 2, 1, 32 };
-            s_warptile_id    = { 128, 64, 16, 16, 16, 16, 2, 2, 2, 1, 32 };
-            s_warptile_mmqid = { 128, 64, 16, 32, 16, 16, 2, 2, 2, 1, 32 };
-            s_mmq_wg_denoms  = s_wg_denoms = s_mmqid_wg_denoms = { 64, 16, 1 };
-            s_align          = 32;
+        if (ggml_vk_is_honeykrisp(device->driver_id)) {
+            if (!device->coopmat_support) {
+                s_warptile       = { 128, 64, 16, 16, 16, 16, 2, 2, 2, 1, 32 };
+                s_warptile_mmq   = { 128, 64, 16, 32, 16, 16, 2, 2, 2, 1, 32 };
+                s_warptile_id    = { 128, 64, 16, 16, 16, 16, 2, 2, 2, 1, 32 };
+                s_warptile_mmqid = { 128, 64, 16, 32, 16, 16, 2, 2, 2, 1, 32 };
+                s_mmq_wg_denoms  = s_wg_denoms = s_mmqid_wg_denoms = { 64, 16, 1 };
+                s_align          = 32;
+            } else {
+                // 4-warp (128-thread) 64x16 tile using native 8x8x8 AGX 0x6f coopmat
+                s_warptile       = { 128, 64, 16, 16, 16, 16, 2, tm_s, tn_s, tk_s, 32 };
+                s_warptile_mmq   = { 128, 64, 16, 32, 16, 16, 2, tm_s, tn_s, tk_s, 32 };
+                s_warptile_id    = { 128, 64, 16, 16, 16, 16, 2, tm_s, tn_s, tk_s, 32 };
+                s_warptile_mmqid = { 128, 64, 16, 32, 16, 16, 2, tm_s, tn_s, tk_s, 32 };
+                s_mmq_wg_denoms  = s_wg_denoms = s_mmqid_wg_denoms = { 64, 16, 1 };
+                s_align          = 32;
+            }
         }
 
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
