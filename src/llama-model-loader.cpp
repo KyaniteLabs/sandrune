@@ -2057,7 +2057,7 @@ bool llama_model_loader::load_all_data(
                 // Spinel Zero-Bounce UMA: drop duplicate Linux page-cache copy of GPU-uploaded GGUF
                 // so 15-16 GiB Apple Silicon Macs never pin 2x RAM (GEM + page cache).
                 static const bool disable_fadvise = getenv("SPINEL_DISABLE_UMA_FADVISE") && atoi(getenv("SPINEL_DISABLE_UMA_FADVISE")) != 0;
-                if (!disable_fadvise && !use_mlock && idx < files.size() && files[idx]) {
+                if (!disable_fadvise && (!lmlocks || lmlocks->empty()) && idx < files.size() && files[idx]) {
                     posix_fadvise(files[idx]->file_id(), 0, 0, POSIX_FADV_DONTNEED);
                 }
 #endif
