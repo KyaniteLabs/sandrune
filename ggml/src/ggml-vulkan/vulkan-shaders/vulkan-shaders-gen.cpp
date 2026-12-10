@@ -814,7 +814,7 @@ void process_shaders() {
     for (const auto& tname : type_names) {
         // mul mat vec
         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
-        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
+        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0" || tname == "q1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
 
         string_to_spv("mul_mat_vec_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_" + tname + "_f16_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}));
@@ -1001,6 +1001,13 @@ void process_shaders() {
 
     string_to_spv("quantize_q8_1_x4", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}});
     string_to_spv("quantize_q8_1_x4_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}});
+
+    string_to_spv("quantize_q1_0_planes", "quantize_q1_0_planes.comp", {});
+    string_to_spv("mul_mm_q1_0_pc", "mul_mm_q1_0_pc.comp", {{"DATA_A_Q1_0", "1"}});
+    string_to_spv("get_rows_q1_0_sb8",     "get_rows_quant.comp", {{"DATA_A_Q1_0", "1"}, {"Q1_0_SB8", "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}});
+    string_to_spv("get_rows_q1_0_sb8_f32", "get_rows_quant.comp", {{"DATA_A_Q1_0", "1"}, {"Q1_0_SB8", "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}});
+    string_to_spv("mul_mat_vec_q1_0_pc_f32_f32_subgroup_no_shmem", "mul_mat_vec_q1_0_pc.comp",
+        merge_maps(base_dict, {{"DATA_A_Q1_0", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
 
     string_to_spv("mul_f32", "mul.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
 

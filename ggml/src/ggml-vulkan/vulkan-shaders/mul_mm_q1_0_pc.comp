@@ -1,0 +1,225 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "types.glsl"
+
+layout(constant_id = 0) const uint TN         = 2u; // TN=2 => BN=16, TN=4 => BN=32
+layout(constant_id = 1) const uint USE_SB8    = 0u; // 1 => 8-block Superblock SoA (144 B, 128-bit uvec4 loads!)
+layout(constant_id = 2) const uint NUM_PLANES = 8u; // 8 (golden) | 6 | 4
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct block_q1_0_sb8_v4 {
+    uvec4     qs4[8]; // 128 bytes (16-byte aligned!)
+    float16_t d[8];   //  16 bytes (total = 144 bytes, 144 % 16 == 0!)
+};
+
+struct q1_0_plane_block {
+    uvec4 wplanes[8]; // wplanes[word_j * 2 + 0] = (p0..p3), wplanes[word_j * 2 + 1] = (p4..p7)
+    float sy2;
+    float sy_sq4;
+    float pad0;
+    float pad1;
+};
+
+layout (push_constant) uniform parameter
+{
+    uint M;
+    uint N;
+    uint K;
+    uint stride_d;
+    uint batch_stride_a; // in Q1_0 blocks
+    uint batch_stride_b; // in q1_0_plane_blocks
+    uint batch_stride_d; // in floats
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+    uint pad0;
+} p;
+
+layout (binding = 0) readonly  buffer A    { block_q1_0_packed16 data_a[];     };
+layout (binding = 0) readonly  buffer ASb8 { block_q1_0_sb8_v4   data_a_sb8[]; };
+layout (binding = 1) readonly  buffer B    { q1_0_plane_block    data_b[];     };
+layout (binding = 2) writeonly buffer D    { float               data_d[];     };
+
+// BK=1 low-shmem layout (3.5 KiB for BN=16, 5.5 KiB for BN=32) + 128-bit uvec4 shmem reads => 52.35 t/s pp512!
+shared uvec4 sh_w[64];
+shared float sh_d[64];
+shared uvec4 sh_p[32][8];
+shared float sh_sy2[32];
+shared float sh_sy_sq[32];
+
+int dot_word(const uint w, const uvec4 p03, const uvec4 p47) {
+    int tot = -bitCount(w & p47.w);
+    tot = tot * 2 + bitCount(w & p47.z);
+    tot = tot * 2 + bitCount(w & p47.y);
+    tot = tot * 2 + bitCount(w & p47.x);
+    if (NUM_PLANES == 4u) {
+        return tot << 4;
+    }
+    tot = tot * 2 + bitCount(w & p03.w);
+    tot = tot * 2 + bitCount(w & p03.z);
+    if (NUM_PLANES == 6u) {
+        return tot << 2;
+    }
+    tot = tot * 2 + bitCount(w & p03.y);
+    tot = tot * 2 + bitCount(w & p03.x);
+    return tot;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tx  = tid & 15u; // 0..15 => 4 rows each => BM = 64
+    const uint ty  = tid >> 4u; // 0..7  => TN cols each => BN = 8 * TN (16 or 32)
+    const uint BN  = 8u * TN;
+
+    const uint wg_m = gl_WorkGroupID.x * 64u;
+    const uint wg_n = gl_WorkGroupID.y * BN;
+    const uint batch_idx = gl_WorkGroupID.z;
+
+    uint batch_idx_a = 0u;
+    if (batch_idx != 0u) {
+        const uint i13 = batch_idx / p.ne12;
+        const uint i12 = batch_idx % p.ne12;
+        const uint i03 = i13 / p.broadcast3;
+        const uint i02 = i12 / p.broadcast2;
+        batch_idx_a = i03 * p.ne02 + i02;
+    }
+
+    const uint nb      = p.K >> 7u;
+    const uint a_batch = batch_idx_a * p.batch_stride_a;
+    const uint b_batch = batch_idx   * p.batch_stride_b;
+    const uint d_batch = batch_idx   * p.batch_stride_d;
+
+    const uint r_base = tx * 4u;
+    const uint c_base = ty * TN;
+
+    float acc[4][4];
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        [[unroll]] for (uint c = 0u; c < TN; ++c) {
+            acc[r][c] = 0.0;
+        }
+    }
+
+    const uint total_b_vecs = BN * 8u;
+
+    for (uint ib = 0u; ib < nb; ++ib) {
+        if (tid < 64u) {
+            const uint g_row = wg_m + tid;
+            if (g_row < p.M) {
+                const uint a_ib = a_batch + g_row * nb + ib;
+                if (USE_SB8 != 0u) {
+                    const uint sb = a_ib >> 3u;
+                    const uint bi = a_ib & 7u;
+                    sh_w[tid] = data_a_sb8[sb].qs4[bi];
+                    sh_d[tid] = float(data_a_sb8[sb].d[bi]);
+                } else {
+                    sh_w[tid] = uvec4(
+                        uint(data_a[a_ib].qs[0]) | (uint(data_a[a_ib].qs[1]) << 16u),
+                        uint(data_a[a_ib].qs[2]) | (uint(data_a[a_ib].qs[3]) << 16u),
+                        uint(data_a[a_ib].qs[4]) | (uint(data_a[a_ib].qs[5]) << 16u),
+                        uint(data_a[a_ib].qs[6]) | (uint(data_a[a_ib].qs[7]) << 16u)
+                    );
+                    sh_d[tid] = float(data_a[a_ib].d);
+                }
+            } else {
+                sh_w[tid] = uvec4(0u);
+                sh_d[tid] = 0.0;
+            }
+        }
+
+        for (uint idx = tid; idx < total_b_vecs; idx += 128u) {
+            const uint c  = idx >> 3u;
+            const uint wv = idx & 7u;
+            const uint g_col = wg_n + c;
+            sh_p[c][wv] = (g_col < p.N) ? data_b[b_batch + g_col * nb + ib].wplanes[wv] : uvec4(0u);
+        }
+        if (tid < BN) {
+            const uint g_col = wg_n + tid;
+            if (g_col < p.N) {
+                const uint b_ib = b_batch + g_col * nb + ib;
+                sh_sy2[tid]   = data_b[b_ib].sy2;
+                sh_sy_sq[tid] = data_b[b_ib].sy_sq4 * 4.0;
+            } else {
+                sh_sy2[tid]   = 0.0;
+                sh_sy_sq[tid] = 0.0;
+            }
+        }
+
+        barrier();
+
+        const uvec4 w0 = sh_w[r_base + 0u];
+        const uvec4 w1 = sh_w[r_base + 1u];
+        const uvec4 w2 = sh_w[r_base + 2u];
+        const uvec4 w3 = sh_w[r_base + 3u];
+
+        const float d0 = sh_d[r_base + 0u];
+        const float d1 = sh_d[r_base + 1u];
+        const float d2 = sh_d[r_base + 2u];
+        const float d3 = sh_d[r_base + 3u];
+
+        [[unroll]] for (uint c = 0u; c < TN; ++c) {
+            const uint col_idx = c_base + c;
+            int t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+
+            {
+                const uvec4 p47 = sh_p[col_idx][1u];
+                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][0u] : uvec4(0u);
+                t0 += dot_word(w0.x, p03, p47);
+                t1 += dot_word(w1.x, p03, p47);
+                t2 += dot_word(w2.x, p03, p47);
+                t3 += dot_word(w3.x, p03, p47);
+            }
+            {
+                const uvec4 p47 = sh_p[col_idx][3u];
+                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][2u] : uvec4(0u);
+                t0 += dot_word(w0.y, p03, p47);
+                t1 += dot_word(w1.y, p03, p47);
+                t2 += dot_word(w2.y, p03, p47);
+                t3 += dot_word(w3.y, p03, p47);
+            }
+            {
+                const uvec4 p47 = sh_p[col_idx][5u];
+                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][4u] : uvec4(0u);
+                t0 += dot_word(w0.z, p03, p47);
+                t1 += dot_word(w1.z, p03, p47);
+                t2 += dot_word(w2.z, p03, p47);
+                t3 += dot_word(w3.z, p03, p47);
+            }
+            {
+                const uvec4 p47 = sh_p[col_idx][7u];
+                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][6u] : uvec4(0u);
+                t0 += dot_word(w0.w, p03, p47);
+                t1 += dot_word(w1.w, p03, p47);
+                t2 += dot_word(w2.w, p03, p47);
+                t3 += dot_word(w3.w, p03, p47);
+            }
+
+            const float sy2   = sh_sy2[col_idx];
+            const float sy_sq = sh_sy_sq[col_idx];
+            acc[0][c] = fma(d0, fma(sy2, float(t0), -sy_sq), acc[0][c]);
+            acc[1][c] = fma(d1, fma(sy2, float(t1), -sy_sq), acc[1][c]);
+            acc[2][c] = fma(d2, fma(sy2, float(t2), -sy_sq), acc[2][c]);
+            acc[3][c] = fma(d3, fma(sy2, float(t3), -sy_sq), acc[3][c]);
+        }
+
+        barrier();
+    }
+
+    [[unroll]] for (uint c = 0u; c < TN; ++c) {
+        const uint g_col = wg_n + c_base + c;
+        if (g_col < p.N) {
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                const uint g_row = wg_m + r_base + r;
+                if (g_row < p.M) {
+                    data_d[d_batch + g_col * p.stride_d + g_row] = acc[r][c];
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,141 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 3) const uint USE_SB8    = 0u;
+layout(constant_id = 4) const uint NUM_PLANES = 8u;
+
+// 8-block Superblock SoA (144 bytes, 16-byte aligned, identical size to 8 * 18B Q1_0 blocks):
+//   qs[32] = 8 blocks * 4 uint32 (128 bytes) -> 1 coalesced 128-byte load across 32 warp lanes!
+//   d[8]   = 8 blocks * fp16     ( 16 bytes) -> 1 coalesced 16-byte load!
+struct block_q1_0_sb8 {
+    uint      qs[32];
+    float16_t d[8];
+};
+
+layout (binding = 0) readonly buffer ASb8 { block_q1_0_sb8 data_a_sb8[]; };
+
+struct q1_0_plane_block {
+    uvec4 wplanes[8]; // wplanes[word_j * 2 + 0] = (p0..p3), wplanes[word_j * 2 + 1] = (p4..p7)
+    float sy2;        // 2.0 * (amax / 127.0)
+    float sy_sq4;     // (amax / 127.0) * float(sq) * 0.25
+    float pad0;
+    float pad1;
+};
+
+layout (binding = 1) readonly buffer BPlanes { q1_0_plane_block data_b_planes[]; };
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+int dot_planes(const uint w, const uvec4 p03, const uvec4 p47) {
+    int tot = -bitCount(w & p47.w);
+    tot = tot * 2 + bitCount(w & p47.z);
+    tot = tot * 2 + bitCount(w & p47.y);
+    tot = tot * 2 + bitCount(w & p47.x);
+    if (NUM_PLANES == 4u) {
+        return tot << 4;
+    }
+    tot = tot * 2 + bitCount(w & p03.w);
+    tot = tot * 2 + bitCount(w & p03.z);
+    if (NUM_PLANES == 6u) {
+        return tot << 2;
+    }
+    tot = tot * 2 + bitCount(w & p03.y);
+    tot = tot * 2 + bitCount(w & p03.x);
+    return tot;
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint tid         = gl_LocalInvocationID.x & 31u;
+    const uint blk_in_iter = tid >> 2u; // 0..7 => 8 blocks (1,024 weights) per iter
+    const uint word_j      = tid & 3u;  // 0..3 => 32 weights per lane
+    const uint wp_lo       = word_j * 2u;
+    const uint wp_hi       = wp_lo + 1u;
+
+    [[unroll]] for (uint j = 0u; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0u; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0);
+        }
+    }
+
+    if (USE_SB8 != 0u) {
+        const uint num_sb   = num_blocks_per_row >> 3u;
+        const uint a_sb_off = a_offset >> 3u;
+
+        for (uint sb = 0u; sb < num_sb; ++sb) {
+            float16_t ds[NUM_ROWS];
+            uint      ws[NUM_ROWS];
+
+            [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
+                const uint a_sb = a_sb_off + (first_row + n) * num_sb + sb;
+                ws[n] = data_a_sb8[a_sb].qs[tid];
+                ds[n] = data_a_sb8[a_sb].d[blk_in_iter];
+            }
+
+            const uint ib = (sb << 3u) + blk_in_iter;
+
+            [[unroll]] for (uint col = 0u; col < NUM_COLS; ++col) {
+                const uint b_ib = ((col * p.batch_stride_b + b_offset) >> 7u) + ib;
+                const float sy2    = data_b_planes[b_ib].sy2;
+                const float sy_sq4 = data_b_planes[b_ib].sy_sq4;
+                const uvec4 p47    = data_b_planes[b_ib].wplanes[wp_hi];
+                const uvec4 p03    = (NUM_PLANES > 4u) ? data_b_planes[b_ib].wplanes[wp_lo] : uvec4(0u);
+
+                [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
+                    const int tot = dot_planes(ws[n], p03, p47);
+                    temp[col][n] = fma(FLOAT_TYPE(ds[n]), FLOAT_TYPE(fma(sy2, float(tot), -sy_sq4)), temp[col][n]);
+                }
+            }
+        }
+    } else {
+        for (uint ib = blk_in_iter; ib < num_blocks_per_row; ib += 8u) {
+            float16_t ds[NUM_ROWS];
+            uint      ws[NUM_ROWS];
+
+            [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
+                const uint a_ib = a_offset + (first_row + n) * num_blocks_per_row + ib;
+                ds[n] = data_a_packed16[a_ib].d;
+                ws[n] = uint(data_a_packed16[a_ib].qs[word_j * 2u]) |
+                       (uint(data_a_packed16[a_ib].qs[word_j * 2u + 1u]) << 16u);
+            }
+
+            [[unroll]] for (uint col = 0u; col < NUM_COLS; ++col) {
+                const uint b_ib = ((col * p.batch_stride_b + b_offset) >> 7u) + ib;
+                const float sy2    = data_b_planes[b_ib].sy2;
+                const float sy_sq4 = data_b_planes[b_ib].sy_sq4;
+                const uvec4 p47    = data_b_planes[b_ib].wplanes[wp_hi];
+                const uvec4 p03    = (NUM_PLANES > 4u) ? data_b_planes[b_ib].wplanes[wp_lo] : uvec4(0u);
+
+                [[unroll]] for (uint n = 0u; n < num_rows; ++n) {
+                    const int tot = dot_planes(ws[n], p03, p47);
+                    temp[col][n] = fma(FLOAT_TYPE(ds[n]), FLOAT_TYPE(fma(sy2, float(tot), -sy_sq4)), temp[col][n]);
+                }
+            }
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u;
+    const uint sg_id     = gl_LocalInvocationID.x >> 5u;
+    const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg + sg_id);
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

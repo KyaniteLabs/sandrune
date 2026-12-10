@@ -879,6 +879,14 @@ struct vk_device_struct {
     vk_pipeline pipeline_matmul_stream_k_fixup;
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    vk_pipeline pipeline_quantize_q1_0_planes;
+    vk_pipeline pipeline_mul_mat_vec_q1_0_pc[2][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_q1_0_pc_med[2][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_q1_0_pc_small[2][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mm_q1_0_pc_16[2];
+    vk_pipeline pipeline_mul_mm_q1_0_pc_32[2];
+    vk_pipeline pipeline_get_rows_q1_0_sb8;
+    vk_pipeline pipeline_get_rows_q1_0_sb8_f32;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
@@ -1045,6 +1053,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
+    vk_pipeline pipeline_gated_delta_net_decode[4][2][2];
     vk_pipeline pipeline_gated_delta_net_cm[2];
     vk_pipeline pipeline_gated_delta_net_cm_v32[2];
     vk_pipeline pipeline_gated_delta_net_cm_v128[2];

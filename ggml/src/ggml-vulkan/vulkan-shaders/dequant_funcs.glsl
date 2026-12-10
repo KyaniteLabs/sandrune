@@ -128,6 +128,33 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 #endif
 
 #if defined(DATA_A_Q1_0)
+#if defined(Q1_0_SB8)
+struct block_q1_0_sb8_bytes {
+    uint8_t   qs[128];
+    float16_t d[8];
+};
+layout (binding = 0) readonly buffer ASb8Bytes { block_q1_0_sb8_bytes data_a_sb8_b[]; };
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint idx  = a_offset + ib;
+    const uint sb   = idx >> 3u;
+    const uint bi   = idx & 7u;
+    const uint bits = uint(data_a_sb8_b[sb].qs[bi * 16u + (iqs / 8u)]) >> (iqs % 8u);
+    return vec2(
+        (bits & 1u) != 0u ? 1.0f : -1.0f,
+        (bits & 2u) != 0u ? 1.0f : -1.0f);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint idx  = a_offset + ib;
+    const uint sb   = idx >> 3u;
+    const uint bi   = idx & 7u;
+    const uint bits = uint(data_a_sb8_b[sb].qs[bi * 16u + (iqs / 8u)]) >> (iqs % 8u);
+    return vec4(
+        (bits & 1u) != 0u ? 1.0f : -1.0f,
+        (bits & 2u) != 0u ? 1.0f : -1.0f,
+        (bits & 4u) != 0u ? 1.0f : -1.0f,
+        (bits & 8u) != 0u ? 1.0f : -1.0f);
+}
+#else
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint bits = uint(data_a[a_offset + ib].qs[iqs / 8u]) >> (iqs % 8u);
     return vec2(
@@ -142,6 +169,7 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
         (bits & 4u) != 0u ? 1.0f : -1.0f,
         (bits & 8u) != 0u ? 1.0f : -1.0f);
 }
+#endif
 #endif
 
 #if defined(DATA_A_Q2_0)
@@ -593,7 +621,12 @@ vec2 get_dm(uint ib, uint a_offset) {
 
 #if defined(DATA_A_Q1_0)
 vec2 get_dm(uint ib, uint a_offset) {
+#if defined(Q1_0_SB8)
+    const uint idx = a_offset + ib;
+    const float d  = float(data_a_sb8_b[idx >> 3u].d[idx & 7u]);
+#else
     const float d = float(data_a[a_offset + ib].d);
+#endif
     return vec2(d, 0);
 }
 #endif
