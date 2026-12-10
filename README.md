@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="assets/icon.png" alt="Spinel — Apple Silicon Linux AI Engine" width="128" height="128" />
+  <img src="assets/spinel-hero.png" alt="Spinel by KyaniteLabs — Fast Local AI on Apple Silicon Linux" width="100%" />
 </p>
-
-<h1 align="center">Spinel — Fast Local AI on Apple Silicon Linux</h1>
 
 **Run local LLMs, vision models, and embeddings on M1–M4 Macs running Asahi or Omarchy Linux using the full Apple Silicon GPU and hardware matrix units — without crashing 16 GB Macs or modifying your system graphics drivers.**
 
