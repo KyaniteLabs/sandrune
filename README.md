@@ -377,6 +377,20 @@ Every rejected optimization we benchmarked on real Apple M1 Pro silicon is docum
 
 ---
 
+## Roadmap: v0.5 — Closing & Beating the macOS Metal Gap
+
+Spinel `v0.4` already beats stock macOS setups on 1-bit `Q1_0` decode (`5.75x` matvec / `1.01 TFLOPS`) and 16 GB usable UMA headroom. The explicit engineering goal for **`v0.5`** is matching — and where Linux's open stack allows, beating — Apple Metal across dense decode, prompt prefill, and attention:
+
+| Target | v0.4 Baseline (M1 Pro `Vulkan0`) | v0.5 Engineering Lever |
+| :--- | :--- | :--- |
+| **Dense Decode Roofline** (`q4_K` / `q6_K` / `q8_0`) | `111.7 GB/s` (`66.3%` of `168.6 GB/s` DRAM bus) | Target **`75%–85%` DRAM bus** (`126–143 GB/s`): vectorized 128-bit (`uvec4`) matvec loads, tuned unroll & subgroup reduction paths, and AGX-specific dequant scheduling for `Q4_K`/`Q6_K`/`Q8_0`/`IQ4_XS`. |
+| **AGX `0x6f` Dense Prefill** (`MUL_MAT`) | `1.45 TFLOPS` `q8_0` / `1.41 TFLOPS` `q4_K` (`+49%` vs scalar) | Target **`2.0+ TFLOPS`**: double-buffered TG-SRAM staging, native `8x8x8` vs `16x16x16` coopmat tile sweep, and register-pressure-aware `k`-unrolling with `0` spills (`VK_KHR_pipeline_executable_properties` verified). |
+| **FlashAttention (`FLASH_ATTN_EXT`)** | `0x6f` enabled (`6,030/6,030` PASS) | Profile `fa_split_k` / tile shapes (`Bc`/`Br`) on AGX `32 KiB` TG SRAM for long-context (`16k–64k`) prefill & KV-quantized (`q8_0`/`q4_0`) decode. |
+| **Same-Machine Metal Head-to-Head** | No macOS Metal baseline on this M1 Pro yet | Publish reproducible paired `llama-bench` receipts (macOS Metal vs Asahi/Omarchy Spinel on identical hardware, models, and flags) — zero unmeasured parity claims. |
+| **Khronos Vulkan CTS (`0x6f`)** | `15,268/15,268` `test-backend-ops` (16 op families) | Pass `dEQP-VK.compute.cooperative_matrix.*` CTS across M1 / M1 Pro / M2 + verify `F32*F32+F32` silicon semantics to unblock upstream Mesa MR. |
+
+---
+
 ## Upstream Contribution Policy & Attribution
 
 Spinel maintains a strict upstream contribution policy:

@@ -248,9 +248,9 @@ Executed via `uv run --with z3-solver --with hypothesis --with sympy python3 too
 3. **Z3 Theorem 1.3:** Spinel `Q1_0` Two's-Complement Zero-`pcw` Bit-Plane Popcount identity holds exact `∀ N ∈ ℕ` (`0` algebraic error).
 4. **Z3 Theorem 1.4:** `agx_register_allocate.c` `s < 2` early-kill guard proves `D` never overlaps `A` or `B` while preserving in-place accumulation `D == C`.
 5. **Z3 Theorem 1.5:** `spinel serve` cgroup math satisfies `1 <= MemoryHigh < MemoryMax < MemTotal` across all `3..1024` GiB hosts.
-6. **Model Check 2.1 (BFS over all interleavings):** `VkPipelineCache` atomic `.tmp.<pid>` + `rename()` + dirty-flag exchange protocol verified across `51` reachable states and `104` interleavings (`0` torn publishes, `0` double-writes, `0` orphan `.tmp` leaks).
-7. **SymPy 3.1:** `Q1_0` SB8 stride `144 B` (`n * 144 mod 16 == 0 ∀ n >= 0`) and AGX `0x6f` `F16×F16+F32->F32` Higham inner-product bound `gamma_256 = 1.53e-05 << 5e-4` tolerance.
-8. **Hypothesis 4.1:** `1,200` adversarial fuzz cases passed (`systemd_quote_arg` escaping, control-char rejection, and `validate_host`).
+6. **Model Check 2.1 (Abstract BFS model):** Mutex-serialized `VkPipelineCache` `.tmp.<pid>.<seq>` + `rename()` + post-rename `dirty=false` protocol verified across `55` reachable states, `90` interleavings, and `55` concurrent reader observations (`0` torn reads, `0` double-writes, `0` orphan `.tmp` leaks in clean error exits; excludes `SIGKILL`/`fsync`).
+7. **SymPy 3.1:** `Q1_0` SB8 stride `144 B` (`n * 144 mod 16 == 0 ∀ n >= 0`) and textbook IEEE-754 FP32 Higham bound `gamma_256 = 1.53e-05` (`K=256`, F32-acc only).
+8. **Hypothesis 4.1:** `1,700` CLI input-hygiene fuzz cases passed directly against `tools/spinel/spinel` (`systemd_quote_arg`, `systemd_env_line`, control-char rejection, `validate_host`, and `ALIAS_RE`).
 
 ### 9.3 Hostile end-to-end QA E2E & code cleanup Sign-Off
 - **Hostile E2E Verification:** Verified live `llama-server` chat serving, embeddings (`embeddinggemma-2-Q8_0`), multimodal vision (`LFM3-VL-2B` + `mmproj` via `libmtmd.so`), and self-healing `VkPipelineCache` recovery against corrupt/truncated `$XDG_CACHE_HOME/spinel/vk_pipeline_cache_*.bin` inputs.
@@ -258,3 +258,15 @@ Executed via `uv run --with z3-solver --with hypothesis --with sympy python3 too
 - **Multi-Pass Code & Spec Audit:**
   - **Seat #1 (`P2-3`, Mesa RFC):** Resolved lane-mapping formula contradiction, updated diffstat to `13` files (`+543/-5` lines), enumerated all 3 advertised configs (`F16×F16+F16->F16`, `F16×F16+F32->F32`, `F32×F32+F32->F32`), documented `HK_ENABLE_COOPMAT`, `VK_SHADER_STAGE_COMPUTE_BIT`, `pNext`, byte-stride `access` preservation, `can_reorder = False`, `s < 2` RA guard, `pack_assert` checks, and upstream MR prerequisites.
   - **Seat #3 (`P1-13`, Blueprint vs CLI):** Unified `vk_pipeline_cache_*.bin` naming across blueprint/CLI/model-checker, aligned documented CLI/TUI/Omarchy flags with `tools/spinel/spinel` + `tools/spinel/spinel-tui`, and separated planned v1.0 items (`pull`, `run`, `convert`, OS governor/wattage capping) from shipped v0.4 functionality.
+
+---
+
+## 10. Roadmap — Spinel `v0.5`: Closing & Beating the macOS Metal Gap
+
+- **Brand lock:** `Spinel` / `spinel` (clean spelling, no l33t; official `A1` SoC matrix-core icon at `assets/icon.png`).
+- **v0.5 Primary Objective:** Close the remaining performance gap vs macOS Metal — and beat it wherever Linux's open driver & UMA stack gives an advantage — verified with paired, same-machine `llama-bench` receipts:
+  1. **Dense Decode Bandwidth (`66.3% -> 75%–85%` DRAM bus, `126–143 GB/s` on M1 Pro):** Vectorized 128-bit (`uvec4`) matvec loads, AGX-tuned unrolling & subgroup reductions for `Q4_K`, `Q6_K`, `Q8_0`, and `IQ4_XS` (`SPINEL_PROF=1` + `VK_KHR_pipeline_executable_properties` zero-spill gated).
+  2. **AGX `0x6f` Prefill Throughput (`1.45 -> 2.0+ TFLOPS`):** Double-buffered TG-SRAM staging, native `8x8x8` vs tiled `16x16x16` coopmat tile sweep, and register-pressure-aware `k`-unrolling in `ggml-vulkan` + Mesa `hk_nir_lower_cooperative_matrix.c`.
+  3. **Long-Context FlashAttention (`16k–64k`):** Profile & tune AGX `32 KiB` TG-SRAM `FLASH_ATTN_EXT` tile sizes (`Bc`/`Br`) and split-K thresholds for `q8_0`/`q4_0` KV caches.
+  4. **Same-Machine macOS Metal vs Spinel Benchmark Receipt:** Paired `llama-bench` shootout on identical M1 Pro hardware so every Metal parity/win claim carries direct empirical evidence.
+  5. **Khronos Vulkan CTS (`dEQP-VK.compute.cooperative_matrix.*`):** Full conformance pass + `F32*F32+F32` hardware validation ahead of upstream Mesa submission.
