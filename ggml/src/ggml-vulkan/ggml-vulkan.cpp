@@ -6042,10 +6042,10 @@ vk_device ggml_vk_get_device(size_t idx) {
             // Check for Honeykrisp driver and force same configuration as the VK_VENDOR_ID_APPLE case.
             if (ggml_vk_is_honeykrisp(device->driver_id)) {
                 static const bool disable_agx_s = getenv("GGML_VK_DISABLE_AGX_TUNING") && atoi(getenv("GGML_VK_DISABLE_AGX_TUNING")) != 0;
-                device->mul_mat_l[i] = device->coopmat_support && !disable_agx_s;
+                device->mul_mat_l[i] = false;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = !disable_agx_s;
-                device->mul_mat_id_l[i] = device->coopmat_support && !disable_agx_s;
+                device->mul_mat_id_l[i] = false;
                 device->mul_mat_id_m[i] = true;
                 device->mul_mat_id_s[i] = !disable_agx_s;
             }
