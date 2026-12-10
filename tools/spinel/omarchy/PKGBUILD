@@ -90,6 +90,11 @@ package() {
   install -Dm644 tools/spinel/recipes/16gb-mac-1bit-27b.toml   "${pkgdir}/usr/share/spinel/recipes/16gb-mac-1bit-27b.toml"
   install -Dm644 tools/spinel/recipes/16gb-mac-longctx-64k.toml "${pkgdir}/usr/share/spinel/recipes/16gb-mac-longctx-64k.toml"
 
+  # Official Spinel desktop icons (hicolor theme)
+  install -Dm644 assets/branding/spinel-512.png "${pkgdir}/usr/share/icons/hicolor/512x512/apps/spinel.png"
+  install -Dm644 assets/branding/spinel-128.png "${pkgdir}/usr/share/icons/hicolor/128x128/apps/spinel.png"
+  install -Dm644 assets/branding/spinel-32.png  "${pkgdir}/usr/share/icons/hicolor/32x32/apps/spinel.png"
+
   # License
   if [[ -f LICENSE ]]; then
     install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"

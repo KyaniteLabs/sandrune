@@ -1,6 +1,10 @@
-# Spinel — Fast Local AI on Apple Silicon Linux
+<p align="center">
+  <img src="assets/icon.png" alt="Spinel — Apple Silicon Linux AI Engine" width="128" height="128" />
+</p>
 
-**Run local LLMs, vision models, and embeddings on M1–M4 Macs running Asahi or Omarchy Linux at near-macOS speeds — without crashing 16 GB Macs or modifying your system graphics drivers.**
+<h1 align="center">Spinel — Fast Local AI on Apple Silicon Linux</h1>
+
+**Run local LLMs, vision models, and embeddings on M1–M4 Macs running Asahi or Omarchy Linux using the full Apple Silicon GPU and hardware matrix units — without crashing 16 GB Macs or modifying your system graphics drivers.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Asahi & Omarchy Linux ARM64](https://img.shields.io/badge/Platform-Asahi%20%2F%20Omarchy%20Linux%20ARM64-informational.svg)](#quick-start)
@@ -17,6 +21,7 @@ On macOS, local AI tools like `llama.cpp` use Apple's Metal GPU and matrix hardw
 - **Faster on Apple Silicon GPUs:** Tuned Vulkan compute kernels deliver up to **5.75x** faster 1-bit (`Q1_0`) matvec (**2.33x** real-model decode on `Bonsai-27B`) and **1.9x–3.4x** faster MoE prefill on M1–M4 Macs, plus an optional userspace Mesa patch (`--coopmat`) that drives Apple's hardware matrix units (**+46% to +80%** faster prompt processing) from a separate user prefix without modifying `/usr`.
 - **No duplicate RAM bloat on 16 GB Macs:** Streams weights directly into GPU-accessible buffers and evicts duplicate Linux page-cache copies (`0` pinned pages left behind vs `115.6–819.0 MiB` in stock loaders).
 - **Built for Omarchy & desktop Linux:** Ships the `spinel` CLI, a zero-dependency `curses` dashboard (`spinel-tui`), a Waybar status widget, and AC/battery `systemd --user` service presets with per-service memory limits.
+- **How it compares to macOS Metal:** On 1-bit `Q1_0` decode (`5.75x` matvec / `1.01 TFLOPS` via Zero-`pcw` popcount) and 16 GB usable UMA headroom (no default macOS 75% wired-RAM cap or WindowServer/Spotlight tax), Linux + Spinel can **outperform** stock macOS setups. We have not yet run a same-machine macOS Metal head-to-head `llama-bench` baseline; closing the remaining dense-decode (`66.3%` -> `75%+` DRAM bus) and `0x6f` prefill (`1.45` -> `2.0+ TFLOPS`) headroom is active roadmap work.
 
 *Status: `v0.4` (`3ffd14c6`, 185 model architectures). Verified on Apple M1 Pro (`15,268 / 15,268` supported `test-backend-ops` cases across 16 of 100 GGML op families); the optional Mesa matrix-core patch remains opt-in until full Khronos Vulkan CTS (`dEQP-VK.compute.cooperative_matrix.*`) passes. `llama-server` runs unauthenticated without TLS — keep it bound to `127.0.0.1` unless firewalled/authenticated.*
 
