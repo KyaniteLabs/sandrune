@@ -38,7 +38,7 @@ On macOS, local AI tools like `llama.cpp` use Apple's Metal GPU and matrix hardw
 - **Built for Omarchy & desktop Linux:** Auto-detects Apple Silicon GPU core counts (`M1` through `M2 Ultra` via `/proc/device-tree/compatible` and Vulkan `deviceName`), and ships the `sandrune` CLI, a zero-dependency `curses` dashboard (`sandrune-tui`), a Waybar status widget, AUR `PKGBUILD`, and AC/battery `systemd --user` service presets with per-unit memory caps.
 - **How it compares to macOS Metal:** We have not yet run a same-machine macOS Metal head-to-head `llama-bench` comparison, so we make no direct speed claim against Metal. On 16 GB machines, Linux avoids macOS's default 75% wired-RAM cap and desktop daemon overhead; publishing paired same-machine macOS Metal vs Asahi/Omarchy receipts is tracked for `v0.6`.
 
-*Status: `v0.5.0` (`185` model architectures in `src/llama-arch.cpp`). Verified on Apple M1 Pro (`25,721 / 25,721` full all-op `test-backend-ops` passes on stock `Mesa 26.3.1` AND `25,721 / 25,721` on `0x6f` `Mesa 27.0-dev` + `12 / 12` verification/fuzz checks + real WikiText-2 KL-divergence vs CPU NEON reference); optional `--coopmat` Mesa patch remains opt-in until full Khronos Vulkan CTS (`dEQP-VK.compute.cooperative_matrix.*`) passes. `llama-server` runs unauthenticated without TLS: keep it bound to `127.0.0.1` unless firewalled or behind an authenticated proxy.*
+*Status: `v0.5.1` (`185` model architectures in `src/llama-arch.cpp`). Verified across 4 Vulkan GPU vendors: Apple M1 Pro (`25,721 / 25,721` full all-op `test-backend-ops` on stock `Mesa 26.3.1` AND `25,721 / 25,721` on `0x6f` `Mesa 27.0-dev` + WikiText-2 KLD vs CPU NEON), NVIDIA GeForce RTX 2060 Max-Q (`Vulkan1`, Turing `DP4A` + `KHR_coopmat`), Intel UHD CML GT2 (`Vulkan0`, Mesa ANV `SIMD16`), and AMD VanGogh RDNA2 (`RADV VANGOGH`, `fp16: dot2` + `DP4A`), plus `12 / 12` verification/fuzz checks (`2,500` Hypothesis CLI fuzz cases). Optional `--coopmat` Mesa patch remains opt-in until full Khronos Vulkan CTS (`dEQP-VK.compute.cooperative_matrix.*`) passes. `llama-server` runs unauthenticated without TLS: keep it bound to `127.0.0.1` unless firewalled or behind an authenticated proxy.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Asahi & Omarchy Linux ARM64](https://img.shields.io/badge/Platform-Asahi%20%2F%20Omarchy%20Linux%20ARM64-informational.svg)](#quick-start)
@@ -69,6 +69,8 @@ Every rejected optimization we benchmarked on real Apple M1 Pro silicon is docum
 | **1-row streaming in `mul_mm_q1_0_pc.comp`** | Swapping the `c`/`r` loop order cut GPRs (`143 -> 111`) on `4096x512x14336`, **but** quadrupled TG-SRAM `sh_p` loads and regressed real `Bonsai-27B-Q1_0` `pp512` from `50.52` down to `40.03 t/s` (`-20%`). | Reverted cleanly; outer-loop-`c` (`50.08 to 50.52 t/s` `pp512`) stays default. |
 | **`Q1_0` `rm_pc=8`, `DMMV_WG_SIZE_LARGE` `wg=256` & `LARGE_MAX_M=10000`** | `Q1_0` `rm_pc=8` regressed `-17.3%` (`106.99` vs `91.71 us`); `wg=256` regressed `Q4_K` (`483` vs `361 us`); raising `LARGE_MAX_M` to `10000` dropped `Qwen3-4B` decode from `29.2` to `23.4 t/s`. | Reverted; kept `Q1_0` `rm_pc=4`, `wg=128`, `LARGE_MAX_M=2048`. |
 | **`VK_EXT_external_memory_host`** | Blocked in Linux `drm/asahi` today (no `DRM_IOCTL_ASAHI_GEM_USERPTR` or Rust `mmu_interval_notifier` bindings). | Shipped userspace Zero-Bounce UMA (`posix_fadvise` + `--load-mode dio`) until kernel userptr lands. |
+| **Honeykrisp `tile_n_eff` / `prefer_f16_b` / `push_descriptor` on NVIDIA Turing** | `tile_n_eff` regressed RTX 2060 `MUL_MAT_ID` `q4_K` `n=512` (`9.58 ms` vs `4.33 ms`), `prefer_f16_b` regressed `n=128..256` (`6.01 ms` vs `3.76 ms`), and `push_descriptor` slightly regressed `q4_K` `pp512` (`6.51 ms` vs `6.18 ms`). | Kept Honeykrisp-only; never force Apple heuristics onto NVIDIA. |
+| **DP4A `MMVQ` on AMD RDNA2 (`fp16: dot2`) for `IQ4_XS` / `Q4_0` / `Q3_K` / `MXFP4`** | On Steam Deck RDNA2 (`RADV VANGOGH`), `MMVQ` was slower than FP16 `dot2` + zero-`i2f` on `IQ4_XS` (`799.7` vs `497.8 us`, `-60.6%`), `Q4_0` (`684.8` vs `549.2 us`), `Q3_K` (`841.1` vs `708.4 us`), and `MXFP4` (`486.9` vs `461.9 us`), while `MMVQ` won `+37.9%` on `Q2_K` (`502.5` vs `693.0 us`). | Disabled `MMVQ` at `n=1` on `AMD_RDNA2` for those 4 quants; kept `MMVQ` on `Q2_K`/`Q4_K`/`Q5_K` and all `n > 1` batches. |
 
 ---
 
@@ -189,6 +191,24 @@ Measured on `LFM3-Omni-2B-Q4_K_M.gguf` (`1,048.7 MiB`, `67,117` 16 KiB pages) im
 | Stock (`SANDRUNE_DISABLE_UMA_FADVISE=1`) | `7,401` to `52,416 / 67,117` | `115.6` to `819.0 MiB` |
 | **Sandrune Default (`posix_fadvise` on `mmap` & `read()`)** | **`0 / 67,117`** | **`0.0 MiB`** |
 
+### 5. Multi-Vendor Vulkan Verification & Tuning (`v0.5.1`, Paired `ON` vs `OFF`)
+
+Sandrune `v0.5.1` adds Vulkan header portability (`1.3.204` through `1.4.363`), coopmat-aware MoE `MUL_MAT_ID` crossover (`max_tpe=2` on hardware-coopmat discrete GPUs vs `max_tpe=8` on non-coopmat/Honeykrisp GPUs), vendor-tuned `DP4A MMVQ` rows (`rows=4` on NVIDIA Turing+ `Q4_K`/`Q5_K`/`IQ4_XS`/`MXFP4`, `rows=2` on `Q4_0`, `K >= 2048`, plus zero-`i2f` FP16 `Q3_K`), `AMD_RDNA2` `fp16: dot2` selective `MMVQ`, and `nr=8` `Q4_K`/`Q5_K` decode on non-DP4A Intel ANV GPUs. All gains verified on live hardware (`test-backend-ops`, `4096xNx14336` unless noted):
+
+| GPU / Driver | Workload | Stock (`OFF`) | Sandrune `v0.5.1` (`ON`) | Speedup |
+| :--- | :--- | ---: | ---: | :--- |
+| **NVIDIA RTX 2060 Max-Q** *(Turing, `DP4A` + `KHR_coopmat`, `264 GB/s`)* | `Q1_0` `n=1` (`4096x1x14336`) | `190.10 us` (`617.8 GFLOPS`) | **`48.22 us` (`2.44 TFLOPS`)** | **`3.94x`** |
+| **NVIDIA RTX 2060 Max-Q** | `Q4_K` `n=4` batched (`4096x4x14336`) | `623.28 us` (`753.7 GFLOPS`) | **`290.28 us` (`1.62 TFLOPS`)** | **`2.15x`** |
+| **NVIDIA RTX 2060 Max-Q** | `Q4_K` `n=1` (`K=14336` / `K=4096`) | `220.95` / `68.47 us` | **`160.63` / `47.93 us`** | **`+37.6%`** / **`+42.9%`** |
+| **NVIDIA RTX 2060 Max-Q** | `Q5_K` / `IQ4_XS` / `MXFP4` `n=1` | `257.62` / `271.04` / `312.94 us` | **`204.87` / `223.18` / `238.66 us`** | **`+25.7%`** / **`+21.4%`** / **`+31.1%`** |
+| **NVIDIA RTX 2060 Max-Q** | `Q3_K` (zero-`i2f`) / `Q8_0` (`95.5%` bus) / `Q4_0` (`93.6%` bus) | `301.28` / `279.27` / `301.03 us` | **`229.32` / `247.33` / `133.89 us`** | **`+31.4%`** / **`+12.9%`** / **`2.25x`** |
+| **NVIDIA RTX 2060 Max-Q** | MoE `MUL_MAT_ID` `q4_K` `128x8` (`n=32` / `n=128`) | `3,161 us` (`TPE=0`) / `6,720 us` (`v0.5.0`) | **`1,823 us` / `3,610 us`** | **`1.73x`** (`n=32`) / **`1.86x`** (`n=128`) |
+| **Intel UHD CML GT2** *(Mesa ANV `SIMD16`, no `DP4A`)* | `Q1_0` / `Q4_K` / `Q5_K` `n=1` | `1,557.8` / `3,715.1` / `4,468.5 us` | **`571.6` / `2,497.6` / `3,157.5 us`** | **`2.73x`** / **`+48.7%`** / **`+41.5%`** |
+| **Intel UHD CML GT2** | MoE `MUL_MAT_ID` `q4_K` `128x8` (`n=64` / `n=128`) | `228.44` / `224.26 ms` (`TPE=0`) | **`55.29` / `112.12 ms`** | **`4.13x`** / **`2.00x`** |
+| **AMD VanGogh RDNA2** *(Steam Deck `RADV`, `fp16: dot2` + `DP4A`)* | `Q2_K` `n=1` (`DP4A`) & `IQ4_XS` `n=1` (protected FP16) | `693.02 us` (`Q2_K`) / `799.74 us` (`IQ4_XS` `MMVQ`) | **`502.50 us` (`Q2_K`) / `497.84 us` (`IQ4_XS`)** | **`+37.9%`** (`Q2_K`) / **`+60.6%`** (`IQ4_XS` vs `MMVQ`) |
+
+*Multi-GPU & Co-Resident Safety (`sandrune` CLI / `sandrune-tui` `v0.5.1`):* Adds `--device auto|Vulkan0|Vulkan1|MTL0` (prefers discrete GPUs on hybrid laptops, falls back to `llama-bench --list-devices` when `vulkaninfo` is absent), live free VRAM/GTT pre-flight warnings (detects AMD DRM `mem_info_gtt_used` saturation before `amdgpu ttm_global_swapout` lockups, NVIDIA `nvidia-smi`, and running `llama-server` PIDs/units), vendor-agnostic `hwmon` (`macsmc_hwmon`, `steamdeck_hwmon`, `amdgpu`, `dell_smm`, `ina3221`, `pwmfan`, `nvidia-smi`), macOS Darwin `sysctl`/`vm_stat` memory fallback, and MiniCPM5 `--moe-k-schedule` (`MINICPM5_LAYER_K_SCHEDULE`) + `--loop-repulsion-beta` (`MINICPM5_LOOP_REPULSION_BETA`). Note: on NVIDIA and AMD GPUs, build with `glslc >= 1.3.280` (Vulkan 1.4 SDK) so `GL_EXT_integer_dot_product` (`int dot: 1`) compiles; `sandrune doctor` warns automatically if built with `int dot: 0`.
+
 ---
 
 ## Architecture
@@ -253,8 +273,9 @@ Measured on `LFM3-Omni-2B-Q4_K_M.gguf` (`1,048.7 MiB`, `67,117` 16 KiB pages) im
 
 | Capability | CLI / Env Flag | What It Does |
 | :--- | :--- | :--- |
-| **MoE Width Scaling** | `sandrune serve --moe-k <k>` (`--override-kv <arch>.expert_used_count=int:<k>`) | Adjusts active experts per token at runtime with zero retraining and zero extra RAM. |
-| **Looped Depth (`.kloop` v2)** | `--loop <file.kloop> --loop-passes <T>` (`LFM2_LOOP_ADAPTER` / `LFM2_LOOP_PASSES`) | Runs `T=1..16` recurrent core passes (`T=2` default escalation) with zero extra VRAM weight copies. |
+| **MoE Width & Layer `k(l)` Scaling** | `sandrune serve --moe-k <k>` / `--moe-k-schedule <k0,k1,...>` (`MINICPM5_LAYER_K_SCHEDULE`) | Adjusts uniform or per-layer active experts at runtime with zero retraining and zero extra RAM. |
+| **Looped Depth (`.kloop` v2)** | `--loop <file.kloop> --loop-passes <T> --loop-repulsion-beta <B>` (`LFM2_LOOP_*` / `MINICPM5_LOOP_*`) | Runs `T=1..16` recurrent core passes (`T=2` default escalation) with optional cross-pass expert repulsion and zero extra VRAM weight copies. |
+| **Multi-GPU Device Selection** | `sandrune doctor\|advise\|bench\|prof\|serve --device auto\|Vulkan0\|Vulkan1\|MTL0` | Selects a specific GPU (default `auto` prefers Apple Silicon or discrete GPUs over integrated GPUs) with live VRAM/GTT pre-flight checks. |
 | **Engram v2 Memory (`.keng`)** | `--engram <file.keng>` (`KYANITE_ENGRAM_PATH`) | Attaches CPU-resident Q8 lookup memory tables served from Firestorm L2/UMA with zero GPU VRAM overhead. |
 | **Multimodal VLM & Omni** | `--mmproj <mmproj.gguf>` (`llama-mtmd-cli` / `llama-server`) | Vision & omni models (`LFM3-VL-2B`, `LFM3-Omni-2B`, `Qwen3-VL`, `Gemma4-VL`). |
 | **Audio, TTS & Embeddings** | 185 model architectures in `src/llama-arch.cpp` | Serves dense, sparse MoE, hybrid SSM/GDN, VLM, TTS, and OpenAI `/v1/embeddings`. |
@@ -266,7 +287,7 @@ Measured on `LFM3-Omni-2B-Q4_K_M.gguf` (`1,048.7 MiB`, `67,117` 16 KiB pages) im
 
 ### 1. Build Sandrune on Asahi / Omarchy Linux
 
-Requires `cmake`, `make` (or `ninja`), `vulkan-headers`, `vulkan-icd-loader`, `glslc` (from `shaderc`), and `mesa` (`vulkan-asahi`).
+Requires `cmake`, `make` (or `ninja`), `vulkan-headers`, `vulkan-icd-loader`, `glslc` (from `shaderc`), and a Vulkan ICD (`mesa` / `vulkan-asahi` on Apple Silicon ARM64, `vulkan-radeon` on AMD, `vulkan-intel` on Intel, or the NVIDIA Vulkan driver).
 
 ```bash
 git clone https://github.com/KyaniteLabs/sandrune.git
@@ -384,12 +405,12 @@ uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tool
 | **Z3 SMT (Bit-Vector Proof 1.3)** | 1-element 8-bit two's-complement bit-plane popcount identity (extends to arbitrary block length by linearity in exact integer math; does not verify GLSL shaders, float scaling, or `B=4`/`B=6` quant error) | **PASS (`unsat`)** |
 | **Z3 SMT (LIA Model 1.4)** | Abstract model of `agx_register_allocate.c` `s < 2` / `agx_is_equiv` guard (assumes `agx_is_equiv` captures overlap; does not verify C RA or SSA live-range interference) | **PASS (`unsat`)** |
 | **Z3 SMT (LIA Model 1.5)** | Integer-GiB model of per-unit cgroup bounds (`1 <= MemoryHigh < MemoryMax < MemTotal` for `3..1024 GiB`; does not model `float -> int` truncation or multi-app UMA exhaustion) | **PASS (`unsat`)** |
-| **Z3 SMT + IEEE-754 Check (Model 1.6)** | Zero-`i2f` FP16 bit-cast identities (`Q8_0` XOR-`0x80` `0x6400 - 1152`, `Q4_K` `0x6400 - 1024` & `0x5400 - 64`, `Q3_K` `0x6400 - 1028`, `Q6_K` `0x6400 - 1056`) exact across 100% of inputs | **PASS (`unsat`)** |
+| **Z3 SMT + IEEE-754 Check (Model 1.6)** | Zero-`i2f` FP16 bit-cast & overflow-safe power-of-2 scaling identities (`Q8_0` `0x4800 - 9.0` `* 128`, `Q4_K` `0x6400 - 1024` & `0x5400 - 64`, `Q3_K` `0x5000 - 33.0` `* 32`, `Q2_K` `0x5400 - 64.0` `* 16`, `Q6_K` `0x6400 - 1056`) exact across 100% of inputs | **PASS (`unsat`)** |
 | **Z3 SMT (LIA Model 1.7)** | `COOPMAT_STAGE_ALIAS_BUF_A` OOB-impossibility (`max(BM * SHMEM_STRIDE, NUM_WARPS * (TM * TN / 2))`) across all warptiles (`AGX 128x128 BK=64 = 32,768 B` exact; Intel Xe safe) | **PASS (`unsat`)** |
 | **Z3 SMT (LIA Model 1.8)** | `COOPMAT_B_ROW_MAJOR` linear indexing & `loadc_b + l < BN` bounds strictly in-bounds and injective for all `(BN, BK, PAD)` | **PASS (`unsat`)** |
 | **Explicit-State BFS Model 2.1** | Abstract 55-state Python protocol model (`90` interleavings, `55` concurrent reader checks) of mutex + `.tmp.<pid>.<seq>` + `rename()` + post-rename `dirty=false` (excludes `SIGKILL` mid-write and OS `fsync`/power-loss) | **PASS (`0` torn reads)** |
 | **SymPy Analytical Checks 3.1 & 3.2** | Verifies `144n mod 16 == 0` (`Q1_0` SB8 & `block_q4_K_packed128`), `176n mod 16 == 0` (`block_q5_K_packed128`), 8-lane `itid8` bijection over `256/256` weights, and textbook IEEE-754 FP32 Higham `gamma_256 = 1.53e-5` | **PASS** |
-| **Hypothesis CLI Fuzzer 4.1** | `1,700` inputs directly fuzzing `tools/sandrune/sandrune` (`systemd_quote_arg`, `systemd_env_line`, control-char rejection, `validate_host`, `ALIAS_RE`) for unit-file escaping hygiene (not a security sandbox) | **PASS (`1,700 / 1,700`)** |
+| **Hypothesis CLI Fuzzer 4.1** | `2,500` inputs directly fuzzing `tools/sandrune/sandrune` (`systemd_quote_arg`, `systemd_env_line`, control-char rejection, `validate_host`, `validate_device_arg`, `_validate_layer_k_schedule`, `_validate_repulsion_beta`, `_parse_vulkan_api_version`, `ALIAS_RE`) for unit-file escaping hygiene (not a security sandbox) | **PASS (`2,500 / 2,500`)** |
 
 ### 3. Live End-to-End Integration Receipts (`v0.5`)
 

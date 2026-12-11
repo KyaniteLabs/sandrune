@@ -19,8 +19,8 @@ sandrune doctor --coopmat && sandrune-tui --once
 
 | Path | Responsibility |
 | :--- | :--- |
-| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Core Vulkan backend: Honeykrisp tuning (auto GPU core detection, 16-warp `128x128 BK=64` `0x6f` `l_warptile` for `f16acc` `QUANT_R=1` zero-LUT types with `BK=32` clamp for `f32acc`/LUT/`QUANT_R=2`, 8-warp `128x64` `l_warptile_id`, 4-warp `64x16` `s_warptile`, `sg2_nr4`/`sg2_nr6` K-quant + `Q8_0`/`Q4_0` decode, `MMID_BATCH`, `tpe` tile fix, `prefer_f16_b` for quants + `F16`), `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, `SANDRUNE_PROF=1` |
-| `ggml/src/ggml-vulkan/ggml-vulkan-common.h` | Shared Vulkan helpers, Honeykrisp detection, env helpers |
+| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Core Vulkan backend: Honeykrisp tuning (auto GPU core detection, 16-warp `128x128 BK=64` `0x6f` `l_warptile`, 8-warp `128x64` `l_warptile_id`, 4-warp `64x16` `s_warptile`, `sg2_nr4`/`sg2_nr6` K-quant + `Q8_0`/`Q4_0` decode, `MMID_BATCH`, `tpe` tile fix, `prefer_f16_b`), multi-vendor `v0.5.1` tuning (NVIDIA Turing+ `DP4A MMVQ` `rows=4` + `Q3_K` zero-`i2f` + `K>=2048` + `max_tpe=2`, AMD RDNA2 `fp16: dot2` selective `MMVQ`, Intel non-DP4A `nr=8` `Q4_K`/`Q5_K`), `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, `SANDRUNE_PROF=1` |
+| `ggml/src/ggml-vulkan/ggml-vulkan-common.h` | Shared Vulkan helpers, Honeykrisp detection, device-aware `ggml_vk_use_mul_mat_vec_id` |
 | `ggml/src/ggml-vulkan/ggml-vulkan-types.h` | Device capability flags (`mul_mat_l`, `mul_mat_id_l`, pipeline cache state) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp` & `mul_mm_funcs.glsl` | Hoisted `cache_b_col`, Row-Major `buf_b_rm` (1 coalesced `vec2` `coopMatLoad`), `coopmat_stage` aliased onto `buf_a` for `f16acc` (`32.0 KiB` exact at `BK=64`), `loadc_b < BN` bounds guard, single-`uvec4` zero-`i2f` `Q4_K` and FP16 `Q8_0` `load_a_to_shmem` |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp` .. `q6_k.comp`, `mul_mat_vec.comp`, `types.glsl` | 8-lane 128-bit `uvec4` `Q4_K`/`Q5_K` (`115.1` / `108.0 GB/s`), zero-`i2f` `unpackFloat2x16` `Q2_K`/`Q3_K`/`Q8_0`, unhoisted `Q4_0`, `IQ4_NL` pair-LUT, 16-lane `pack32` `Q6_K`, portable `gl_Subgroup*` (`0` spills) |
@@ -32,8 +32,8 @@ sandrune doctor --coopmat && sandrune-tui --once
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp` | Multi-subgroup BitNet `TQ2_0` matvec shader |
 | `src/llama-model-loader.cpp` | Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()` paths |
 | `src/models/kyanite_engram_v2.hpp` | Zero-VRAM CPU-resident `.keng` Engram v2 lookup runtime (`KYANITE_ENGRAM_PATH`) |
-| `src/models/lfm2moe.cpp`, `src/models/minicpm5-moe.cpp` & `src/models/models.h` | `.kloop` v2 recurrent loop state (`LFM2_LOOP_ADAPTER`, `LFM2_LOOP_PASSES`, `MINICPM5_LOOP_ADAPTER`) |
-| `tools/sandrune/sandrune` | Control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`) |
+| `src/models/lfm2moe.cpp`, `src/models/minicpm5-moe.cpp` & `src/models/models.h` | `.kloop` v2 recurrent loop state (`LFM2_LOOP_ADAPTER`, `LFM2_LOOP_PASSES`, `MINICPM5_LOOP_ADAPTER`), per-layer MoE `k(l)` schedule (`MINICPM5_LAYER_K_SCHEDULE`), and GPU-native cross-pass expert repulsion (`MINICPM5_LOOP_REPULSION_BETA`) |
+| `tools/sandrune/sandrune` | Multi-GPU cross-platform control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` with `--device`, `--moe-k-schedule`, `--loop-repulsion-beta`, live VRAM/GTT guard, `preload`) |
 | `tools/sandrune/sandrune-tui` | Zero-dependency Python `curses` TUI (`--once` headless mode supported) |
 | `tools/sandrune/verify_formal.py` | 4-method formal verification suite (Z3 SMT, BFS model checker, SymPy, Hypothesis) |
 | `docs/sandrune/MAC-PARITY-BLUEPRINT.md` | Silicon block inventory, roadmap, and live hardware receipts |
@@ -119,6 +119,8 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 | `GGML_VK_MOE_VEC_MAX_TPE` | `8` | Avg tokens/expert threshold for `mul_mat_vec_id` vs `mul_mm_id` |
 | `LFM2_ENGRAM_ADAPTER` | unset | Alternate env alias for `KYANITE_ENGRAM_PATH` |
 | `MINICPM5_LOOP_PASSES` | unset | Loop pass count `T` for MiniCPM5 `.kloop` adapters |
+| `MINICPM5_LAYER_K_SCHEDULE` | unset | Comma-separated per-layer MoE active expert counts `k(l)` (`1..1024`) for MiniCPM5 |
+| `MINICPM5_LOOP_REPULSION_BETA` | unset (`0`) | Cumulative cross-pass MoE expert repulsion penalty `beta` (`0.0..100.0`) for MiniCPM5 `.kloop` (`T >= 2`) |
 | `LFM2_LOOP_CD_OMEGA` | unset | Optional `.kloop` v2 residual damping coefficient |
 | `LFM2_LOOP_ROUTER_DELTAS` | unset | Optional `.kloop` v2 per-pass MoE router delta toggle |
 | `LFM2_LOOP_EARLY_EXIT` / `LFM2_LOOP_HALT_THRESH` | unset | Optional `.kloop` v2 adaptive early-exit threshold |
@@ -158,7 +160,7 @@ Violating any invariant below causes silent numerical corruption, major regressi
 4. **NEVER Break `VkPipelineCache` Crash-Atomicity or Swallow Errors:** Always serialize to `<path>.tmp.<pid>.<seq>`, flush/close, and `rename()` atomically under `pipeline_cache_mutex` with post-rename `pipeline_cache_dirty.store(false)`; delete `.tmp.<pid>.<seq>` on any write/rename failure. On corrupt, 0-byte, or unwritable cache files, reset cleanly and never crash. Verified across 55 reachable states / 90 interleavings in `verify_formal.py`.
 5. **NEVER Emit HTTP `429` or Mask Errors in Server / Tooling:** Surface real upstream/runtime errors cleanly; do not fabricate rate-limit responses or swallow cache/IO failures.
 6. **NEVER Break `Q1_0` SB8 Alignment or Popcount Identity:** Every 8-block superblock is `8 * 16 B (qs) + 8 * 2 B (fp16 d) = 144 B` (`144n mod 16 == 0` for `uvec4` loads). Keep two's-complement bit-plane weights `2^b` (`b=0..6`) and `-128` (`b=7`). Proven by Z3 Theorem 1.3 and SymPy 3.1.
-7. **NEVER Relax `sandrune` CLI Validation or Cgroup Bounds:** Keep `reject_control_chars`, `systemd_quote_arg` (`% -> %%`, `$ -> $$`), `validate_host`, and `1 <= MemoryHigh < MemoryMax < MemTotal` (`MemorySwapMax=256M`). Proven by Z3 Theorem 1.5 and 1,700 Hypothesis fuzz cases.
+7. **NEVER Relax `sandrune` CLI Validation or Cgroup Bounds:** Keep `reject_control_chars`, `systemd_quote_arg` (`% -> %%`, `$ -> $$`), `validate_host`, and `1 <= MemoryHigh < MemoryMax < MemTotal` (`MemorySwapMax=256M`). Proven by Z3 Theorem 1.5 and 2,500 Hypothesis fuzz cases.
 8. **NEVER Modify System `/usr` Mesa:** All `HK_ENABLE_COOPMAT=1` testing uses an isolated prefix + `VK_DRIVER_FILES`.
 
 ---

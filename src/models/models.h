@@ -2413,7 +2413,12 @@ struct llama_model_minicpm5_moe : public llama_model_base {
     }
 
     uint32_t graph_nodes_per_tensor() const override {
-        return loop_active() ? (uint32_t) (16 * loop_passes + 16) : llama_model_base::graph_nodes_per_tensor();
+        const uint32_t k_max = hparams.n_expert_used_max();
+        const uint32_t k_extra = k_max > 8u ? (k_max - 8u + 3u) / 4u : 0u;
+        if (loop_active()) {
+            return (uint32_t) ((16u + k_extra) * (uint32_t) loop_passes + 16u);
+        }
+        return llama_model_base::graph_nodes_per_tensor() + k_extra;
     }
 
     struct graph : public llm_graph_context {
@@ -2960,7 +2965,12 @@ struct llama_model_lfm2moe : public llama_model_base {
     }
 
     uint32_t graph_nodes_per_tensor() const override {
-        return loop_active() ? (uint32_t) (16 * loop_passes + 16) : llama_model_base::graph_nodes_per_tensor();
+        const uint32_t k_max = hparams.n_expert_used_max();
+        const uint32_t k_extra = k_max > 8u ? (k_max - 8u + 3u) / 4u : 0u;
+        if (loop_active()) {
+            return (uint32_t) ((16u + k_extra) * (uint32_t) loop_passes + 16u);
+        }
+        return llama_model_base::graph_nodes_per_tensor() + k_extra;
     }
 
     template <bool iswa>

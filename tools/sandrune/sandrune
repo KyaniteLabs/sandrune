@@ -42,8 +42,8 @@ MODEL_DIRS_DEFAULT = [
     str(Path.home() / "models"),
 ]
 
-# Measured sustained DRAM bandwidth (GB/s) for Apple Silicon roofline reporting
-APPLE_SUSTAINED_BW_GBS = {
+# Measured / spec sustained memory bandwidth (GB/s) for roofline reporting
+KNOWN_GPU_BW_GBS = {
     "M4 Max": 464.0,
     "M4 Pro": 232.0,
     "M4": 102.0,
@@ -58,7 +58,14 @@ APPLE_SUSTAINED_BW_GBS = {
     "M1 Max": 340.0,
     "M1 Pro": 168.6,   # directly measured on G13S
     "M1": 58.0,
+    "RADV VANGOGH": 88.0,
+    "Custom GPU 0405": 88.0,
+    "RTX 2060": 264.0,
+    "Orin": 102.0,
 }
+APPLE_SUSTAINED_BW_GBS = KNOWN_GPU_BW_GBS
+
+DEVICE_RE = re.compile(r"^(?:auto|Vulkan\d+|MTL\d+|CPU|BLAS)$")
 
 ALIAS_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
@@ -193,22 +200,52 @@ def read_text(path: str) -> str:
         return ""
 
 
+def _is_ascii_uint(s: str) -> bool:
+    return bool(s) and s.isascii() and s.isdigit()
+
+
 def get_mem_info_gib() -> dict:
     info = {}
-    for line in read_text("/proc/meminfo").splitlines():
-        m = re.match(r"^(\w+):\s+(\d+)\s+kB", line)
-        if m:
-            info[m.group(1)] = int(m.group(2)) / (1024.0 * 1024.0)
-    return {
-        "total": info.get("MemTotal", 0.0),
-        "available": info.get("MemAvailable", 0.0),
-        "swap_total": info.get("SwapTotal", 0.0),
-        "swap_free": info.get("SwapFree", 0.0),
-    }
+    meminfo = read_text("/proc/meminfo")
+    if meminfo:
+        for line in meminfo.splitlines():
+            m = re.match(r"^(\w+):\s+(\d+)\s+kB", line)
+            if m:
+                info[m.group(1)] = int(m.group(2)) / (1024.0 * 1024.0)
+        return {
+            "total": info.get("MemTotal", 0.0),
+            "available": info.get("MemAvailable", 0.0),
+            "swap_total": info.get("SwapTotal", 0.0),
+            "swap_free": info.get("SwapFree", 0.0),
+        }
+    # macOS (Darwin) fallback via sysctl + vm_stat
+    if sys.platform == "darwin":
+        total = 0.0
+        avail = 0.0
+        try:
+            raw_tot = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
+            total = int(raw_tot) / (1024.0 ** 3)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
+        try:
+            vs = subprocess.check_output(["vm_stat"], text=True, timeout=3)
+            pm = re.search(r"page size of (\d+) bytes", vs)
+            psize = int(pm.group(1)) if pm else 16384
+            pages = 0
+            for key in ("Pages free", "Pages inactive", "Pages speculative"):
+                km = re.search(rf"^{re.escape(key)}:\s+(\d+)\.", vs, re.MULTILINE)
+                if km:
+                    pages += int(km.group(1))
+            avail = (pages * psize) / (1024.0 ** 3)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
+        return {"total": total, "available": avail, "swap_total": 0.0, "swap_free": 0.0}
+    return {"total": 0.0, "available": 0.0, "swap_total": 0.0, "swap_free": 0.0}
 
 
 def get_macsmc_telemetry() -> dict:
-    out = {"ac_online": None, "system_w": None, "heatpipe_w": None, "fan_rpms": []}
+    """Read power/thermal telemetry across Apple macsmc_hwmon, AMD/SteamDeck/Dell/Jetson hwmon, and nvidia-smi."""
+    out = {"ac_online": None, "system_w": None, "heatpipe_w": None, "fan_rpms": [], "source": "none"}
     for ps in sorted(glob.glob("/sys/class/power_supply/*")):
         ps_type = read_text(f"{ps}/type").lower()
         name = Path(ps).name.lower()
@@ -218,38 +255,320 @@ def get_macsmc_telemetry() -> dict:
                 out["ac_online"] = (v == "1")
                 break
     for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
-        if read_text(f"{hw}/name") != "macsmc_hwmon":
-            continue
-        for lbl_path in sorted(glob.glob(f"{hw}/*_label")):
-            lbl = read_text(lbl_path)
-            inp_path = lbl_path.removesuffix("_label") + "_input"
-            val_s = read_text(inp_path)
-            try:
-                val = int(val_s)
-            except ValueError:
-                continue
-            if lbl == "Total System Power":
-                out["system_w"] = val / 1e6
-            elif lbl == "Heatpipe Power":
-                out["heatpipe_w"] = val / 1e6
-            elif lbl.startswith("Fan "):
-                out["fan_rpms"].append(val)
+        hw_name = read_text(f"{hw}/name")
+        if hw_name == "macsmc_hwmon":
+            out["source"] = "macsmc_hwmon"
+            for lbl_path in sorted(glob.glob(f"{hw}/*_label")):
+                lbl = read_text(lbl_path)
+                inp_path = lbl_path.removesuffix("_label") + "_input"
+                try:
+                    val = int(read_text(inp_path))
+                except ValueError:
+                    continue
+                if lbl == "Total System Power":
+                    out["system_w"] = val / 1e6
+                elif lbl == "Heatpipe Power":
+                    out["heatpipe_w"] = val / 1e6
+                elif lbl.startswith("Fan "):
+                    out["fan_rpms"].append(val)
+        elif hw_name in ("amdgpu", "steamdeck_hwmon", "dell_smm", "pwmfan", "ina3221"):
+            if out["source"] == "none":
+                out["source"] = hw_name
+            for pwr in (f"{hw}/power1_average", f"{hw}/power1_input"):
+                v = read_text(pwr)
+                if _is_ascii_uint(v):
+                    w_val = int(v) / 1e6
+                    if hw_name == "amdgpu" and out["heatpipe_w"] is None:
+                        out["heatpipe_w"] = w_val
+                    elif out["system_w"] is None:
+                        out["system_w"] = w_val
+                    break
+            if hw_name == "ina3221" and out["system_w"] is None:
+                # Jetson Orin INA3221 reports mV * mA = uW across channels
+                total_mw = 0.0
+                for ch in (1, 2, 3):
+                    mv = read_text(f"{hw}/in{ch}_input")
+                    ma = read_text(f"{hw}/curr{ch}_input")
+                    if _is_ascii_uint(mv) and _is_ascii_uint(ma):
+                        total_mw += (int(mv) * int(ma)) / 1000.0
+                if total_mw > 0:
+                    out["system_w"] = total_mw / 1000.0
+            for fp in sorted(glob.glob(f"{hw}/fan*_input")):
+                fv = read_text(fp)
+                if _is_ascii_uint(fv) and int(fv) > 0:
+                    out["fan_rpms"].append(int(fv))
+    if out["system_w"] is None:
+        for ps in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+            pn = read_text(f"{ps}/power_now")
+            if _is_ascii_uint(pn) and int(pn) > 0:
+                out["system_w"] = int(pn) / 1e6
+                if out["source"] == "none":
+                    out["source"] = Path(ps).name
+                break
+    if out["heatpipe_w"] is None and shutil.which("nvidia-smi"):
+        try:
+            nv = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL, text=True, timeout=2,
+            ).strip().splitlines()
+            if nv:
+                out["heatpipe_w"] = float(nv[0].strip())
+                if out["source"] == "none":
+                    out["source"] = "nvidia-smi"
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
     return out
 
 
-def _select_vulkan_gpu_block(txt: str) -> str:
-    """Isolate the preferred physical device block (Apple M* first) so extensions don't bleed across ICDs."""
+def _is_apple_device(device_name: str, driver_name: str = "") -> bool:
+    s = f"{device_name} {driver_name}"
+    return ("Apple M" in s) or ("Honeykrisp" in s) or ("MTL" in s and sys.platform == "darwin")
+
+
+def _is_addon_model(path: Path) -> bool:
+    name_l = path.name.lower()
+    parts_l = {p.lower() for p in path.parts}
+    if path.suffix.lower() in (".kloop", ".keng"):
+        return True
+    if any(tok in name_l for tok in ("mmproj", "lora", "cvector")):
+        return True
+    if parts_l & {"loras", "lora", "cvectors", "cvector"}:
+        return True
+    return False
+
+
+def _parse_vulkan_api_version(txt: str) -> str:
+    m = re.search(r"apiVersion\s*=\s*(?:\d+\s*\()?([0-9]+\.[0-9]+\.[0-9]+)", txt)
+    if m:
+        return m.group(1).strip()
+    m2 = re.search(r"apiVersion\s*=\s*([0-9.]+)", txt)
+    return m2.group(1).strip() if m2 else "unknown"
+
+
+def _gpu_block_rank(block: str) -> int:
+    if "Apple M" in block or "Honeykrisp" in block:
+        return 0
+    if "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU" in block:
+        return 1
+    if "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU" in block:
+        return 2
+    if "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU" in block:
+        return 3
+    return 4
+
+
+def _select_vulkan_gpu_block(txt: str, device_selector: str = "auto", preferred_name: str = "") -> str | None:
+    """Isolate the selected physical device block (name match -> explicit VulkanN -> auto rank)."""
     blocks = re.split(r"(?=^GPU\d+:)", txt, flags=re.MULTILINE)
     gpu_blocks = [b for b in blocks if re.match(r"^GPU\d+:", b)]
     if not gpu_blocks:
-        return txt
-    for b in gpu_blocks:
-        if "Apple M" in b or "Honeykrisp" in b:
-            return b
-    return gpu_blocks[0]
+        return txt if (not device_selector or device_selector == "auto") else None
+    if preferred_name:
+        pref_norm = preferred_name.strip().lower()
+        pref_base = re.sub(r"\s*\([^)]*\)\s*$", "", pref_norm).strip()
+        for b in gpu_blocks:
+            dm = re.search(r"deviceName\s*=\s*(.+)", b)
+            if dm and dm.group(1).strip().lower() == pref_norm:
+                return b
+        for b in gpu_blocks:
+            dm = re.search(r"deviceName\s*=\s*(.+)", b)
+            if dm:
+                bn = dm.group(1).strip().lower()
+                if pref_base and (pref_base in bn or bn in pref_norm):
+                    return b
+    if device_selector and device_selector != "auto":
+        if device_selector in ("CPU", "BLAS") or device_selector.startswith("MTL"):
+            return None
+        m = re.match(r"^Vulkan(\d+)$", device_selector)
+        if m:
+            idx = int(m.group(1))
+            if 0 <= idx < len(gpu_blocks):
+                return gpu_blocks[idx]
+        return None
+    return min(gpu_blocks, key=_gpu_block_rank)
 
 
-def get_vulkan_summary(env: dict | None = None) -> dict:
+def list_backend_devices(bdir: Path | None = None, env: dict | None = None) -> list[dict]:
+    """Query llama-bench --list-devices for exact Vulkan/Metal IDs, live free VRAM, and int-dot/coopmat caps."""
+    if bdir is None:
+        try:
+            bdir = find_sandrune_bin("llama-bench")
+        except SystemExit:
+            return []
+    bench_bin = bdir / "llama-bench"
+    if not bench_bin.is_file():
+        return []
+    run_env = sandrune_env(bdir, allow_env_coopmat=True) if env is None else env
+    try:
+        proc = subprocess.run(
+            [str(bench_bin), "--list-devices"],
+            env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return []
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    caps_by_idx: dict[int, dict] = {}
+    for line in combined.splitlines():
+        mc = re.match(
+            r"ggml_vulkan:\s*(\d+)\s*=\s*(.+?)\s*\|\s*uma:\s*(\d+)\s*\|\s*rebar:\s*(\d+)\s*\|"
+            r"\s*fp16:\s*([^|]+)\|\s*bf16:\s*(\d+)\s*\|\s*fp4:\s*(\d+)\s*\|"
+            r"\s*warp size:\s*(\d+)\s*\|\s*shared memory:\s*(\d+)\s*\|\s*int dot:\s*(\d+)\s*\|\s*matrix cores:\s*(.+)",
+            line.strip(),
+        )
+        if mc:
+            caps_by_idx[int(mc.group(1))] = {
+                "raw_name": mc.group(2).strip(),
+                "uma": mc.group(3) == "1",
+                "fp16": mc.group(5).strip(),
+                "bf16": mc.group(6) == "1",
+                "warp_size": int(mc.group(8)),
+                "shmem": int(mc.group(9)),
+                "int_dot": mc.group(10) == "1",
+                "matrix_cores": mc.group(11).strip(),
+            }
+    devs: list[dict] = []
+    for line in combined.splitlines():
+        md = re.match(r"^\s*(Vulkan\d+|MTL\d+|BLAS|CPU):\s*(.+?)\s*\((\d+)\s*MiB,\s*(\d+)\s*MiB free\)", line)
+        if md:
+            dev_id, name, tot_m, free_m = md.group(1), md.group(2).strip(), int(md.group(3)), int(md.group(4))
+            rec = {
+                "id": dev_id,
+                "name": name,
+                "total_mib": tot_m,
+                "free_mib": free_m,
+                "uma": ("MTL" in dev_id),
+                "int_dot": None,
+                "matrix_cores": "unknown",
+                "warp_size": 0,
+            }
+            if dev_id.startswith("Vulkan"):
+                idx = int(dev_id[6:])
+                if idx in caps_by_idx:
+                    rec.update(caps_by_idx[idx])
+            devs.append(rec)
+    return devs
+
+
+def pick_preferred_device(devs: list[dict], requested: str = "auto") -> dict | None:
+    if not devs:
+        return None
+    if requested and requested != "auto":
+        for d in devs:
+            if d["id"] == requested:
+                return d
+        return None
+    gpu_devs = [d for d in devs if d["id"].startswith(("Vulkan", "MTL"))]
+    if not gpu_devs:
+        return devs[0]
+    def rank(d: dict) -> tuple[int, int]:
+        n = d["name"]
+        if _is_apple_device(n):
+            return (0, -d["total_mib"])
+        if not d.get("uma", False) and any(v in n for v in ("NVIDIA", "GeForce", "RTX", "Radeon", "Arc")):
+            return (1, -d["total_mib"])
+        if not d.get("uma", False):
+            return (2, -d["total_mib"])
+        return (3, -d["total_mib"])
+    return min(gpu_devs, key=rank)
+
+
+def _read_amd_drm_mem() -> dict | None:
+    """Read AMD DRM GTT + VRAM bytes from sysfs (catches amdgpu ttm_global_swapout exhaustion)."""
+    lowest: dict | None = None
+    for card in sorted(glob.glob("/sys/class/drm/card*/device")):
+        gu = read_text(f"{card}/mem_info_gtt_used")
+        gt = read_text(f"{card}/mem_info_gtt_total")
+        vu = read_text(f"{card}/mem_info_vram_used")
+        vt = read_text(f"{card}/mem_info_vram_total")
+        if _is_ascii_uint(gu) and _is_ascii_uint(gt):
+            gtt_free = max(0, int(gt) - int(gu)) / (1024.0 ** 3)
+            vram_free = (max(0, int(vt) - int(vu)) / (1024.0 ** 3)) if (_is_ascii_uint(vu) and _is_ascii_uint(vt)) else 0.0
+            rec = {
+                "gtt_free_gib": gtt_free,
+                "free_gib": gtt_free + vram_free,
+                "total_gib": (int(gt) + (int(vt) if _is_ascii_uint(vt) else 0)) / (1024.0 ** 3),
+            }
+            if lowest is None or rec["gtt_free_gib"] < lowest["gtt_free_gib"]:
+                lowest = rec
+    return lowest
+
+
+def get_live_vram_guard_gib(preferred_device: str = "") -> dict:
+    """Query live free GPU memory (AMD DRM GTT+VRAM, NVIDIA nvidia-smi) + running LLM services."""
+    out = {"backend": "uma", "free_gib": None, "total_gib": None, "gtt_free_gib": None, "active_llm_units": [], "active_llm_pids": []}
+    # 1. AMD DRM GTT + VRAM (always record gtt_free_gib for amdgpu ttm_global_swapout guard)
+    amd_info = _read_amd_drm_mem()
+    if amd_info is not None:
+        out["gtt_free_gib"] = amd_info["gtt_free_gib"]
+
+    # 2. NVIDIA discrete VRAM (do not skip when AMD iGPU is also present on hybrid laptops)
+    nv_info = None
+    if shutil.which("nvidia-smi"):
+        try:
+            nv_lines = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=index,name,memory.free,memory.total", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL, text=True, timeout=2,
+            ).strip().splitlines()
+            parsed_nv = []
+            for ln in nv_lines:
+                parts = [p.strip() for p in ln.split(",")]
+                if len(parts) >= 4:
+                    parsed_nv.append({
+                        "index": parts[0],
+                        "name": parts[1],
+                        "free_gib": float(parts[2]) / 1024.0,
+                        "total_gib": float(parts[3]) / 1024.0,
+                    })
+            if parsed_nv:
+                pref_l = (preferred_device or "").lower()
+                matched = [g for g in parsed_nv if g["name"].lower() in pref_l or (pref_l and pref_l in g["name"].lower())]
+                nv_info = matched[0] if matched else max(parsed_nv, key=lambda g: g["total_gib"])
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
+
+    pref_u = (preferred_device or "").upper()
+    pref_is_nvidia = any(k in pref_u for k in ("NVIDIA", "GEFORCE", "RTX", "GTX", "QUADRO", "TESLA"))
+    pref_is_amd = any(k in pref_u for k in ("AMD", "RADEON", "RADV", "VANGOGH", "CUSTOM GPU 0405"))
+    pref_is_other = bool(pref_u) and not pref_is_nvidia and not pref_is_amd and any(
+        k in pref_u for k in ("APPLE M", "HONEYKRISP", "INTEL", "UHD", "IRIS", "ARC", "CPU", "BLAS", "MTL")
+    )
+
+    if nv_info is not None and not pref_is_amd and not pref_is_other:
+        out["backend"] = "nvidia_vram"
+        out["free_gib"] = nv_info["free_gib"]
+        out["total_gib"] = nv_info["total_gib"]
+    elif amd_info is not None and not pref_is_nvidia and not pref_is_other:
+        out["backend"] = "amdgpu_ttm"
+        out["free_gib"] = amd_info["free_gib"]
+        out["total_gib"] = amd_info["total_gib"]
+
+    # 3. Active systemd user LLM units
+    if shutil.which("systemctl"):
+        try:
+            su = subprocess.check_output(
+                ["systemctl", "--user", "list-units", "--type=service", "--state=running", "--no-legend", "--plain"],
+                stderr=subprocess.DEVNULL, text=True, timeout=2,
+            )
+            for line in su.splitlines():
+                u = line.split()[0] if line.split() else ""
+                ul = u.lower()
+                if any(k in ul for k in ("sandrune-", "llama", "minicpm", "embeddinggemma", "qwen", "ollama")):
+                    out["active_llm_units"].append(u.removesuffix(".service"))
+        except (subprocess.SubprocessError, OSError):
+            pass
+    # 4. Running llama-server processes (even outside sandrune-* units)
+    for proc_cmd in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            raw = Path(proc_cmd).read_bytes()
+            if b"llama-server" in raw:
+                pid = int(Path(proc_cmd).parent.name)
+                out["active_llm_pids"].append(pid)
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def get_vulkan_summary(env: dict | None = None, device_selector: str = "auto") -> dict:
     res = {
         "device": "unknown",
         "driver": "unknown",
@@ -260,39 +579,87 @@ def get_vulkan_summary(env: dict | None = None) -> dict:
         "calibrated_timestamps": False,
         "pipeline_exec_props": False,
         "subgroup_size": 0,
+        "int_dot": None,
+        "all_devices": [],
+        "selected_id": None,
         "error": None,
     }
-    if not shutil.which("vulkaninfo"):
-        res["error"] = "vulkaninfo not found in PATH"
+    amd_mem = _read_amd_drm_mem()
+    if amd_mem is not None and amd_mem["gtt_free_gib"] < 0.05:
+        res["device"] = "AMD GPU (GTT exhausted)"
+        res["driver"] = "amdgpu/radv"
+        res["api"] = "skipped"
+        res["error"] = "AMD GTT free < 50 MiB; skipped Vulkan probe to avoid amdgpu ttm_global_swapout lockup"
         return res
-    try:
-        proc = subprocess.run(
-            ["vulkaninfo"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15
-        )
-        if proc.returncode != 0:
-            err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
-            res["error"] = f"vulkaninfo exited {proc.returncode}: {' | '.join(err_tail)}"
+
+    devs = list_backend_devices(env=env)
+    res["all_devices"] = devs
+    pref = pick_preferred_device(devs, device_selector)
+    if pref is not None:
+        res["selected_id"] = pref["id"]
+        res["int_dot"] = pref.get("int_dot")
+        if pref["id"] in ("CPU", "BLAS") or pref["id"].startswith("MTL"):
+            res["device"] = pref["name"]
+            res["driver"] = pref["id"]
+            res["api"] = "n/a"
             return res
-        txt = _select_vulkan_gpu_block(proc.stdout)
-    except (subprocess.SubprocessError, OSError) as exc:
-        res["error"] = f"vulkaninfo failed: {exc}"
-        return res
-    for pat, key in [
-        (r"deviceName\s*=\s*(.+)", "device"),
-        (r"driverInfo\s*=\s*(.+)", "driver"),
-        (r"apiVersion\s*=\s*([0-9.]+)", "api"),
-    ]:
-        m = re.search(pat, txt)
-        if m:
-            res[key] = m.group(1).strip()
-    m = re.search(r"subgroupSize\s*=\s*(\d+)", txt)
-    if m:
-        res["subgroup_size"] = int(m.group(1))
-    res["push_descriptor"] = "VK_KHR_push_descriptor" in txt
-    res["coopmat"] = "VK_KHR_cooperative_matrix" in txt
-    res["external_memory_host"] = "VK_EXT_external_memory_host" in txt
-    res["calibrated_timestamps"] = "VK_KHR_calibrated_timestamps" in txt or "VK_EXT_calibrated_timestamps" in txt
-    res["pipeline_exec_props"] = "VK_KHR_pipeline_executable_properties" in txt
+    elif device_selector and device_selector != "auto":
+        if devs:
+            res["error"] = f"requested device {device_selector!r} not found"
+            return res
+        if device_selector in ("CPU", "BLAS") or device_selector.startswith("MTL"):
+            res["device"] = device_selector
+            res["driver"] = device_selector
+            res["api"] = "n/a"
+            return res
+
+    if shutil.which("vulkaninfo"):
+        try:
+            proc = subprocess.run(
+                ["vulkaninfo"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15
+            )
+            if proc.returncode == 0:
+                sel = device_selector if (device_selector and device_selector != "auto") else (res["selected_id"] or "auto")
+                pref_name = pref["name"] if pref is not None else ""
+                txt = _select_vulkan_gpu_block(proc.stdout, sel, preferred_name=pref_name)
+                if txt is not None:
+                    for pat, key in [
+                        (r"deviceName\s*=\s*(.+)", "device"),
+                        (r"driverInfo\s*=\s*(.+)", "driver"),
+                    ]:
+                        m = re.search(pat, txt)
+                        if m:
+                            res[key] = m.group(1).strip()
+                    res["api"] = _parse_vulkan_api_version(txt)
+                    m = re.search(r"subgroupSize\s*=\s*(\d+)", txt)
+                    if m:
+                        res["subgroup_size"] = int(m.group(1))
+                    res["push_descriptor"] = "VK_KHR_push_descriptor" in txt
+                    res["coopmat"] = "VK_KHR_cooperative_matrix" in txt
+                    res["external_memory_host"] = "VK_EXT_external_memory_host" in txt
+                    res["calibrated_timestamps"] = "VK_KHR_calibrated_timestamps" in txt or "VK_EXT_calibrated_timestamps" in txt
+                    res["pipeline_exec_props"] = "VK_KHR_pipeline_executable_properties" in txt
+                    if res["int_dot"] is None:
+                        res["int_dot"] = "VK_KHR_shader_integer_dot_product" in txt
+                    return res
+                if pref is None:
+                    res["error"] = f"requested device {device_selector!r} not found in vulkaninfo"
+                    return res
+            else:
+                err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+                res["error"] = f"vulkaninfo exited {proc.returncode}: {' | '.join(err_tail)}"
+        except (subprocess.SubprocessError, OSError) as exc:
+            res["error"] = f"vulkaninfo failed: {exc}"
+    else:
+        res["error"] = "vulkaninfo not found in PATH"
+
+    # Fallback to llama-bench --list-devices when vulkaninfo is unavailable or block didn't match
+    if pref is not None:
+        res["device"] = pref["name"]
+        res["driver"] = f"{pref['id']} ({pref.get('matrix_cores', 'unknown')})"
+        res["subgroup_size"] = int(pref.get("warp_size") or 0)
+        res["coopmat"] = "coopmat" in str(pref.get("matrix_cores", "")).lower()
+        res["error"] = None
     return res
 
 
@@ -402,7 +769,32 @@ def _cache_dir() -> Path:
     return base / "sandrune"
 
 
+def validate_device_arg(dev: str | None) -> str:
+    val = (dev or "auto").strip()
+    reject_control_chars(val, "--device")
+    if not DEVICE_RE.match(val):
+        raise SystemExit(f"ERROR: invalid --device {val!r} (expected auto, Vulkan0, Vulkan1, MTL0, CPU, or BLAS)")
+    return val
+
+
+def _validate_layer_k_schedule(raw: str) -> str:
+    reject_control_chars(raw, "--moe-k-schedule")
+    parts = [p.strip() for p in raw.split(",")]
+    if not parts or any(not (p.isascii() and p.isdigit()) or int(p) < 1 or int(p) > 1024 for p in parts):
+        raise SystemExit("ERROR: --moe-k-schedule must be comma-separated positive integers in 1..1024")
+    return ",".join(parts)
+
+
+def _validate_repulsion_beta(val: float) -> str:
+    if val != val or val < 0.0 or val > 100.0:
+        raise SystemExit(f"ERROR: --loop-repulsion-beta must be finite in [0.0, 100.0], got {val}")
+    if val == 0.0:
+        val = 0.0
+    return f"{val:g}"
+
+
 def cmd_doctor(args):
+    dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     mem = get_mem_info_gib()
     smc = get_macsmc_telemetry()
     icd = resolve_coopmat_icd(getattr(args, "coopmat", False), allow_env=True)
@@ -411,7 +803,10 @@ def cmd_doctor(args):
         vk_env = os.environ.copy()
         vk_env["VK_DRIVER_FILES"] = str(icd)
         vk_env["HK_ENABLE_COOPMAT"] = "1"
-    vk = get_vulkan_summary(env=vk_env)
+    vk = get_vulkan_summary(env=vk_env, device_selector=dev_sel)
+    vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
+    is_apple = _is_apple_device(vk["device"], vk["driver"])
+    is_apple_linux = is_apple and sys.platform != "darwin"
     cache_dir = _cache_dir()
     caches = list(cache_dir.glob("vk_pipeline_cache_*.bin")) if cache_dir.exists() else []
     cache_kb = 0.0
@@ -433,23 +828,49 @@ def cmd_doctor(args):
         print(f"Vulkan Warning  : {vk['error']}")
     peak_bw = detect_peak_bw(vk["device"])
     bw_str = f", est_bw~{peak_bw:.1f} GB/s" if peak_bw else ""
-    print(f"GPU Device      : {vk['device']}{bw_str}")
+    sel_tag = f" [{vk['selected_id']}]" if vk.get("selected_id") else ""
+    print(f"GPU Device      : {vk['device']}{sel_tag}{bw_str}")
+    if len(vk.get("all_devices", [])) > 1:
+        print("All GPUs/Devices:")
+        for d in vk["all_devices"]:
+            mark = "*" if d["id"] == vk.get("selected_id") else " "
+            id_s = f"int_dot={int(d['int_dot'])}" if d.get("int_dot") is not None else ""
+            mc_s = d.get("matrix_cores", "")
+            extra_s = f" | {id_s} | {mc_s}" if id_s else ""
+            print(f"  {mark} {d['id']:8s}: {d['name']} ({d['free_mib']}/{d['total_mib']} MiB free{extra_s})")
     print(f"Vulkan Driver   : {vk['driver']} (Vulkan {vk['api']}, subgroup={vk['subgroup_size']})")
-    print(f"Memory (UMA)    : {mem['available']:.2f} / {mem['total']:.2f} GiB available (swap used: {max(0.0, mem['swap_total'] - mem['swap_free']):.2f} GiB)")
+    mem_lbl = "Memory (UMA)" if is_apple else "System Memory"
+    print(f"{mem_lbl:15s} : {mem['available']:.2f} / {mem['total']:.2f} GiB available (swap used: {max(0.0, mem['swap_total'] - mem['swap_free']):.2f} GiB)")
+    if vram_guard["free_gib"] is not None:
+        gtt_note = f" (GTT free: {vram_guard['gtt_free_gib']:.2f} GiB)" if vram_guard["gtt_free_gib"] is not None else ""
+        print(f"GPU Live VRAM   : {vram_guard['free_gib']:.2f} / {vram_guard['total_gib']:.2f} GiB free [{vram_guard['backend']}]{gtt_note}")
+    if vram_guard["gtt_free_gib"] is not None and vram_guard["gtt_free_gib"] < 0.5:
+        print("  WARNING: AMD GTT free < 0.5 GiB! Launching another GPU workload risks amdgpu ttm_global_swapout lockup.")
+    if vram_guard["active_llm_units"] or vram_guard["active_llm_pids"]:
+        print(f"Co-Resident LLMs: units={vram_guard['active_llm_units'] or 'none'} | llama-server pids={vram_guard['active_llm_pids'] or 'none'}")
     sys_w = f"{smc['system_w']:.1f} W" if smc["system_w"] is not None else "n/a"
     hp_w = f"{smc['heatpipe_w']:.1f} W" if smc["heatpipe_w"] is not None else "n/a"
     ac_str = "YES" if smc["ac_online"] is True else ("NO" if smc["ac_online"] is False else "n/a")
-    print(f"Power / Thermal : AC={ac_str} | sys={sys_w} | heatpipe={hp_w} | fans={smc['fan_rpms']} RPM")
+    pwr_lbl = "heatpipe" if is_apple else "gpu"
+    print(f"Power / Thermal : AC={ac_str} | sys={sys_w} | {pwr_lbl}={hp_w} | fans={smc['fan_rpms']} RPM (src={smc['source']})")
     print(f"Pipeline Cache  : {valid_caches} file(s), {cache_kb:.1f} KiB in {cache_dir}")
-    print("Vulkan 1.4 Levers:")
-    print(f"  VK_KHR_push_descriptor               : {'YES (active)' if vk['push_descriptor'] else 'NO'}")
+    print("Vulkan Levers:")
+    print(f"  VK_KHR_push_descriptor               : {'YES' + (' (active)' if is_apple else ' (supported)') if vk['push_descriptor'] else 'NO'}")
+    print(f"  VK_KHR_shader_integer_dot_product    : {'YES (DP4A MMVQ active)' if vk['int_dot'] else 'NO'}")
+    if vk["int_dot"] is False and any(v in vk["device"] for v in ("NVIDIA", "RTX", "GTX", "AMD", "RADV", "Radeon")):
+        print("    HINT: DP4A-capable GPU built with int_dot=0! Rebuild with glslc >= 1.3.280 (Vulkan 1.4 SDK) for +13%..+58% MMVQ speed.")
     print(f"  VK_KHR_calibrated_timestamps         : {'YES (sandrune prof)' if vk['calibrated_timestamps'] else 'NO'}")
-    print(f"  VK_KHR_pipeline_executable_properties: {'YES (AGX reg stats)' if vk['pipeline_exec_props'] else 'NO'}")
+    print(f"  VK_KHR_pipeline_executable_properties: {'YES (shader reg stats)' if vk['pipeline_exec_props'] else 'NO'}")
     default_icd = find_default_coopmat_icd()
-    coopmat_msg = "YES (active)" if vk["coopmat"] else (
-        f"READY via --coopmat ({default_icd})" if default_icd is not None else "NO (build isolated Mesa Honeykrisp 0x6f ICD)"
-    )
-    print(f"  VK_KHR_cooperative_matrix (Mesa AGX) : {coopmat_msg}")
+    if sys.platform == "darwin" and is_apple:
+        print("  Metal Backend                        : ACTIVE (Apple Silicon macOS)")
+    elif is_apple_linux:
+        coopmat_msg = "YES (active)" if vk["coopmat"] else (
+            f"READY via --coopmat ({default_icd})" if default_icd is not None else "NO (build isolated Mesa Honeykrisp 0x6f ICD)"
+        )
+        print(f"  VK_KHR_cooperative_matrix (Mesa AGX) : {coopmat_msg}")
+    else:
+        print(f"  VK_KHR_cooperative_matrix            : {'YES (native hardware matrix cores)' if vk['coopmat'] else 'NO'}")
     print(f"  VK_EXT_external_memory_host          : {'YES' if vk['external_memory_host'] else 'NO (using zero-bounce UMA loader)'}")
 
 
@@ -522,13 +943,13 @@ def cmd_models(args):
         entries.append((rec["size"], rec["first"], note))
     entries.sort(key=lambda x: -x[0])
 
-    print(f"=== LOCAL MODELS (UMA safe budget ~{safe_budget:.1f} GiB on {mem['total']:.1f} GiB Mac) ===")
+    print(f"=== LOCAL MODELS (safe memory budget ~{safe_budget:.1f} GiB on {mem['total']:.1f} GiB host) ===")
     if not entries:
         print("  (none found)")
         return
     for sz, f, note in entries:
         gb = sz / (1024.0 ** 3)
-        if f.suffix.lower() in (".kloop", ".keng") or "mmproj" in f.name.lower():
+        if _is_addon_model(f):
             tag = "ADDON"
         elif gb <= safe_budget * 0.80:
             tag = "FITS_CLEAN"
@@ -660,9 +1081,13 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
 
 
 def cmd_advise(args):
+    dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     model_path = require_model_file(args.model)
     mem = get_mem_info_gib()
-    vk = get_vulkan_summary()
+    vk = get_vulkan_summary(device_selector=dev_sel)
+    vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
+    is_apple = _is_apple_device(vk["device"], vk["driver"])
+    is_apple_linux = is_apple and sys.platform != "darwin"
     peak_bw = detect_peak_bw(vk["device"])
     total_b, n_shards, exp_shards = total_model_size_bytes(model_path)
     model_gb = total_b / (1024.0 ** 3)
@@ -673,7 +1098,16 @@ def cmd_advise(args):
     n_exp = meta.get(f"{arch}.expert_count", 0) or 0
     k_used = meta.get(f"{arch}.expert_used_count", 0) or 0
 
-    safe_budget = max(1.0, mem["total"] - 4.0) if mem["total"] > 0 else 11.0
+    if vram_guard["backend"] == "nvidia_vram" and vram_guard["total_gib"]:
+        safe_budget = max(1.0, vram_guard["total_gib"] - 0.75)
+        mem_desc = f"{vram_guard['total_gib']:.1f} GiB VRAM, {vram_guard['free_gib']:.1f} GiB free now"
+    elif vram_guard["backend"] == "amdgpu_ttm" and vram_guard["total_gib"]:
+        safe_budget = max(1.0, vram_guard["total_gib"] - 1.0)
+        mem_desc = f"{vram_guard['total_gib']:.1f} GiB GPU GTT+VRAM, {vram_guard['free_gib']:.1f} GiB free now"
+    else:
+        safe_budget = max(1.0, mem["total"] - 4.0) if mem["total"] > 0 else 11.0
+        mem_desc = f"{mem['total']:.1f} GiB RAM, {mem['available']:.1f} GiB free now"
+
     if model_gb <= safe_budget * 0.80:
         fit = "FITS_CLEAN"
     elif model_gb <= safe_budget * 1.05:
@@ -684,7 +1118,9 @@ def cmd_advise(args):
     print("=== SANDRUNE HARDWARE-AWARE MODEL ADVISOR ===")
     print(f"Model        : {model_path.name} ({model_gb:.2f} GiB" + (f", {n_shards}/{exp_shards} shards)" if exp_shards > 1 else ")"))
     print(f"Architecture : {arch} | layers={n_layers or '?'} | max_ctx={ctx_max or '?'} | MoE={f'{n_exp} experts (k={k_used})' if n_exp > 1 else 'dense'}")
-    print(f"Host UMA Fit : {fit} (safe budget ~{safe_budget:.1f} GiB on {mem['total']:.1f} GiB RAM, {mem['available']:.1f} GiB free now)")
+    print(f"Memory Fit   : {fit} (safe budget ~{safe_budget:.1f} GiB on {mem_desc})")
+    if vram_guard["free_gib"] is not None and model_gb > vram_guard["free_gib"]:
+        print(f"Live Warning : model ({model_gb:.2f} GiB) > current live free GPU memory ({vram_guard['free_gib']:.2f} GiB); check co-resident services: {vram_guard['active_llm_units'] or vram_guard['active_llm_pids']}")
     if peak_bw and model_gb > 0:
         active_frac = (min(1.0, (k_used / n_exp) * 1.35 + 0.12) if n_exp > 1 and k_used > 0 else 1.0)
         est_active_gb = (total_b / 1e9) * active_frac
@@ -695,18 +1131,21 @@ def cmd_advise(args):
     is_1bit = any(t in model_path.name.upper() for t in ("IQ1_", "Q1_0"))
     if fit == "OOM_RISK":
         if is_1bit:
-            print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe UMA budget ({safe_budget:.1f} GiB) even at 1-bit -> use a smaller parameter class (<= 27B Q1_0 / <= 15B Q4_K_M).")
+            print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe budget ({safe_budget:.1f} GiB) even at 1-bit -> use a smaller parameter class or partial CPU offload (-ngl).")
         else:
-            print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe UMA budget ({safe_budget:.1f} GiB) -> drop to IQ2_XXS / Q2_0 / Q1_0 (5.22x default; 5.75x at B=4) or UD-IQ1_M.")
+            print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe budget ({safe_budget:.1f} GiB) -> drop to IQ2_XXS / Q2_0 / Q1_0 (1-bit popcount) or UD-IQ1_M.")
     elif fit == "TIGHT_CGROUP":
-        print("  [KV]    Tight UMA fit -> use -ctk q4_0 -ctv q4_0 (or q8_0) + --load-mode dio + cgroup MemoryMax via `sandrune serve`.")
+        print("  [KV]    Tight memory fit -> use -ctk q4_0 -ctv q4_0 (or q8_0) + --load-mode dio + cgroup MemoryMax via `sandrune serve`.")
     elif is_1bit:
-        print("  [KV]    Clean UMA fit -> use -ctk q8_0 -ctv q8_0 -fa on (Q1_0 popcount decode runs on stock Mesa; no --coopmat needed).")
+        print("  [KV]    Clean memory fit -> use -ctk q8_0 -ctv q8_0 -fa on (Q1_0 popcount decode runs natively across Apple/AMD/NVIDIA/Intel Vulkan).")
+    elif is_apple_linux:
+        print("  [KV]    Clean memory fit -> use -ctk q8_0 -ctv q8_0 -fa on; enable `--coopmat` for 1.32x..2.65x AGX 0x6f prefill (2.09x..2.65x dense).")
     else:
-        print("  [KV]    Clean UMA fit -> use -ctk q8_0 -ctv q8_0 -fa on; enable `--coopmat` for 1.32x..2.65x AGX 0x6f prefill (2.09x..2.65x dense).")
+        cm_note = "native KHR_coopmat matrix cores active" if vk["coopmat"] else "Vulkan decode/prefill tuned for this GPU"
+        print(f"  [KV]    Clean memory fit -> use -ctk q8_0 -ctv q8_0 -fa on ({cm_note}).")
     if n_exp > 1 and k_used > 0:
         hi_k = min(n_exp, k_used + max(2, k_used // 3))
-        print(f"  [WIDTH] Sparse MoE detected ({n_exp} experts, default k={k_used}) -> test `--moe-k {hi_k}` for higher coding/reasoning accuracy (zero retraining, zero extra RAM).")
+        print(f"  [WIDTH] Sparse MoE detected ({n_exp} experts, default k={k_used}) -> test `--moe-k {hi_k}` (or `--moe-k-schedule` on MiniCPM5) for higher accuracy with zero extra RAM.")
     siblings = list(model_path.parent.glob("*.kloop")) + list(model_path.parent.glob("*.keng"))
     if siblings:
         print(f"  [DEPTH] Found local Sandrune adapters: {', '.join(s.name for s in siblings[:4])} -> attach with `--loop` / `--engram`.")
@@ -718,21 +1157,9 @@ def cmd_waybar(args):
     """Emit Omarchy-native single-line Waybar JSON module (zero daemon overhead)."""
     mem = get_mem_info_gib()
     smc = get_macsmc_telemetry()
+    vram_guard = get_live_vram_guard_gib()
     has_0x6f = find_default_coopmat_icd() is not None
-
-    # Check active sandrune-* / llama* user units (matches sandrune-tui)
-    active_units = []
-    try:
-        out = subprocess.check_output(
-            ["systemctl", "--user", "list-units", "--type=service", "--state=running", "--no-legend", "--plain"],
-            stderr=subprocess.DEVNULL, text=True, timeout=2,
-        )
-        for line in out.splitlines():
-            u = line.split()[0] if line.split() else ""
-            if u.startswith("sandrune-") or "llama" in u:
-                active_units.append(u.removesuffix(".service"))
-    except (subprocess.SubprocessError, OSError):
-        pass
+    active_units = vram_guard["active_llm_units"]
 
     hp_s = f" {smc['heatpipe_w']:.0f}W" if smc["heatpipe_w"] is not None else ""
     tag = "0x6f" if has_0x6f else "vk"
@@ -741,11 +1168,12 @@ def cmd_waybar(args):
     text = f"◆ {tag} {svc} {mem['available']:.1f}G{hp_s}"
     sys_s = f"{smc['system_w']:.1f}W" if smc["system_w"] is not None else "n/a"
     hp_tt = f"{smc['heatpipe_w']:.1f}W" if smc["heatpipe_w"] is not None else "n/a"
+    vram_line = f"\nGPU Free : {vram_guard['free_gib']:.2f} / {vram_guard['total_gib']:.2f} GiB" if vram_guard["free_gib"] is not None else ""
     tooltip = (
-        f"Sandrune Apple Silicon ({tag})\n"
+        f"Sandrune Vulkan ({tag})\n"
         f"Services : {', '.join(active_units) if active_units else 'none'}\n"
-        f"UMA Free : {mem['available']:.2f} / {mem['total']:.2f} GiB\n"
-        f"Power    : sys={sys_s} | hp={hp_tt} | fans={smc['fan_rpms']}"
+        f"RAM Free : {mem['available']:.2f} / {mem['total']:.2f} GiB{vram_line}\n"
+        f"Power    : sys={sys_s} | gpu/hp={hp_tt} | fans={smc['fan_rpms']}"
     )
     print(json.dumps({"text": text, "tooltip": tooltip, "class": cls}))
 
@@ -755,21 +1183,29 @@ def _parse_int_csv(val: str, label: str) -> str:
     if not parts:
         raise SystemExit(f"ERROR: {label} must be a non-negative integer or comma-separated list")
     for p in parts:
-        if not p.isdigit():
+        if not (p.isascii() and p.isdigit()):
             raise SystemExit(f"ERROR: {label} entry {p!r} must be a non-negative integer")
     return ",".join(parts)
 
 
 def cmd_bench(args):
+    dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     pp_arg = _parse_int_csv(args.pp, "--pp")
     if args.tg < 0 or args.reps < 1 or args.timeout <= 0:
         raise SystemExit("ERROR: --tg >= 0, --reps >= 1, and --timeout > 0 are required")
     model_path = require_model_file(args.model)
     bdir = find_sandrune_bin("llama-bench")
-    vk = get_vulkan_summary()
+    vk = get_vulkan_summary(device_selector=dev_sel)
+    vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
     peak_bw = detect_peak_bw(vk["device"])
     total_b, n_shards, exp_shards = total_model_size_bytes(model_path)
     model_gb = total_b / (1024.0 ** 3)
+    if vram_guard["free_gib"] is not None and model_gb > vram_guard["free_gib"]:
+        print(
+            f"WARN: model ({model_gb:.2f} GiB) exceeds live free GPU memory ({vram_guard['free_gib']:.2f} GiB via {vram_guard['backend']}); "
+            f"co-resident services: {vram_guard['active_llm_units'] or vram_guard['active_llm_pids']}",
+            file=sys.stderr,
+        )
     meta = read_gguf_metadata(model_path)
     arch = meta.get("general.architecture", "unknown")
     n_exp = int(meta.get(f"{arch}.expert_count") or 0)
@@ -778,6 +1214,12 @@ def cmd_bench(args):
     extra = list(args.extra or [])
     if extra and extra[0] == "--":
         extra = extra[1:]
+    dev_flag: list[str] = []
+    if "-dev" not in extra and "--device" not in extra:
+        if dev_sel != "auto":
+            dev_flag = ["-dev", dev_sel]
+        elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
+            dev_flag = ["-dev", vk["selected_id"]]
 
     def run_once(label: str, extra_env: dict, use_coopmat: bool, allow_env_cm: bool):
         cmd = [
@@ -788,7 +1230,7 @@ def cmd_bench(args):
             "-p", pp_arg,
             "-n", str(args.tg),
             "-r", str(args.reps),
-        ] + extra
+        ] + dev_flag + extra
         env = sandrune_env(
             bdir,
             extra=extra_env,
@@ -823,8 +1265,13 @@ def cmd_bench(args):
         print(p.stdout.strip())
 
     cm_active = args.coopmat or (resolve_coopmat_icd(False, allow_env=True) is not None)
+    if _is_apple_device(vk["device"], vk["driver"]):
+        on_label = "SANDRUNE ON (full Honeykrisp + push_desc + cache" + (" + AGX 0x6f coopmat)" if cm_active else ")")
+    else:
+        dev_lbl = vk["device"] if vk["device"] != "unknown" else "Vulkan"
+        on_label = f"SANDRUNE ON ({dev_lbl} tuned Vulkan + cache)"
     run_once(
-        "SANDRUNE ON (full Honeykrisp + push_desc + cache" + (" + AGX 0x6f coopmat)" if cm_active else ")"),
+        on_label,
         {},
         use_coopmat=args.coopmat,
         allow_env_cm=True,
@@ -843,13 +1290,21 @@ def cmd_bench(args):
 
 
 def cmd_prof(args):
+    dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     if args.pp < 0 or args.tg < 0 or args.timeout <= 0:
         raise SystemExit("ERROR: --pp >= 0, --tg >= 0, and --timeout > 0 are required")
     model_path = require_model_file(args.model)
     bdir = find_sandrune_bin("llama-bench")
+    vk = get_vulkan_summary(device_selector=dev_sel)
     extra = list(args.extra or [])
     if extra and extra[0] == "--":
         extra = extra[1:]
+    dev_flag: list[str] = []
+    if "-dev" not in extra and "--device" not in extra:
+        if dev_sel != "auto":
+            dev_flag = ["-dev", dev_sel]
+        elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
+            dev_flag = ["-dev", vk["selected_id"]]
     cmd = [
         str(bdir / "llama-bench"),
         "-m", str(model_path),
@@ -858,7 +1313,7 @@ def cmd_prof(args):
         "-p", str(args.pp),
         "-n", str(args.tg),
         "-r", "1",
-    ] + extra
+    ] + dev_flag + extra
     env = sandrune_env(bdir, {
         "SANDRUNE_PROF": "1",
         "SANDRUNE_PROF_FILTER": args.filter,
@@ -872,6 +1327,7 @@ def cmd_prof(args):
 
 
 def cmd_serve(args):
+    dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     if not ALIAS_RE.match(args.alias) or ".." in args.alias:
         raise SystemExit(f"ERROR: invalid --alias {args.alias!r} (must start with [A-Za-z0-9], allowed [A-Za-z0-9._-], no '..')")
     host = validate_host(args.host)
@@ -889,10 +1345,16 @@ def cmd_serve(args):
     engram_path = require_model_file(args.engram, check_gguf_magic=False) if args.engram else None
     if args.moe_k is not None and not (1 <= args.moe_k <= 256):
         raise SystemExit(f"ERROR: invalid --moe-k {args.moe_k} (must be 1..256)")
+    moe_k_sched = _validate_layer_k_schedule(args.moe_k_schedule) if getattr(args, "moe_k_schedule", None) is not None else None
     if args.loop_passes is not None and not (1 <= args.loop_passes <= 16):
         raise SystemExit(f"ERROR: invalid --loop-passes {args.loop_passes} (must be 1..16)")
+    rep_beta = _validate_repulsion_beta(args.loop_repulsion_beta) if getattr(args, "loop_repulsion_beta", None) is not None else None
+    if rep_beta is not None and loop_path is None:
+        raise SystemExit("ERROR: --loop-repulsion-beta requires --loop <adapter.kloop>")
     bdir = find_sandrune_bin("llama-server")
+    vk = get_vulkan_summary(device_selector=dev_sel)
     mem = get_mem_info_gib()
+    vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
     total = mem["total"]
     if total < 3.0:
         raise SystemExit(f"ERROR: cannot compute safe cgroup limits (detected MemTotal={total:.2f} GiB < 3.0 GiB)")
@@ -912,18 +1374,30 @@ def cmd_serve(args):
             f"WARN: current available RAM ({mem['available']:.2f} GiB) < MemoryHigh ({mem_high} GiB); verify co-resident workloads",
             file=sys.stderr,
         )
+    model_gb = total_model_size_bytes(model_path)[0] / (1024.0 ** 3)
+    if vram_guard["free_gib"] is not None and model_gb > vram_guard["free_gib"]:
+        print(
+            f"WARN: model ({model_gb:.2f} GiB) > live free GPU memory ({vram_guard['free_gib']:.2f} GiB via {vram_guard['backend']}); "
+            f"co-resident LLMs: {vram_guard['active_llm_units'] or vram_guard['active_llm_pids']}",
+            file=sys.stderr,
+        )
 
     threads = 6 if profile == "ac" else 4
     batch = 512 if profile == "ac" else 256
+    meta = read_gguf_metadata(model_path)
+    arch = str(meta.get("general.architecture", ""))
 
     exec_args = [
         str(bdir / "llama-server"),
         "-m", str(model_path),
     ]
+    if dev_sel != "auto":
+        exec_args.extend(["-dev", dev_sel])
+    elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
+        exec_args.extend(["-dev", vk["selected_id"]])
     if mmproj_path:
         exec_args.extend(["--mmproj", str(mmproj_path)])
     if args.moe_k is not None:
-        arch = read_gguf_metadata(model_path).get("general.architecture", "")
         if not arch or not re.match(r"^[a-z0-9_]+$", arch):
             raise SystemExit("ERROR: --moe-k requires a GGUF with a valid general.architecture metadata key")
         exec_args.extend(["--override-kv", f"{arch}.expert_used_count=int:{args.moe_k}"])
@@ -958,10 +1432,15 @@ def cmd_serve(args):
         env_lines.append(systemd_env_line("HK_ENABLE_COOPMAT", "1"))
     if args.loop_passes is not None and loop_path is None:
         raise SystemExit("ERROR: --loop-passes requires --loop <adapter.kloop>")
+    if moe_k_sched is not None:
+        env_lines.append(systemd_env_line("MINICPM5_LAYER_K_SCHEDULE", moe_k_sched))
     if loop_path is not None:
-        env_lines.append(systemd_env_line("LFM2_LOOP_ADAPTER", str(loop_path)))
+        loop_prefix = "MINICPM5_LOOP" if "minicpm5" in arch.lower() else "LFM2_LOOP"
+        env_lines.append(systemd_env_line(f"{loop_prefix}_ADAPTER", str(loop_path)))
         if args.loop_passes is not None:
-            env_lines.append(systemd_env_line("LFM2_LOOP_PASSES", str(args.loop_passes)))
+            env_lines.append(systemd_env_line(f"{loop_prefix}_PASSES", str(args.loop_passes)))
+        if rep_beta is not None:
+            env_lines.append(systemd_env_line("MINICPM5_LOOP_REPULSION_BETA", rep_beta))
     if engram_path is not None:
         env_lines.append(systemd_env_line("KYANITE_ENGRAM_PATH", str(engram_path)))
     env_block = "\n".join(env_lines)
@@ -969,8 +1448,10 @@ def cmd_serve(args):
     unit_name = f"sandrune-{args.alias}.service"
     unit_dir = Path.home() / ".config/systemd/user"
     unit_path = unit_dir / unit_name
+    gpu_raw = vk["device"] if vk["device"] != "unknown" else "Vulkan"
+    gpu_desc = re.sub(r"[\x00-\x1f\x7f]+", " ", gpu_raw).strip().replace("%", "%%")
     unit_text = f"""[Unit]
-Description=Sandrune ({args.alias}, profile={profile}) on Apple Silicon Honeykrisp Vulkan (:{args.port})
+Description=Sandrune ({args.alias}, profile={profile}) on {gpu_desc} (:{args.port})
 After=network-online.target
 
 [Service]
@@ -1042,6 +1523,7 @@ def main():
 
     pd = sub.add_parser("doctor")
     pd.add_argument("--coopmat", action="store_true", help="Inspect Vulkan capabilities through Sandrune Mesa AGX 0x6f ICD")
+    pd.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0, CPU)")
     pd.set_defaults(fn=cmd_doctor)
 
     pm = sub.add_parser("models")
@@ -1049,7 +1531,8 @@ def main():
     pm.set_defaults(fn=cmd_models)
 
     pa = sub.add_parser("advise")
-    pa.add_argument("model", help="GGUF model to inspect for quant, MoE k, loop & UMA tuning advice")
+    pa.add_argument("model", help="GGUF model to inspect for quant, MoE k, loop & memory tuning advice")
+    pa.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0)")
     pa.set_defaults(fn=cmd_advise)
 
     pw = sub.add_parser("waybar")
@@ -1057,6 +1540,7 @@ def main():
 
     pb = sub.add_parser("bench")
     pb.add_argument("model")
+    pb.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0)")
     pb.add_argument("--pp", default="16,512", help="Prompt sizes (comma-separated ints, default: 16,512)")
     pb.add_argument("--tg", type=int, default=64)
     pb.add_argument("--reps", type=int, default=3)
@@ -1067,6 +1551,7 @@ def main():
 
     pp = sub.add_parser("prof")
     pp.add_argument("model")
+    pp.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0)")
     pp.add_argument("--pp", type=int, default=64)
     pp.add_argument("--tg", type=int, default=32)
     pp.add_argument("--timeout", type=int, default=300)
@@ -1077,14 +1562,17 @@ def main():
     ps = sub.add_parser("serve")
     ps.add_argument("model")
     ps.add_argument("--alias", required=True)
+    ps.add_argument("--device", default="auto", help="Select GPU device (auto, Vulkan0, Vulkan1, MTL0)")
     ps.add_argument("--host", default="127.0.0.1")
     ps.add_argument("--port", type=int, default=8080)
     ps.add_argument("--ctx", type=int, default=16384)
     ps.add_argument("--kv-type", default="q8_0")
     ps.add_argument("--mmproj", default=None, help="Optional multimodal projector GGUF")
     ps.add_argument("--moe-k", type=int, default=None, help="Override MoE active experts per token (width scaling k=n)")
+    ps.add_argument("--moe-k-schedule", default=None, help="Per-layer MiniCPM5-MoE k(l) CSV schedule (MINICPM5_LAYER_K_SCHEDULE)")
     ps.add_argument("--loop", default=None, help="Attach .kloop v2 looped-depth adapter (T=2..T=4)")
     ps.add_argument("--loop-passes", type=int, default=None, help="Number of recurrent loop passes T (1..16)")
+    ps.add_argument("--loop-repulsion-beta", type=float, default=None, help="Cumulative cross-pass MoE expert repulsion beta (MINICPM5_LOOP_REPULSION_BETA)")
     ps.add_argument("--engram", default=None, help="Attach zero-VRAM CPU-resident .keng Engram v2 table")
     ps.add_argument("--profile", choices=["auto", "ac", "battery"], default="auto")
     ps.add_argument("--coopmat", action="store_true", help="Enable Sandrune Mesa Honeykrisp AGX 0x6f matrix cores")

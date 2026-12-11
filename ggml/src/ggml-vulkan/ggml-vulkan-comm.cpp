@@ -293,8 +293,13 @@ static void ggml_vk_comm_bridge_wait(ggml_backend_vk_comm_context * comm, size_t
 static bool ggml_vk_comm_sfd_supported(vk_comm_device & d) {
     const vk_device & dev = d.ctx->device;
     const bool mesa = dev->driver_id == vk::DriverId::eMesaRadv ||
-                      dev->driver_id == vk::DriverId::eIntelOpenSourceMESA ||
-                      dev->driver_id == vk::DriverId::eMesaNvk;
+                      dev->driver_id == vk::DriverId::eIntelOpenSourceMESA
+#if defined(VK_API_VERSION_1_3) && VK_HEADER_VERSION >= 235
+                      || dev->driver_id == vk::DriverId::eMesaNvk
+#else
+                      || static_cast<int>(dev->driver_id) == 24
+#endif
+                      ;
     if (!mesa || !dev->external_semaphore) {
         return false;
     }

@@ -5,13 +5,18 @@
 #include "../llama-impl.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 static thread_local int32_t g_minicpm5_active_passes_override = 0;
 
@@ -152,6 +157,199 @@ llama_model_minicpm5_moe::~llama_model_minicpm5_moe() {
     }
 }
 
+namespace kyanite_minicpm5_layer_k {
+
+struct layer_k_parse_result {
+    std::vector<uint32_t> values;
+    int                   clamped_count = 0;
+    uint32_t              min_k         = 0;
+    uint32_t              max_k         = 0;
+    uint64_t              sum_k         = 0;
+    double                mean_k        = 0.0;
+};
+
+static bool is_blank_env(const char * v) {
+    if (!v) {
+        return true;
+    }
+    while (*v != '\0') {
+        if (!std::isspace(static_cast<unsigned char>(*v))) {
+            return false;
+        }
+        ++v;
+    }
+    return true;
+}
+
+static layer_k_parse_result parse_schedule(const char * raw, uint32_t expected_len, uint32_t n_expert) {
+    if (expected_len == 0) {
+        throw std::runtime_error("MINICPM5_LAYER_K_SCHEDULE: model has 0 MoE layers");
+    }
+    if (n_expert == 0) {
+        throw std::runtime_error("MINICPM5_LAYER_K_SCHEDULE: model has n_expert == 0");
+    }
+
+    const std::string s(raw ? raw : "");
+    size_t pos = 0;
+    const size_t n = s.size();
+    layer_k_parse_result out;
+    out.values.reserve(expected_len);
+
+    while (true) {
+        const size_t comma = s.find(',', pos);
+        const size_t end   = (comma == std::string::npos) ? n : comma;
+
+        size_t a = pos;
+        while (a < end && std::isspace(static_cast<unsigned char>(s[a]))) {
+            ++a;
+        }
+        size_t b = end;
+        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
+            --b;
+        }
+        if (a == b) {
+            throw std::runtime_error("MINICPM5_LAYER_K_SCHEDULE: empty entry in schedule \"" + s + "\"");
+        }
+
+        const std::string tok = s.substr(a, b - a);
+        char * endptr = nullptr;
+        errno = 0;
+        const long long parsed = std::strtoll(tok.c_str(), &endptr, 10);
+        if (errno == ERANGE || endptr == tok.c_str() || *endptr != '\0') {
+            throw std::runtime_error("MINICPM5_LAYER_K_SCHEDULE: invalid integer token \"" + tok + "\"");
+        }
+        if (parsed <= 0) {
+            throw std::runtime_error("MINICPM5_LAYER_K_SCHEDULE: non-positive k=" + tok + " (must be >= 1)");
+        }
+
+        uint32_t k = 0;
+        if (parsed > static_cast<long long>(n_expert)) {
+            k = n_expert;
+            ++out.clamped_count;
+        } else {
+            k = std::clamp<uint32_t>(static_cast<uint32_t>(parsed), 1u, n_expert);
+        }
+        out.values.push_back(k);
+
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+
+    if (out.values.size() != static_cast<size_t>(expected_len)) {
+        throw std::runtime_error(
+            "MINICPM5_LAYER_K_SCHEDULE: expected " + std::to_string(expected_len) +
+            " comma-separated MoE layer values, got " + std::to_string(out.values.size()));
+    }
+
+    out.min_k = out.values[0];
+    out.max_k = out.values[0];
+    out.sum_k = 0;
+    for (uint32_t k : out.values) {
+        out.min_k = std::min(out.min_k, k);
+        out.max_k = std::max(out.max_k, k);
+        out.sum_k += k;
+    }
+    out.mean_k = static_cast<double>(out.sum_k) / static_cast<double>(out.values.size());
+    return out;
+}
+
+static void apply_if_configured(llama_hparams & hparams, const char * caller_func) {
+    const char * env_sched = std::getenv("MINICPM5_LAYER_K_SCHEDULE");
+    if (is_blank_env(env_sched)) {
+        return; // 100% zero-overhead no-op when unset or blank
+    }
+
+    const uint32_t n_phys       = hparams.n_layer();
+    const uint32_t n_dense_lead = hparams.n_layer_dense_lead;
+    if (n_dense_lead >= n_phys) {
+        throw std::runtime_error("MINICPM5_LAYER_K_SCHEDULE: n_layer_dense_lead >= n_layer");
+    }
+    const uint32_t n_moe = n_phys - n_dense_lead;
+
+    const layer_k_parse_result parsed = parse_schedule(env_sched, n_moe, hparams.n_expert);
+
+    // Keep dense lead layers within the schedule range so hparams.n_expert_used_max()
+    // matches the true maximum across MoE layers (never inflated by GGUF default k).
+    for (uint32_t il = 0; il < n_dense_lead; ++il) {
+        hparams.n_expert_used_arr[il] = parsed.values[0];
+    }
+    for (uint32_t i = 0; i < n_moe; ++i) {
+        hparams.n_expert_used_arr[n_dense_lead + i] = parsed.values[i];
+    }
+
+    std::string sched_str;
+    sched_str.reserve(parsed.values.size() * 4);
+    for (size_t i = 0; i < parsed.values.size(); ++i) {
+        if (i > 0) {
+            sched_str.push_back(',');
+        }
+        sched_str += std::to_string(parsed.values[i]);
+    }
+
+    LLAMA_LOG_INFO(
+        "%s: MINICPM5_LAYER_K_SCHEDULE active: moe_layers=[L%u..L%u] (n_moe=%u) "
+        "sum_k=%llu mean_k=%.3f min_k=%u max_k=%u n_expert=%u clamped=%d schedule=[%s]\n",
+        caller_func,
+        n_dense_lead,
+        n_phys - 1,
+        n_moe,
+        static_cast<unsigned long long>(parsed.sum_k),
+        parsed.mean_k,
+        parsed.min_k,
+        parsed.max_k,
+        hparams.n_expert,
+        parsed.clamped_count,
+        sched_str.c_str());
+}
+
+} // namespace kyanite_minicpm5_layer_k
+
+namespace kyanite_minicpm5_repulsion {
+
+static float parse_beta_env() {
+    const char * raw = std::getenv("MINICPM5_LOOP_REPULSION_BETA");
+    if (!raw) {
+        return 0.0f;
+    }
+    std::string s(raw);
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) {
+        ++a;
+    }
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
+        --b;
+    }
+    if (a == b) {
+        return 0.0f;
+    }
+    const std::string tok = s.substr(a, b - a);
+    char * endptr = nullptr;
+    errno = 0;
+    const float val = std::strtof(tok.c_str(), &endptr);
+    if (errno == ERANGE || endptr == tok.c_str() || *endptr != '\0' || !std::isfinite(val)) {
+        throw std::runtime_error("MINICPM5_LOOP_REPULSION_BETA: invalid float value \"" + tok + "\"");
+    }
+    if (val < 0.0f) {
+        throw std::runtime_error("MINICPM5_LOOP_REPULSION_BETA: negative beta=" + tok + " (must be >= 0.0)");
+    }
+    return val;
+}
+
+static void log_if_configured(const char * caller_func, bool loop_enabled, int passes) {
+    const float beta = parse_beta_env();
+    if (beta > 0.0f) {
+        LLAMA_LOG_INFO(
+            "%s: MINICPM5_LOOP_REPULSION_BETA active: beta=%.4f loop_active=%d passes=%d "
+            "(cumulative GPU cross-pass expert repulsion across passes 0..p-1)\n",
+            caller_func, beta, loop_enabled ? 1 : 0, passes);
+    }
+}
+
+} // namespace kyanite_minicpm5_repulsion
+
 void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     if (hparams.n_embd_head_k_full != hparams.n_embd_head_v_full) {
         throw std::runtime_error("MiniCPM5 MoE requires equal key and value head sizes");
@@ -164,6 +362,7 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale);
     ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm);
     ml.get_key(LLM_KV_EXPERT_GATING_FUNC,         hparams.expert_gating_func, false);
+    kyanite_minicpm5_layer_k::apply_if_configured(hparams, __func__);
 
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
         hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
@@ -272,6 +471,7 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
 
 void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
+    kyanite_minicpm5_repulsion::log_if_configured(__func__, loop_active(), loop_passes);
     const int64_t n_expert_shared = hparams.n_expert_shared;
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -619,6 +819,17 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
 
     const auto * mcpm5 = dynamic_cast<const llama_model_minicpm5_moe *>(&model);
 
+    // Cumulative GPU-native cross-pass MoE expert repulsion (100% zero-overhead no-op when beta <= 0 or T <= 1)
+    const float repulsion_beta = kyanite_minicpm5_repulsion::parse_beta_env();
+    const int32_t repulsion_eff_passes = (mcpm5 && mcpm5->loop_active())
+        ? (g_minicpm5_active_passes_override > 0
+            ? std::min<int32_t>(g_minicpm5_active_passes_override, mcpm5->loop_passes)
+            : mcpm5->loop_passes)
+        : 1;
+    const bool repulsion_enabled = (repulsion_beta > 0.0f) && (repulsion_eff_passes >= 2);
+    std::vector<ggml_tensor *> prev_repulsion_mask(
+        repulsion_enabled ? (size_t) mcpm5->loop_n_phys : 0u, nullptr);
+
     auto run_minicpm5_layer = [&](ggml_tensor * h_in, int phys_il, int slot, int pass_idx, bool apply_out_ids) -> ggml_tensor * {
         res->t_layer_inp[slot] = h_in;
 
@@ -712,6 +923,69 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
                 }
             }
 
+            // Cumulative cross-pass expert repulsion across passes 0..pass_idx-1 (100% GPU GGML ops, zero CPU sync)
+            ggml_tensor * selected_experts_override = nullptr;
+            if (repulsion_enabled && mcpm5 &&
+                phys_il >= mcpm5->loop_core_start && phys_il < mcpm5->loop_core_end) {
+                const int64_t k_il = static_cast<int64_t>(hparams.n_expert_used(slot));
+                if (router_logits_in == nullptr) {
+                    router_logits_in = build_lora_mm(model.layers[slot].ffn_gate_inp, h_ffn);
+                    cb(router_logits_in, "ffn_moe_logits", slot);
+                }
+                if (pass_idx >= 1 && prev_repulsion_mask[(size_t) phys_il] != nullptr) {
+                    ggml_tensor * rep_pen = ggml_scale(ctx0, prev_repulsion_mask[(size_t) phys_il], repulsion_beta);
+                    router_logits_in = ggml_sub(ctx0, router_logits_in, rep_pen);
+                    cb(router_logits_in, "ffn_moe_logits_repulsed", slot);
+                }
+                // Accumulate binary union mask of experts chosen in passes 0..pass_idx (skipped on final pass,
+                // allowing build_moe_ffn to run fused topk_moe directly on repulsed router_logits_in).
+                if (pass_idx + 1 < repulsion_eff_passes) {
+                    ggml_tensor * sel_probs = nullptr;
+                    switch ((llama_expert_gating_func_type) hparams.expert_gating_func) {
+                        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
+                            sel_probs = ggml_soft_max(ctx0, router_logits_in);
+                            break;
+                        case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:
+                            sel_probs = ggml_sigmoid(ctx0, router_logits_in);
+                            break;
+                        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
+                            sel_probs = router_logits_in;
+                            break;
+                        case LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS:
+                            sel_probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, router_logits_in));
+                            break;
+                        default:
+                            GGML_ABORT("unsupported expert_gating_func in minicpm5 repulsion");
+                    }
+                    if (model.layers[slot].ffn_exp_probs_b != nullptr) {
+                        sel_probs = ggml_add(ctx0, sel_probs, model.layers[slot].ffn_exp_probs_b);
+                    }
+                    selected_experts_override = ggml_argsort_top_k(ctx0, sel_probs, (int32_t) k_il);
+
+                    const int64_t n_tok = router_logits_in->ne[1];
+                    ggml_tensor * zeros_3d = ggml_fill(
+                        ctx0, ggml_reshape_3d(ctx0, router_logits_in, 1, n_expert, n_tok), 0.0f);
+                    ggml_tensor * sel_cont = ggml_is_contiguous(selected_experts_override)
+                        ? selected_experts_override
+                        : ggml_cont(ctx0, selected_experts_override);
+                    ggml_tensor * ones_3d = ggml_fill(
+                        ctx0,
+                        ggml_cast(ctx0, ggml_reshape_3d(ctx0, sel_cont, 1, k_il, n_tok), GGML_TYPE_F32),
+                        1.0f);
+                    ggml_tensor * mask_3d  = ggml_set_rows(ctx0, zeros_3d, ones_3d, sel_cont);
+                    ggml_tensor * cur_mask = ggml_reshape_2d(ctx0, mask_3d, n_expert, n_tok);
+                    if (prev_repulsion_mask[(size_t) phys_il] == nullptr) {
+                        prev_repulsion_mask[(size_t) phys_il] = cur_mask;
+                    } else {
+                        prev_repulsion_mask[(size_t) phys_il] = ggml_clamp(
+                            ctx0,
+                            ggml_add(ctx0, prev_repulsion_mask[(size_t) phys_il], cur_mask),
+                            0.0f, 1.0f);
+                    }
+                    cb(prev_repulsion_mask[(size_t) phys_il], "ffn_moe_repulsion_mask", slot);
+                }
+            }
+
             // Inject modified logits via probs_in so build_moe_ffn runs:
             //   sigmoid(logits_eff) + ffn_exp_probs_b -> top-k -> norm -> * routed_scaling_factor -> expert FFN
             ggml_tensor * moe_out = build_moe_ffn(h_ffn,
@@ -720,13 +994,15 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
                     model.layers[slot].ffn_gate_exps,
                     model.layers[slot].ffn_down_exps,
                     model.layers[slot].ffn_exp_probs_b,
-                    n_expert, n_expert_used,
+                    n_expert, static_cast<int64_t>(hparams.n_expert_used(slot)),
                     LLM_FFN_SILU,
                     hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
                     slot,
-                    router_logits_in);
+                    router_logits_in,
+                    nullptr,
+                    selected_experts_override);
             cb(moe_out, "ffn_moe_out", slot);
 
             // shared expert
