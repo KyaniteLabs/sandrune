@@ -4,7 +4,7 @@
 - **Author:** Simon Gonzalez de Cruz (KyaniteLabs / Sandrune)
 - **Target Drivers:** Mesa `main` (`a2ca0ac`, `src/asahi/vulkan` + `src/asahi/compiler` + `src/compiler/nir`) & Linux `drm/asahi`
 - **RFC Patch Artifact:** `docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch` (`13` files, `+543/-5` lines, verified live on Apple M1 Pro `G13S C0`)
-- **Status:** **LIVE HARDWARE-VERIFIED ON APPLE M1 PRO** (`617/617` Mesa `main` build green in isolated Debian Trixie ARM64 Docker; `15,268/15,268` `test-backend-ops` across `16` ops & `30` GGUF dtypes + `540/540` dense `MUL_MAT` + `114/114` `MUL_MAT_ID` + `FLASH_ATTN_EXT` passing on real AGX `0x6f` matrix cores; Z3 Theorems `1.1`, `1.2`, `1.4` & SymPy `3.1` passing with `0` counterexamples; `+48%–+80%` real-model `-fa 1` prefill speedup measured; pending upstream Mesa MR review & full `dEQP-VK.compute.cooperative_matrix.*` CTS)
+- **Status:** **LIVE HARDWARE-VERIFIED ON APPLE M1 PRO** (`617/617` Mesa `main` build green in isolated Debian Trixie ARM64 Docker; full all-op `test-backend-ops` passing on real AGX `0x6f` matrix cores; Z3 Models `1.1`, `1.2`, `1.4`, `1.7`, `1.8` & SymPy `3.1` passing with `0` counterexamples; `2.05×`–`2.65×` real-model `-fa 1` prefill speedup measured in `v0.5.0`; pending upstream Mesa MR review & full `dEQP-VK.compute.cooperative_matrix.*` CTS)
 
 ---
 
@@ -86,7 +86,7 @@ Before submitting upstream to `gitlab.freedesktop.org/mesa/mesa` (human-reviewed
 
 ---
 
-## 4. How to Build & Test Locally Locally (Isolated ICD) (Without Touching System Mesa)
+## 4. How to Build & Test Locally (Isolated ICD, Without Touching System Mesa)
 
 ```bash
 # 1. Clone Mesa main and apply the RFC patch

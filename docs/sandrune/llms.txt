@@ -16,7 +16,7 @@
 
 - [Sandrune CLI (`sandrune`)](../../tools/sandrune/sandrune): Python control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` with `--moe-k`/`--loop`/`--loop-passes`/`--engram`/`--coopmat`/`--profile`, and `preload`).
 - [Sandrune Terminal UI (`sandrune-tui`)](../../tools/sandrune/sandrune-tui): Zero-dependency `curses` dashboard inheriting the Omarchy 16-color palette (`--once` headless mode, UMA bar, `macsmc_hwmon` telemetry, systemd unit status, model inventory).
-- [Verification & Property-Testing Suite (`verify_formal.py`)](../../tools/sandrune/verify_formal.py): 8/8 checks PASS (5 `Z3` equation models, 1 abstract BFS `VkPipelineCache` protocol model, 1 `SymPy` analytical check, 1 `Hypothesis` 1,700-case CLI input-hygiene fuzzer).
+- [Verification & Property-Testing Suite (`verify_formal.py`)](../../tools/sandrune/verify_formal.py): 12/12 checks PASS (8 `Z3` equation models covering `0x6f` + `v0.5` zero-`i2f` + `COOPMAT_STAGE_ALIAS_BUF_A` + `COOPMAT_B_ROW_MAJOR`, 1 abstract BFS `VkPipelineCache` protocol model, 2 `SymPy` analytical checks, 1 `Hypothesis` 1,700-case CLI input-hygiene fuzzer).
 
 ## Omarchy Desktop & Packaging
 
@@ -29,9 +29,9 @@
 
 - [Recipes Guide](../../tools/sandrune/recipes/README.md): Overview of Sandrune's four orthogonal tuning axes (`quant`, `--moe-k`, `--loop`, `--engram`) and XDG path conventions.
 - [16 GiB Mac Coding MoE Recipe](../../tools/sandrune/recipes/16gb-mac-coding-moe.toml): Profile for 15B sparse MoE (`Q4_K_M`, `q8_0` KV, `0x6f`, `--moe-k`, `.kloop` `T=2`).
-- [16 GiB Mac 1-Bit 27B Recipe](../../tools/sandrune/recipes/16gb-mac-1bit-27b.toml): Profile for 27B `Q1_0` 1-bit models (`5.75×` Zero-`pcw` popcount, `O_DIRECT` Zero-Bounce UMA, `0x6f` prefill).
+- [16 GiB Mac 1-Bit 27B Recipe](../../tools/sandrune/recipes/16gb-mac-1bit-27b.toml): Profile for 27B `Q1_0` 1-bit models (`5.22×` default / `5.75×` `B=4` Zero-`pcw` popcount, `O_DIRECT` Zero-Bounce UMA, stock Mesa 26.3.1).
 - [16 GiB Mac 64k Long-Context Recipe](../../tools/sandrune/recipes/16gb-mac-longctx-64k.toml): Profile for 2B–8B dense models with `64k` `q4_0` KV cache and battery-safe cgroup limits.
 
 ## Optional: Runtime Source Repository
 
-- [Sandrune Vulkan Backend (`ggml-vulkan.cpp`)](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp): Forked `llama.cpp` / `ggml-vulkan` engine (`v0.5.0`) containing Honeykrisp `agx_sg_mult = 4`, auto GPU core detection, 16-warp `128×128` `0x6f` `l_warptile`, unhoisted `nr=2` K-quant decode, `Q1_0` popcount/SB8, `MMID_BATCH` + `prefer_f16_b`, `SANDRUNE_PROF=1`, and atomic self-healing `vk_pipeline_cache_*.bin`.
+- [Sandrune Vulkan Backend (`ggml-vulkan.cpp`)](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp): Forked `llama.cpp` / `ggml-vulkan` engine (`v0.5.0`) containing 16-warp `128×128 BK=64` dense and 8-warp `128×64 BK=64` MoE `0x6f` tiles with Row-Major `buf_b_rm` and `COOPMAT_STAGE_ALIAS_BUF_A`, `RMS_NORM` subgroup reduction, 8-lane `uvec4` `Q4_K`/`Q5_K` + zero-`i2f` `Q2_K`/`Q3_K`/`Q8_0` + `IQ4_NL` pair-LUT decode, `Q1_0` popcount/SB8, auto M1–M4 core detection, `MMID_BATCH` + `prefer_f16_b`, `SANDRUNE_PROF=1`, and atomic self-healing `vk_pipeline_cache_*.bin`.

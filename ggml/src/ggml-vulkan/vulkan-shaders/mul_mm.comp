@@ -217,8 +217,14 @@ const bool APPLY_SLM_A_RESHAPE = false;
 layout(constant_id = 15) const bool stream_k = false;
 #endif
 #define SHMEM_STRIDE (BK / 2 + SHMEM_STRIDE_PAD)
+#define NUM_WARPS (BLOCK_SIZE / WARP)
 
+#if defined(COOPMAT) && defined(ACC_TYPE_MAX) && defined(FLOAT16) && !defined(DATA_A_BF16)
+#define COOPMAT_STAGE_ALIAS_BUF_A 1
+shared FLOAT_TYPEV2 buf_a[(BM * SHMEM_STRIDE >= NUM_WARPS * (TM * TN / 2)) ? (BM * SHMEM_STRIDE) : (NUM_WARPS * (TM * TN / 2))];
+#else
 shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
+#endif
 #if defined(COOPMAT) && defined(FLOAT16)
 #define COOPMAT_B_ROW_MAJOR 1
 #define B_RM_STRIDE (BN + 2 * SHMEM_STRIDE_PAD)
@@ -227,12 +233,8 @@ shared FLOAT_TYPE buf_b_rm[BK * B_RM_STRIDE];
 shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
 #endif
 
-#define NUM_WARPS (BLOCK_SIZE / WARP)
-
 #ifdef COOPMAT
-#if defined(ACC_TYPE_MAX) && defined(FLOAT16)
-#define COOPMAT_STAGE_ALIAS_BUF_A 1
-#else
+#ifndef COOPMAT_STAGE_ALIAS_BUF_A
 shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 #endif
 #endif

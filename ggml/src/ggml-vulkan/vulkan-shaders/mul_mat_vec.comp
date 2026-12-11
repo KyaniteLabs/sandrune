@@ -8,7 +8,7 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-#define AGX_EFF_BS 32u
+#define AGX_EFF_BS gl_SubgroupSize
 #else
 #define AGX_EFF_BS BLOCK_SIZE
 #endif
@@ -22,7 +22,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 uint a_offset, b_offset, d_offset, y_offset;
 
-#if (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || defined(DATA_A_Q4_0)
+#if (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || defined(DATA_A_Q4_0) || defined(DATA_A_IQ4_NL)
 shared f16vec2 sh_agx_pair[256]; // 1 KB: sh_agx_pair[byte] = (val(lo), val(hi))
 void init_agx_pair_lut() {
     const uint lid = gl_LocalInvocationID.x;
@@ -32,6 +32,10 @@ void init_agx_pair_lut() {
         sh_agx_pair[i] = f16vec2(
             float16_t(kvalues_mxfp4_const[i & 15u]) * float16_t(0.5),
             float16_t(kvalues_mxfp4_const[i >> 4u]) * float16_t(0.5));
+#elif defined(DATA_A_IQ4_NL)
+        sh_agx_pair[i] = f16vec2(
+            float16_t(kvalues_iq4nl_const[i & 15u]),
+            float16_t(kvalues_iq4nl_const[i >> 4u]));
 #else
         sh_agx_pair[i] = f16vec2(
             float16_t(int(i & 15u) - 8),
@@ -106,7 +110,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             temp[j][n] = fma(d, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
         }
     }
-#elif (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || defined(DATA_A_Q4_0)
+#elif (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || defined(DATA_A_Q4_0) || defined(DATA_A_IQ4_NL)
     f16vec2 bp0[NUM_COLS], bp1[NUM_COLS], bp2[NUM_COLS], bp3[NUM_COLS];
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         const vec4 bv02 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) >> 2u]);
@@ -255,6 +259,16 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         bs[j] = data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4];
     }
+#if defined(DATA_A_F32)
+    uint ibi = a_offset + first_row * p.ncols + col;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const vec4 v = data_a_packed128[ibi >> 2u];
+        ibi += p.ncols;
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            temp[j][n] += dot(v, bs[j]);
+        }
+    }
+#else
     uint ibi = first_row*p.ncols;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint ib = (ibi + col)/QUANT_K;
@@ -264,12 +278,13 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
             temp[j][n] += dot(v, bs[j]);
         }
     }
+#endif
 }
 #endif
 
 void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint tid = gl_LocalInvocationID.x & 31u;
+    const uint tid = gl_SubgroupInvocationID;
 #else
     const uint tid = gl_LocalInvocationID.x;
 #endif
@@ -380,14 +395,14 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
 void main() {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u;
-    const uint sg_id = gl_LocalInvocationID.x >> 5u;
+    const uint sg_per_wg = gl_NumSubgroups;
+    const uint sg_id = gl_SubgroupID;
     const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg + sg_id);
 #else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 #endif
 
-#if (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || defined(DATA_A_Q4_0)
+#if (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || defined(DATA_A_Q4_0) || defined(DATA_A_IQ4_NL)
     init_agx_pair_lut();
 #elif defined(NEEDS_INIT_IQ_SHMEM)
     init_iq_shmem(gl_WorkGroupSize);

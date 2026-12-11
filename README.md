@@ -56,10 +56,11 @@ Every rejected optimization we benchmarked on real Apple M1 Pro silicon is docum
 | Idea Tested | Result on Apple AGX (`Vulkan0`) | Decision |
 | :--- | :--- | :--- |
 | **`T-MAC` 4-bit LUT in TG SRAM** (`mul_mat_vec_q1_0_lut4.comp`) | Passed `75/75` ops and beat stock FP32 dequant by `2.27x`, **but lost `2.31x`** (`294.51 us` vs `127.72 us`) to Zero-`pcw` Bit-Plane Popcount because AGX `bitCount()` is 1-cycle register-only while LUT4 hits TG-SRAM bank conflicts + barriers. | Kept opt-in (`GGML_VK_Q1_0_LUT4=1`); Popcount stays default. |
-| **Upstream 4-warp `128x128` `l_warptile` (`WM=64, WN=64`)** | Quadrupled per-warp accumulators, spilled AGX registers, and dropped `q8_0` from `1.38 TFLOPS` down to `772 GFLOPS`. | Replaced in `v0.5` by a **16-warp (`512`-thread) `128x128` (`WM=32, WN=32, BK=32`)** zero-spill tile (`95` to `99` GPRs, `1,024` threads/core, `2.54 TFLOPS` `q8_0`), gated `i != GGML_TYPE_BF16` because BF16 lacks `0x6f` and explodes to `255` GPRs / `241` spills. |
+| **Upstream 4-warp `128x128` `l_warptile` (`WM=64, WN=64`)** | Quadrupled per-warp accumulators, spilled AGX registers, and dropped `q8_0` from `1.38 TFLOPS` down to `772 GFLOPS`. | Replaced in `v0.5` by a **16-warp (`512`-thread) `128x128 BK=64` (`WM=32, WN=32, PAD=0`)** zero-spill tile (`79` to `89` GPRs, `1,024` threads/core, `2.70 TFLOPS` `q4_0`, `2.62 TFLOPS` `q8_0`, `2.50 TFLOPS` `f16`, `2.48 TFLOPS` `q4_K`), gated `i != GGML_TYPE_BF16` because BF16 lacks `0x6f` and explodes to `255` GPRs / `241` spills. |
 | **FP16 sign-select for `Q1_0`** | `2.15x` slower than bit-plane popcount on AGX. | Deleted. |
 | **70/30 CPU + GPU UMA Split** | Killed by `6.70 t/s` CPU straggler math on shared Apple Silicon UMA bandwidth. | Rejected; full GPU offload (`-ngl 999`) wins. |
-| **Hoisted `Q4_K` / `Q5_K` `nr=2` (`v0.4`)** | Hoisting `hdrs[NUM_ROWS]` / `qs[NUM_ROWS]` pushed AGX over its `104`-GPR cliff (`-10.3%` regression: `445.29 us` vs `399.40 us`). | Solved in `v0.5` by switching to a sequential row loop (`83` to `95` GPRs, `1,024` threads/core, `0` spills), delivering `+11.2%` to `+18.9%` faster `Q3_K`/`Q4_K`/`Q5_K`/`Q6_K` decode. |
+| **Hoisted `Q4_K` / `Q5_K` `nr=2` (`v0.4`)** | Hoisting `hdrs[NUM_ROWS]` / `qs[NUM_ROWS]` pushed AGX over its `104`-GPR cliff (`-10.3%` regression: `445.29 us` vs `399.40 us`). | Solved in `v0.5` by switching to sequential 8-lane `uvec4` coalesced `Q4_K`/`Q5_K` and zero-`i2f` `Q2_K`/`Q3_K`/`Q8_0` decode (`87` to `103` GPRs, `1,024` threads/core, `0` spills), delivering `+15.8%` to `+72.7%` faster decode (`Q4_K` `286.96 us` / `115.1 GB/s`, `Q5_K` `373.89 us`, `Q3_K` `514.27 us`). |
+| **8-column SLM panel reshape on `buf_a`/`buf_b_rm`** | Tested `APPLY_SLM_A_RESHAPE` + 8-col `b_rm_index` to avoid 32-bank LDS conflicts; regressed `-0.8%` to `-1.6%` (`2.46` vs `2.50 TFLOPS` `f16`, `2.60` vs `2.62` `q8_0`, `2.45` vs `2.48` `q4_K`), proving AGX TG-SRAM is broadcast-friendly and div/mod index math loses to linear addressing. | Reverted cleanly; linear `k * B_RM_STRIDE + n` stays default. |
 | **`flash_attn_cm1_flip` (`kvsep` / `direct`)** | `kvsep` compiled to `255` GPRs / `227` spills (`-32.5%` on `embeddinggemma-2` `pp512`, `294.39 -> 248.94 t/s` on `Qwen3-4B` `pp2048`); `direct` regressed `Qwen3-4B` `pp2048` (`294.39 -> 280.95 t/s`). | Rejected; standard `flash_attn_cm1` stays default. |
 | **`FA_Q_IN_REGS=1` on `flash_attn_cm1`** | Raised register usage to `199` GPRs (`512` threads/core) and measured flat within noise (`1,805.53` vs `1,811.20 t/s` on `pp2048`). | Reverted. |
 | **8-lane `Q6_K` (`mul_mat_vec_q6_k.comp`)** | Because `block_q6_K` is `210 B` (not 16-byte aligned), 8-lane forced 12 scalar 16-bit loads + doubled B registers (`511 -> 627 us`, `-22.7%` regression). | Reverted; 16-lane `pack32` `nr=2` (`511.0 us`) stays default. |
@@ -88,43 +89,54 @@ Every rejected optimization we benchmarked on real Apple M1 Pro silicon is docum
 
 #### Dense `MUL_MAT` Roofline (`m=4096, n=512, k=14336`, `Vulkan0`)
 
-`v0.5` hoists `coopMatLoad(cache_b)` out of the `cm_row` loop, stores `buf_b_rm` Row-Major (replacing 2 scalar 16-bit `local_load`s per `coopMatLoad` with 1 coalesced 32-bit `vec2` load), aliases `coopmat_stage` onto `buf_a` for `f16acc` so a **16-warp (`512`-thread) `128x128 BK=64` (`PAD=0`)** tile fits in `32.0 KiB` TG-SRAM exactly (halving K-loop barriers), adds single-`uvec4` `Q4_K` header loads + zero-`i2f` dequant in `mul_mm_funcs.glsl`, and enables `prefer_f16_b` for `F16` on Honeykrisp (while clamping `f32acc`, `MUL_MAT_ID`, `QUANT_R=2`, and LUT quants cleanly to `BK=32`):
+`v0.5` hoists `coopMatLoad(cache_b)` out of the `cm_row` loop, stores `buf_b_rm` Row-Major (replacing 2 scalar 16-bit `local_load`s per `coopMatLoad` with 1 coalesced 32-bit `vec2` load), aliases `coopmat_stage` onto `buf_a` (`buf_a[max(BM*SHMEM_STRIDE, NUM_WARPS*(TM*TN/2))]`) for `f16acc` so a **16-warp (`512`-thread) `128x128 BK=64` (`PAD=0`)** tile fits in `32.0 KiB` TG-SRAM exact (halving K-loop barriers), upgrades `m_warptile` (`64x64`) and MoE `l_warptile_id` (`128x64`) to `BK=64`, restores `128x128` (`BK=32`) for all 11 LUT quants (`IQ4_XS`, `MXFP4`, `NVFP4`, `IQ1_*` to `IQ3_*`), adds single-`uvec4` `Q4_K`/`Q5_K` headers + zero-`i2f` FP16 dequant (`Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) + `BK=64` for `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`F8_E4M3` in `mul_mm_funcs.glsl`, and enables `prefer_f16_b` for `F16` on Honeykrisp:
 
 | Data Type | Scalar Honeykrisp | `v0.4` `0x6f` (`64x64`) | **`v0.5` `0x6f` (`128x128 BK=64`, 16-warp)** | Speedup vs Scalar (`vs v0.4`) |
 | :--- | ---: | ---: | ---: | :--- |
+| **`q4_0`** | n/a | n/a | **`2.70 TFLOPS` (`22.28 ms`)** | All-time M1 Pro prefill peak (`BK=64`) |
 | **`q8_0`** | `972.9 GFLOPS` (`61.80 ms`) | `1.45 TFLOPS` (`41.43 ms`) | **`2.62 TFLOPS` (`22.96 ms`)** | **`2.69x`** (`+80.7%` vs `v0.4`) |
-| **`f16`** | `817.7 GFLOPS` (`73.53 ms`) | `1.02 TFLOPS` (`59.04 ms`) | **`2.49 TFLOPS` (`24.12 ms`)** | **`3.05x`** (`+144.1%` vs `v0.4`) |
-| **`q4_K`** | `955.7 GFLOPS` (`62.92 ms`) | `1.41 TFLOPS` (`42.51 ms`) | **`2.47 TFLOPS` (`24.38 ms`)** | **`2.58x`** (`+75.2%` vs `v0.4`) |
-| **`q5_K`** | n/a | n/a | **`2.33 TFLOPS` (`25.79 ms`)** | `0` spills (`BK=64` Row-Major `buf_b`) |
+| **`q2_K`** | n/a | n/a | **`2.54 TFLOPS` (`23.70 ms`)** | Zero-`i2f` + `BK=64` |
+| **`mxfp4`** | n/a | n/a | **`2.52 TFLOPS` (`23.86 ms`)** | Restored 16-warp `128x128 BK=32` LUT |
+| **`f16`** | `817.7 GFLOPS` (`73.53 ms`) | `1.02 TFLOPS` (`59.04 ms`) | **`2.50 TFLOPS` (`24.10 ms`)** | **`3.06x`** (`+145.1%` vs `v0.4`) |
+| **`iq4_xs`** | n/a | n/a | **`2.50 TFLOPS` (`24.00 ms`)** | Restored 16-warp `128x128 BK=32` LUT |
+| **`q4_K`** | `955.7 GFLOPS` (`62.92 ms`) | `1.41 TFLOPS` (`42.51 ms`) | **`2.48 TFLOPS` (`24.21 ms`)** | **`2.59x`** (`+75.9%` vs `v0.4`) |
+| **`q5_K`** | n/a | n/a | **`2.38 TFLOPS` (`25.29 ms`)** | Single-`uvec4` `p128` + zero-`i2f` `BK=64` |
 | **`q6_K`** | n/a | n/a | **`2.14 TFLOPS` (`28.15 ms`)** | `0` spills (`BK=64` Row-Major `buf_b`) |
 
 #### End-to-End Model `-fa 1` Prefill & Decode (`llama-bench -ngl 99 -fa 1 -p 512 -n 64 -r 3`, M1 Pro `Vulkan0`)
 
-| Model | Workload | Stock `Mesa 26.3.1` (`matrix cores: none`) | `v0.4` `--coopmat` | **`v0.5` `--coopmat` (`128x128 BK=64`)** | Speedup vs Stock |
+| Model | Workload | Stock `Mesa 26.3.1` (`v0.5`) | `v0.4` `--coopmat` | **`v0.5` `--coopmat` (`0x6f` `BK=64`)** | Speedup vs Stock |
 | :--- | :---: | ---: | ---: | ---: | ---: |
-| **`LFM3-Omni-2B-Q8_0`** (`1.71 GiB`) | `pp512` / `tg64` | `329.57` / `39.31 t/s` | n/a | **`841.18 ± 4.10`** / **`40.95 ± 1.62 t/s`** | **`2.55x`** `pp512` (`+12.8%` `tg64` vs `v0.4`) |
-| **`Qwen3-4B-Instruct-2507-Q4_K_M`** (`2.32 GiB`) | `pp512` / `tg64` | `121.00` / `28.20 t/s` | n/a | **`320.22 ± 0.57`** / **`29.23 ± 0.11 t/s`** | **`2.65x`** `pp512` (`+23.3%` `tg64` vs `v0.4`) |
-| **`LFM3-Omni-2B-Q4_K_M`** (`1.02 GiB`) | `pp512` / `tg64` | `300.10` / `53.91 t/s` | `504.45 t/s` | **`775.41 ± 4.12`** / **`54.38 ± 0.75 t/s`** | **`2.58x`** `pp512` (`+53.7%` vs `v0.4`) |
-| **`embeddinggemma-2-Q8_0`** (`280 MiB`) | `pp512` | `1,408.17 ± 59.98 t/s` | `2,723.46 ± 23.74 t/s` | **`2,886.51 ± 102.33 t/s`** | **`2.05x`** `pp512` |
+| **`LFM3-Omni-2B-Q8_0`** (`1.71 GiB`) | `pp512` / `tg64` | `329.57` / `39.31 t/s` | n/a | **`841.18 ± 4.10`** / **`41.08 ± 2.29 t/s`** | **`2.55x`** `pp512` (`+13.2%` `tg64` vs `v0.4`) |
+| **`Qwen3-4B-Instruct-2507-Q4_K_M`** (`2.32 GiB`) | `pp512` / `tg64` | `121.00` / `28.20 t/s` | n/a | **`321.07 ± 0.40`** / **`29.23 ± 0.11 t/s`** | **`2.65x`** `pp512` (`+23.3%` `tg64` vs `v0.4`) |
+| **`LFM3-Omni-2B-Q4_K_M`** (`1.02 GiB`) | `pp512` / `tg64` | `300.10` / `53.91 t/s` | `504.45 t/s` | **`776.48 ± 3.13`** / **`54.38 ± 0.75 t/s`** | **`2.59x`** `pp512` (`+53.9%` vs `v0.4`) |
+| **`LFM3-VL-2B-Q4_K_M`** (`1.02 GiB`, VLM) | `pp512` / `tg64` | `299.35` / `54.04 t/s` | n/a | **`776.86 ± 3.45`** / **`54.49 ± 0.66 t/s`** | **`2.60x`** `pp512` (`+19.6%` `tg64` vs AGX off) |
+| **`Qwopus3.5-4B-Coder-MTP-Q4_K_M`** (`2.58 GiB`, DeltaNet) | `pp512` / `tg64` | `113.10` / `23.71 t/s` | n/a | **`275.31 ± 1.71`** / **`24.87 ± 0.35 t/s`** | **`2.43x`** `pp512` (`+4.9%` `tg64` via `RMS_NORM` sg) |
+| **`embeddinggemma-2-Q8_0`** (`280 MiB`) | `pp512` | `1,408.17 ± 59.98 t/s` | `2,723.46 ± 23.74 t/s` | **`2,947.31 ± 108.54 t/s`** | **`2.09x`** `pp512` |
+| **`MiniCPM5-15B-A2.5B-Q4_K_M`** (`8.49 GiB`, MoE) | `pp512` / `tg64` | `155.54` / `34.05 t/s` | n/a | **`205.60 ± 1.60`** / **`35.20 ± 0.03 t/s`** | **`1.32x`** `pp512` (`35.20 t/s` stock `k=16`) |
+| **`LFM2.5-24B-A2B-UD-Q3_K_XL`** (`10.19 GiB`, MoE) | `pp512` / `tg64` | `142.38` / `33.09 t/s` | n/a | **`248.90 ± 0.61`** / **`33.17 ± 0.34 t/s`** | **`1.75x`** `pp512` |
+| **`Inkling-2-Mini-UD-Q2_K_XL`** (`8.50 GiB`, 26B loop) | `pp512` / `tg64` | `50.24` / `8.93 t/s` | n/a | **`82.81 ± 0.06`** / **`9.15 ± 0.06 t/s`** | **`1.65x`** `pp512` |
+| **`Bonsai-27B-Q1_0`** (`3.53 GiB`, 1-bit) | `pp512` / `tg64` | **`41.43`** / **`15.78 ± 0.12 t/s`** | `49.78` / `15.83 t/s` | `39.74` / **`15.94 ± 0.22 t/s`** | Stock Mesa default (`Q1_0` popcount; no `0x6f` needed) |
 
 ### 2. 1-Bit `Q1_0` Zero-`pcw` Bit-Plane Popcount & Quantized Decode
 
 #### `MUL_MAT` Matvec (`m=4096, n=1, k=14336`, `Vulkan0`, Stock `Mesa 26.3.1`)
 
-`v0.5` breaks the `90 GB/s` single-matvec wall on M1 Pro (raw `Vulkan0` `CPY` ceiling: `163.5 GB/s`, pure `f32` zero-dequant matvec ceiling: `116.4 GB/s`) via 8-lane 128-bit `uvec4` coalesced `Q4_K`/`Q5_K` kernels (1 cache-line burst per 128-byte superblock, `sg_mult=2, nr=4`), zero-`i2f` `unpackFloat2x16(... | 0x64006400u)` dequant across `Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q8_0`, unhoisted `Q4_0` (`sg_mult=2, nr=4`), and 16-lane `pack32` `Q6_K` (`sg_mult=4, nr=2`):
+`v0.5` breaks the `90 GB/s` single-matvec wall on M1 Pro (raw `Vulkan0` `CPY` ceiling: `163.5 GB/s`, pure `f32` 128-bit matvec: `118.5 GB/s`) via 8-lane 128-bit `uvec4` coalesced `Q4_K`/`Q5_K` kernels (`Q4_K` high nibbles using `0x54005400u` + `-64.0` for full FP16 SwiGLU outlier headroom), zero-`i2f` `unpackFloat2x16` dequant across `Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q8_0`, unhoisted `Q4_0` & `IQ4_NL` pair-LUT (`sg_mult=2, nr=4`), 16-lane `pack32` `Q6_K` (`sg_mult=4, nr=2`), portable `gl_Subgroup*` math, and `RMS_NORM` subgroup reduction on Honeykrisp:
 
 | Quant / Kernel | Baseline | Sandrune `v0.5` | Speedup / AGX ISA |
 | :--- | ---: | ---: | :--- |
 | **`q1_0` Popcount `B=4`** | `667.32 us` (`176.0 GFLOPS`, stock) | **`81.75 us` (`1.44 TFLOPS`)** *(116.14 us shared)* | **`5.75x` to `8.16x`** |
 | **`q1_0` Popcount `B=8` (default)** | `667.32 us` (`176.0 GFLOPS`, stock) | **`91.71 us` (`1.28 TFLOPS`)** *(127.72 us shared)* | **`5.22x` to `7.28x`** |
 | **`q1_0` Prefill (`n=512`)** | `143` GPRs / `704` threads (`v0.4`) | **`29.84 ms` (`2.02 TFLOPS`)** *(28.24 ms `BK=32`)* | **`111` GPRs (`-32`), `896` threads (`+27.3%`)** |
-| **`q4_K` (8-lane `uvec4`, `sg2_nr4`)** | `435.40 us` (`v0.4` `nr=1`) | **`297.23 us` (`395.1 GFLOPS`, `111.1 GB/s`)** | **`+46.5%`** (`103` GPRs, `1,024` threads, `0` spills) |
-| **`q5_K` (8-lane `uvec4`, `sg2_nr4`)** | `624.76 us` (`v0.4` `nr=1`) | **`393.88 us` (`298.2 GFLOPS`, `102.5 GB/s`)** | **`+58.6%`** (`1,024` threads, `0` spills) |
+| **`q4_K` (8-lane `uvec4`, `sg2_nr4`)** | `435.40 us` (`v0.4` `nr=1`) | **`286.96 us` (`409.3 GFLOPS`, `115.1 GB/s`)** | **`+51.7%`** (`103` GPRs, `0x5400` overflow-safe, `0` spills) |
+| **`q5_K` (8-lane `uvec4`, `sg2_nr4`)** | `624.76 us` (`v0.4` `nr=1`) | **`373.89 us` (`314.1 GFLOPS`, `108.0 GB/s`)** | **`+67.1%`** (`1,024` threads, `0` spills) |
 | **`q3_K` (zero-`i2f`, `sg2_nr6`)** | `887.96 us` (`v0.4` `nr=1`) | **`514.27 us` (`228.4 GFLOPS`)** | **`+72.7%`** (`87` GPRs, `1,024` threads, `0` spills) |
 | **`q2_K` (zero-`i2f`, `sg2_nr4`)** | `651.20 us` (`v0.4` `nr=1`) | **`489.70 us` (`239.8 GFLOPS`)** | **`+33.0%`** (`0` spills) |
 | **`q6_K` (`nr=2` packed)** | `591.55 us` (`v0.4` `nr=1`) | **`510.98 us` (`229.8 GFLOPS`, `94.4 GB/s`)** | **`+15.8%`** (`87` GPRs, `1,024` threads, `0` spills) |
-| **`q8_0` (zero-`i2f`, `sg2_nr4`)** | `756.20 us` (`v0.4`) | **`639.43 us` (`183.7 GFLOPS`, `97.6 GB/s`)** | **`+18.3%`** (`0` spills) |
-| **`q4_0` (unhoisted, `sg2_nr4`)** | n/a | **`335.82 us` (`349.7 GFLOPS`, `98.4 GB/s`)** | `0` spills |
+| **`q8_0` (zero-`i2f`, `sg2_nr4`)** | `756.20 us` (`v0.4`) | **`637.45 us` (`184.2 GFLOPS`, `97.9 GB/s`)** | **`+18.6%`** (`0` spills) |
+| **`iq4_nl` (`sh_agx_pair`, `sg2_nr4`)** | n/a | **`332.57 us` (`353.1 GFLOPS`, `99.3 GB/s`)** | `0` spills |
+| **`q4_0` (unhoisted, `sg2_nr4`)** | n/a | **`332.98 us` (`352.7 GFLOPS`, `99.2 GB/s`)** | `0` spills |
 | **`iq4_xs`** (`sh_kvals2` LUT) | n/a | **`337.03 us` (`348.5 GFLOPS`, `92.5 GB/s`)** | `0` spills |
 | **`mxfp4`** (`sh_agx_pair` LUT) | n/a | **`412.03 us` (`285.0 GFLOPS`)** | `0` spills |
 | **`nvfp4`** (`agx_sg_mult=4`) | `1,222.01 us` (`96.1 GFLOPS`, stock) | **`1,070.32 us` (`109.7 GFLOPS`)** | **`+14.2%`** |
@@ -146,26 +158,27 @@ Measured on `Apple MacBook Pro (14-inch, M1 Pro, 2021)` (`Apple M1 Pro (G13S C0)
 - **Why `--compare-stock` (`4.10 t/s`) is slower than upstream `llama.cpp` (`6.03 t/s`):** `--compare-stock` disables all Sandrune kernels plus Honeykrisp dispatch tuning in the same binary (`4.10 t/s`, or `4.64 t/s` with only `Q1_0` popcount off), whereas unmodified upstream `ggml-org/llama.cpp` (`03ab4fa`) uses its own Vulkan `Q1_0` scalar dequant shader at `6.03 ± 0.02 t/s`. Headline speedups above compare against unmodified upstream `03ab4fa`.
 - **Output parity & perplexity check (`Bonsai-27B-Q1_0`, `B=8` popcount + `144 B` SB8 vs `GGML_VK_DISABLE_Q1_0_POPCNT=1` FP32 dequant reference):**
   - **64-token greedy output (`--temp 0 --seed 42`):** **100% bit-identical** (`sha256: ddfce75bbc52c03731718c402ba5199bd1d61df4bc6dcd8f760ff9e68174ed5e`).
-  - **Real WikiText-2 KL-divergence (`llama-perplexity -f wiki.test.raw -ngl 99 -fa on -c 512 --chunks 16`):**
-    - `LFM3-Omni-2B-Q4_K_M` (stock PPL `34.5867 ± 2.00910`):
-      - `v0.5` stock Mesa (8-lane `uvec4` `Q4_K` + `Q6_K` `nr=2`) vs `GGML_VK_DISABLE_AGX_TUNING=1`: **`Mean Δp = 0.000 ± 0.000%`**, **`Maximum Δp = 0.000%`**, **`Same top p = 100.000 ± 0.000%`**.
-      - `v0.5` `--coopmat` (`0x6f` `128x128 BK=64` + Row-Major `buf_b`) vs stock Mesa: **`Median KLD = 0.001885`**, **`Same top p = 96.887 ± 0.272%`**.
-    - `LFM3-Omni-2B-Q8_0` (stock PPL `34.3648 ± 2.00969`):
-      - `v0.5` stock Mesa (zero-`i2f` `Q8_0` `sg2_nr4`) vs `GGML_VK_DISABLE_AGX_TUNING=1`: **`Mean Δp = 0.000 ± 0.000%`**, **`Maximum Δp = 0.000%`**, **`Same top p = 100.000 ± 0.000%`**.
-      - `v0.5` `--coopmat` (`0x6f` `128x128 BK=64` + Row-Major `buf_b`) vs stock Mesa: **`Median KLD = 0.001923`**, **`Same top p = 96.887 ± 0.272%`**.
+  - **Real WikiText-2 KL-divergence vs independent CPU NEON reference (`llama-perplexity -f wiki.test.raw -fa on -c 512 --chunks 16`, comparing Vulkan `v0.5` against `-ngl 0` CPU reference):**
+    - `LFM3-Omni-2B-Q4_K_M` (`CPU NEON ref PPL = 34.6617 ± 2.01413`):
+      - `v0.5` stock Mesa (8-lane `uvec4` `Q4_K` + `Q6_K` `nr=2` + `RMS_NORM` sg) vs CPU ref: **`Same top p = 96.740 ± 0.278%`**.
+      - `v0.5` `--coopmat` (`0x6f` `128x128 BK=64` + Row-Major `buf_b`) vs CPU ref: **`Same top p = 96.422 ± 0.291%`** (`0.32%` delta from scalar Vulkan).
+    - `LFM3-Omni-2B-Q8_0` (`CPU NEON ref PPL = 34.3762 ± 2.01066`):
+      - `v0.5` stock Mesa (zero-`i2f` `Q8_0` `sg2_nr4` + `RMS_NORM` sg) vs CPU ref: **`Same top p = 97.230 ± 0.257%`**.
+      - `v0.5` `--coopmat` (`0x6f` `128x128 BK=64` + Row-Major `buf_b`) vs CPU ref: **`Same top p = 96.691 ± 0.280%`** (`0.54%` delta from scalar Vulkan).
   - **1-bit `Bonsai-27B-Q1_0` sanity check:** `64/64` bit-identical greedy tokens above (`sha256: ddfce75bbc52c03731718c402ba5199bd1d61df4bc6dcd8f760ff9e68174ed5e`), plus synthetic 4-chunk pass (`1.0344 -> 1.0371`, `2.05x` faster).
 
-### 3. MoE `MUL_MAT_ID` Batching & Tile Selection (`q4_K`, `Vulkan0`)
+### 3. MoE `MUL_MAT_ID` Batching & Tile Selection (`q4_K` & `q8_0`, `Vulkan0`)
 
-Combines auto-enabled `MMID_BATCH` (`group_experts_small`), average tokens-per-expert (`tpe = ceil(nei0 * nei1 / n_as)`) tile selection, `v0.5` unhoisted `nr=2` MoE matvec, 4-warp `64x16` `s_warptile`, `v0.5` 8-warp `128x64` `0x6f` `l_warptile_id`, and default Honeykrisp `prefer_f16_b`:
+Combines auto-enabled `MMID_BATCH` (`group_experts_small`), average tokens-per-expert (`tpe = ceil(nei0 * nei1 / n_as)`) tile selection, `v0.5` 8-lane `uvec4` `Q4_K`/`Q5_K` & `sg2_nr4` `Q8_0`/`Q4_0`/`IQ4_NL` MoE matvec, 4-warp `64x16` `s_warptile`, `v0.5` 8-warp `128x64 BK=64` `0x6f` `l_warptile_id`/`l_warptile_mmqid`, and default Honeykrisp `prefer_f16_b`:
 
 | Shape (`n_mats`, `n`) | Use Case | Baseline | Sandrune `v0.5` | Speedup / Throughput |
 | :--- | :--- | ---: | ---: | :--- |
-| `n_mats=128, n_used=8, n=1` | MoE single-token decode | `110.97 us` (`v0.4` `nr=1`) | **`79.62 us`** (8-lane `uvec4`) | **`+39.4%` (`316.1 GFLOPS`)** |
-| `n_mats=32, n_used=4, n=8` | Speculative / MTP verify | `2,964.6 us` | **`863.7 us`** (`272.0 GFLOPS`) | **`3.43x`** |
-| `n_mats=128, n_used=8, n=128` | MoE `-ub 128` prefill | `23.79 ms` | **`12.62 ms`** (`255.3 GFLOPS`) | **`1.88x`** |
-| `n_mats=128, n_used=8, n=256` | MoE batched prefill | `24.30 ms` | **`13.36 ms`** (`482.1 GFLOPS`) | **`1.82x`** |
-| `n_mats=128, n_used=8, n=512` | High-batch MoE prefill | `22.76 ms` (`566.1 GFLOPS`, `v0.4`) | **`18.97 ms`** (`128x64` 8-warp) | **`+20.0%` (`679.2 GFLOPS`)** |
+| `q4_K` `128, n_used=8, n=1` | MoE single-token decode | `110.97 us` (`v0.4` `nr=1`) | **`75.02 us`** (8-lane `uvec4`) | **`+47.9%` (`335.5 GFLOPS`)** |
+| `q4_K` `32, n_used=4, n=8` | Speculative / MTP verify | `2,964.6 us` | **`863.7 us`** (`272.0 GFLOPS`) | **`3.43x`** |
+| `q4_K` `128, n_used=8, n=128` | MoE `-ub 128` prefill | `23.79 ms` | **`12.62 ms`** (`255.3 GFLOPS`) | **`1.88x`** |
+| `q4_K` `128, n_used=8, n=256` | MoE batched prefill | `24.30 ms` | **`13.36 ms`** (`482.1 GFLOPS`) | **`1.82x`** |
+| `q4_K` `128, n_used=8, n=512` | High-batch MoE prefill | `22.76 ms` (`566.1 GFLOPS`, `v0.4`) | **`15.23 ms`** (`128x64 BK=64`) | **`+49.4%` (`846.1 GFLOPS`)** |
+| `q8_0` `128, n_used=8, n=512` | High-batch MoE `Q8_0` prefill | n/a | **`12.32 ms`** (`128x64 BK=64`) | **`1.05 TFLOPS`** |
 
 ### 4. Zero-Bounce UMA Page-Cache Proof (`mincore()`)
 
@@ -201,7 +214,7 @@ Measured on `LFM3-Omni-2B-Q4_K_M.gguf` (`1,048.7 MiB`, `67,117` 16 KiB pages) im
 |  - 185 architectures, 30 GGUF types        |  |  - Zero-VRAM .keng Engram   |
 |  - Q1_0 Zero-pcw Popcount + SB8 (144 B)    |  |    v2 lookup tables         |
 |  - MoE MMID_BATCH + tpe fix + prefer_f16_b |  |  - Tokenization & mtmd      |
-|  - agx_sg_mult=4 across all quant types    |  |    vision/audio preproc     |
+|  - Per-quant AGX matvec (8-lane uvec4/sg2) |  |    vision/audio preproc     |
 |  - VK_KHR_push_descriptor + SANDRUNE_PROF  |  |  - Per-unit systemd cgroup  |
 |  - Disk VkPipelineCache (.tmp + rename)    |  |    MemoryHigh/MemoryMax     |
 +--------------------+-----------------------+  +-----------------------------+
@@ -345,43 +358,45 @@ See [MESA-HONEYKRISP-COOPMAT-RFC.md](docs/sandrune/MESA-HONEYKRISP-COOPMAT-RFC.m
 
 Every check below states **exactly what it tests and what it does not cover**.
 
-### 1. Backend Operator Sweep (`test-backend-ops` on M1 Pro `Vulkan0`, `HK_ENABLE_COOPMAT=1`)
+### 1. Exhaustive Backend Operator Sweep (`test-backend-ops` on M1 Pro `Vulkan0`)
 
-Covers **16 supported op families** (out of 100 `GGML_OP_*` operations defined in `ggml/include/ggml.h`) and 30 GGUF types where applicable. This is **not** the Khronos Vulkan CTS (`dEQP-VK.compute.cooperative_matrix.*`), which has not yet been run.
+Full unfiltered `test-backend-ops test -b Vulkan0` across **every supported ggml-vulkan operator and 30 GGUF quant types** on both stock Mesa and the separate-prefix `0x6f` CoopMat ICD. This is **not** the Khronos Vulkan CTS (`dEQP-VK.compute.cooperative_matrix.*`), which has not yet been run.
 
-| Operator Suite | Passed / Total | Coverage |
+| Verification Run | Passed / Total | Coverage |
 | :--- | ---: | :--- |
-| **`MUL_MAT`** | **`2,830 / 2,830`** | 30 GGUF data types, dense & `0x6f` coopmat |
-| **`MUL_MAT_ID`** | **`1,456 / 1,456`** | MoE `MMID_BATCH`, `tpe` tile paths, `s_warptile`, `prefer_f16_b` |
-| **`FLASH_ATTN_EXT`** | **`6,030 / 6,030`** | 7 KV types (`f32`/`f16`/`q8_0`/`q5_0`/`q4_1`/`q4_0`/`iq4_nl`), masks, sinks, `0x6f` |
-| **13 Non-Coopmat Op Families** | **`4,952 / 4,952`** | `GET_ROWS`, `RMS_NORM`, `GATED_DELTA_NET`, `CPY`, and 9 other supported Vulkan ops |
-| **Total** | **`15,268 / 15,268`** | **16 op families tested on M1 Pro `Vulkan0` (Khronos Vulkan CTS still pending)** |
+| **Stock `Mesa 26.3.1` (`test-backend-ops test -b Vulkan0`)** | **`25,721 / 25,721`** | All supported Vulkan ops, 30 GGUF dtypes, 8-lane `uvec4` `Q4_K`/`Q5_K`, `RMS_NORM` subgroups, `Q1_0` popcount |
+| **`0x6f` CoopMat (`Mesa 27.0-dev`, `HK_ENABLE_COOPMAT=1`)** | **`25,721 / 25,721`** | Full op suite + `128x128 BK=64` `0x6f`, `COOPMAT_B_ROW_MAJOR`, `COOPMAT_STAGE_ALIAS_BUF_A`, `FLASH_ATTN_EXT`, MoE `MUL_MAT_ID` |
+| **WikiText-2 KLD vs CPU NEON ref (`-ngl 0`, 16 chunks, `-fa on`)** | **`96.4% to 97.2%` same top-p** | `LFM3-Omni-2B-Q4_K_M` (`34.66` ref PPL): `96.74%` stock / `96.42%` `0x6f`; `Q8_0` (`34.38` ref PPL): `97.23%` stock / `96.69%` `0x6f` |
+| **Live Hostile E2E (`llama-server` + CLI/TUI)** | **PASS (`0` failures)** | Chat (`Q8_0`/`Q4_0` KV), embeddings (`dim=768`, `norm=1.0`), VLM (`LFM3-VL-2B` + `mmproj`), corrupt `VkPipelineCache` self-heal |
 
-### 2. Verification & Property-Testing Suite (`8 / 8` Checks PASS)
+### 2. Verification & Property-Testing Suite (`12 / 12` Checks PASS)
 
 ```bash
 uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py
 ```
 
-**Scope transparency:** Checks 1 to 7 verify **hand-transcribed Python mathematical/protocol models** of the equations implemented in C/C++/GLSL/Python; they do **not** formally verify C/C++ compiler code, GLSL shaders, or Apple silicon ISA behavior. Check 8 directly imports and fuzzes production `tools/sandrune/sandrune`.
+**Scope transparency:** Checks 1 to 11 verify **hand-transcribed Python mathematical/protocol models** of the equations implemented in C/C++/GLSL/Python; they do **not** formally verify C/C++ compiler code, GLSL shaders, or Apple silicon ISA behavior. Check 12 directly imports and fuzzes production `tools/sandrune/sandrune`.
 
 | Method | Exact Scope & Explicit Limits | Result |
 | :--- | :--- | :--- |
-| **Z3 SMT (Bit-Vector Model)** | Python model of `hk_nir_lower_cooperative_matrix.c` 32-lane -> `8x8` equations (`64/64` bijection & even `col0` parity; does not verify C NIR lowering, `16x16x16` tiling, or col-major access) | **PASS (`unsat`)** |
-| **Z3 SMT (Bit-Vector Model)** | Python model of `agx_pack.c` 64-bit `0x6f` bitfield packing (`0` overlap; round-trips opcode, F32 flag & even regs `0..254`; omits hint/cache/`ab_f32` fields; does not verify C compiler or silicon ISA) | **PASS (`unsat`)** |
-| **Z3 SMT (Bit-Vector Proof)** | 1-element 8-bit two's-complement bit-plane popcount identity (extends to arbitrary block length by linearity in exact integer math; does not verify GLSL shaders, float scaling, or `B=4`/`B=6` quant error) | **PASS (`unsat`)** |
-| **Z3 SMT (LIA Model)** | Abstract model of `agx_register_allocate.c` `s < 2` / `agx_is_equiv` guard (assumes `agx_is_equiv` captures overlap; does not verify C RA or SSA live-range interference) | **PASS (`unsat`)** |
-| **Z3 SMT (LIA Model)** | Integer-GiB model of per-unit cgroup bounds (`1 <= MemoryHigh < MemoryMax < MemTotal` for `3..1024 GiB`; does not model `float -> int` truncation or multi-app UMA exhaustion) | **PASS (`unsat`)** |
-| **Explicit-State BFS Model** | Abstract 55-state Python protocol model (`90` interleavings, `55` concurrent reader checks) of mutex + `.tmp` + `rename()` + post-rename `dirty=false` (excludes `SIGKILL` mid-write and OS `fsync`/power-loss) | **PASS (`0` torn reads)** |
-| **SymPy Analytical Check** | Verifies `144n mod 16 == 0` for SB8 stride and textbook IEEE-754 FP32 Higham `gamma_256 = 1.53e-5` (`K=256`, F32-acc only; does not verify GLSL struct layout, `F16` acc, `K > 256`, or hardware rounding) | **PASS** |
-| **Hypothesis CLI Fuzzer** | `1,700` inputs directly fuzzing `tools/sandrune/sandrune` (`systemd_quote_arg`, `systemd_env_line`, control-char rejection, `validate_host`, `ALIAS_RE`) for unit-file escaping hygiene (not a security sandbox) | **PASS (`1,700 / 1,700`)** |
+| **Z3 SMT (Bit-Vector Model 1.1)** | Python model of `hk_nir_lower_cooperative_matrix.c` 32-lane -> `8x8` equations (`64/64` bijection & even `col0` parity; does not verify C NIR lowering, `16x16x16` tiling, or col-major access) | **PASS (`unsat`)** |
+| **Z3 SMT (Bit-Vector Model 1.2)** | Python model of `agx_pack.c` 64-bit `0x6f` bitfield packing (`0` overlap; round-trips opcode, F32 flag & even regs `0..254`; omits hint/cache/`ab_f32` fields; does not verify C compiler or silicon ISA) | **PASS (`unsat`)** |
+| **Z3 SMT (Bit-Vector Proof 1.3)** | 1-element 8-bit two's-complement bit-plane popcount identity (extends to arbitrary block length by linearity in exact integer math; does not verify GLSL shaders, float scaling, or `B=4`/`B=6` quant error) | **PASS (`unsat`)** |
+| **Z3 SMT (LIA Model 1.4)** | Abstract model of `agx_register_allocate.c` `s < 2` / `agx_is_equiv` guard (assumes `agx_is_equiv` captures overlap; does not verify C RA or SSA live-range interference) | **PASS (`unsat`)** |
+| **Z3 SMT (LIA Model 1.5)** | Integer-GiB model of per-unit cgroup bounds (`1 <= MemoryHigh < MemoryMax < MemTotal` for `3..1024 GiB`; does not model `float -> int` truncation or multi-app UMA exhaustion) | **PASS (`unsat`)** |
+| **Z3 SMT + IEEE-754 Check (Model 1.6)** | Zero-`i2f` FP16 bit-cast identities (`Q8_0` XOR-`0x80` `0x6400 - 1152`, `Q4_K` `0x6400 - 1024` & `0x5400 - 64`, `Q3_K` `0x6400 - 1028`, `Q6_K` `0x6400 - 1056`) exact across 100% of inputs | **PASS (`unsat`)** |
+| **Z3 SMT (LIA Model 1.7)** | `COOPMAT_STAGE_ALIAS_BUF_A` OOB-impossibility (`max(BM * SHMEM_STRIDE, NUM_WARPS * (TM * TN / 2))`) across all warptiles (`AGX 128x128 BK=64 = 32,768 B` exact; Intel Xe safe) | **PASS (`unsat`)** |
+| **Z3 SMT (LIA Model 1.8)** | `COOPMAT_B_ROW_MAJOR` linear indexing & `loadc_b + l < BN` bounds strictly in-bounds and injective for all `(BN, BK, PAD)` | **PASS (`unsat`)** |
+| **Explicit-State BFS Model 2.1** | Abstract 55-state Python protocol model (`90` interleavings, `55` concurrent reader checks) of mutex + `.tmp.<pid>.<seq>` + `rename()` + post-rename `dirty=false` (excludes `SIGKILL` mid-write and OS `fsync`/power-loss) | **PASS (`0` torn reads)** |
+| **SymPy Analytical Checks 3.1 & 3.2** | Verifies `144n mod 16 == 0` (`Q1_0` SB8 & `block_q4_K_packed128`), `176n mod 16 == 0` (`block_q5_K_packed128`), 8-lane `itid8` bijection over `256/256` weights, and textbook IEEE-754 FP32 Higham `gamma_256 = 1.53e-5` | **PASS** |
+| **Hypothesis CLI Fuzzer 4.1** | `1,700` inputs directly fuzzing `tools/sandrune/sandrune` (`systemd_quote_arg`, `systemd_env_line`, control-char rejection, `validate_host`, `ALIAS_RE`) for unit-file escaping hygiene (not a security sandbox) | **PASS (`1,700 / 1,700`)** |
 
-### 3. Live End-to-End Integration Receipts (`--coopmat`)
+### 3. Live End-to-End Integration Receipts (`v0.5`)
 
-- **`llama-server` lifecycle:** Verified HTTP `/v1/chat/completions` + SSE streaming + mid-stream client disconnect/cancel + clean `SIGTERM` shutdown on `127.0.0.1`.
-- **OpenAI `/v1/embeddings`:** Verified live on `embeddinggemma-2-Q8_0` (`dim=768`, L2 `norm=1.0000`).
-- **Multimodal Vision (Smoke):** Verified `LFM3-VL-2B` + `mmproj` (`--mmproj --image` via `libmtmd.so`) loads and generates tokens without crashing (`42.8 t/s` prompt, `20.7 t/s` gen); output accuracy not asserted.
-- **Corrupt Cache Fallback:** Verified 0-byte cache files are silently ignored, corrupted blobs rejected by `vkCreatePipelineCache` log a warning and reset to an empty cache, and unwritable cache paths warn and continue uncached (no cryptographic HMAC verification and no `O_NOFOLLOW`/`fsync`; trusts Mesa's driver parser).
+- **`llama-server` chat + quantized KV:** Verified live `/v1/chat/completions` on `Qwopus3.5-4B-Coder-MTP-Q4_K_M` (Gated DeltaNet + `-ctk q8_0 -ctv q8_0` + `0x6f` -> exact Python output) and `LFM3-1.7B-Q4_K_M` (`-ctk q4_0 -ctv q4_0` + stock Mesa -> exact `"42"`).
+- **OpenAI `/v1/embeddings`:** Verified live on `embeddinggemma-2-Q8_0` + `0x6f` (`dim=768`, finite, L2 `norm=1.0000`).
+- **Multimodal Vision:** Verified `LFM3-VL-2B-Q4_K_M` + `mmproj-LFM3-VL-2B-Q8_0.gguf` (`0x6f`) accurately identifies a generated 64x64 solid red PNG (`"Red"`).
+- **Corrupt Cache Self-Heal:** Verified writing 18 bytes of garbage (`0xdeadbeefBAD_CACHE_DATA`) to `SANDRUNE_PIPELINE_CACHE` recovers cleanly without crashing and atomically writes a valid `1.1 MiB` cache.
 
 ---
 
@@ -389,11 +404,11 @@ uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tool
 
 | Target | `v0.5` Status (M1 Pro `Vulkan0`) | `v0.6` Engineering Lever |
 | :--- | :--- | :--- |
-| **AGX `0x6f` Dense Prefill** | **Hit `2.54 TFLOPS` `q8_0` / `2.39 TFLOPS` `q4_K` (`2.05x` to `2.45x` real `pp512`)** | Explore double-buffered TG-SRAM staging and native `8x8x8` vs `16x16x16` coopmat lowering in Mesa `hk_nir_lower_cooperative_matrix.c`. |
-| **Dense & MoE K-Quant Decode** | **Hit `+11.2%` to `+18.9%` (`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K` `nr=2`), `+16.4%` MoE decode** | Extend zero-spill `nr=2` and packed loads to `IQ4_XS` / `IQ4_NL` / `Q2_K`, plus Metal-style graph fusions (`MUL_MAT + ADD`, `MOE_REDUCE`). |
-| **FlashAttention (`FLASH_ATTN_EXT`)** | `0x6f` enabled (`6,030/6,030` PASS; `cm1_flip` & `FA_Q_IN_REGS` falsified) | Profile `fa_split_k` and `Bc`/`Br` shapes for `16k` to `64k` long-context prefill and quantized KV decode without blowing AGX registers. |
+| **AGX `0x6f` Dense & MoE Prefill** | **Hit `2.70 TFLOPS` `q4_0` / `2.62 TFLOPS` `q8_0` / `2.50 TFLOPS` `f16` / `2.48 TFLOPS` `q4_K` (`1.65x` to `2.65x` real `pp512`); MoE `1.05 TFLOPS` `q8_0` / `846.1 GFLOPS` `q4_K`** | Add `128x32 BK=64` MoE tile for `16 < tpe <= 32`, prototype native FP32 `0x6f` chunked `GATED_DELTA_NET`, and explore double-buffered TG-SRAM staging. |
+| **Dense & MoE Quant Decode** | **Hit `+15.8%` to `+72.7%` across `Q2_K` to `Q8_0` (`Q4_K` `286.96 us` / `115.1 GB/s`), `IQ4_NL` `99.3 GB/s`, `+47.9%` MoE `n=1` decode, `RMS_NORM` subgroup reduction** | Extend 8-lane `uvec4` to `NUM_COLS=2..4` (speculative / MTP), tune `TQ1_0`/`TQ2_0`/`Q4_1`/`Q5_0`/`Q5_1` & `IQ1_M`, and add Metal-style fusions (`MUL_MAT + ADD`, `MOE_REDUCE`). |
+| **FlashAttention (`FLASH_ATTN_EXT`)** | `0x6f` enabled (all-op sweep PASS; `cm1_flip` & `FA_Q_IN_REGS` falsified) | Shrink unused `kvsh` when `!stage_k && !stage_v` (`<= 16 KiB` -> `2` WGs/core) and profile `fa_split_k` for `16k` to `64k` context. |
 | **Same-Machine Metal Head-to-Head** | No macOS Metal baseline on this M1 Pro yet | Publish reproducible paired `llama-bench` receipts (macOS Metal vs Asahi/Omarchy Sandrune on identical hardware, models, and flags). |
-| **Khronos Vulkan CTS (`0x6f`)** | `8,404/8,404` `v0.5` `MUL_MAT`+`MUL_MAT_ID` + `15,268/15,268` 16-op sweep + WikiText-2 KLD | Pass `dEQP-VK.compute.cooperative_matrix.*` CTS across M1 / M1 Pro / M2 + verify `F32*F32+F32` silicon semantics before upstream Mesa MR. |
+| **Khronos Vulkan CTS (`0x6f`)** | Full `25,721`-op `test-backend-ops` sweep + CPU-ref WikiText-2 KLD + `12/12` `verify_formal.py` | Pass `dEQP-VK.compute.cooperative_matrix.*` CTS across M1 / M1 Pro / M2 + verify `F32*F32+F32` silicon semantics before upstream Mesa MR. |
 
 ---
 

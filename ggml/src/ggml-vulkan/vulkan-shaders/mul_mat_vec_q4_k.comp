@@ -2,9 +2,6 @@
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#ifdef USE_SUBGROUP_ADD_NO_SHMEM
-#extension GL_KHR_shader_subgroup_clustered : require
-#endif
 
 #include "mul_mat_vec_base.glsl"
 
@@ -44,6 +41,7 @@ void calc_superblock_n1(const uint a_offset, const uint b_offset, const uint iti
     const uint sh = (chunk & 1u) * 16u;
     const bool is_hi_chunk = (chunk >= 2u);
     const f16vec2 c1024 = f16vec2(-1024.0);
+    const f16vec2 c64   = f16vec2(-64.0);
 
     uint ib = a_offset + first_row * num_blocks_per_row + i;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
@@ -59,7 +57,7 @@ void calc_superblock_n1(const uint a_offset, const uint b_offset, const uint iti
         const uint32_t mp = is_hi_chunk ? (((wh >> 4u) & 0x0F0Fu) | ((mz & 0xC0C0u) >> 2u)) : (mz & 0x3F3Fu);
 
         const FLOAT_TYPE sc_lo = FLOAT_TYPE(sp & 63u);
-        const FLOAT_TYPE sc_hi = FLOAT_TYPE((sp >> 8u) & 63u) * FLOAT_TYPE(0.0625);
+        const FLOAT_TYPE sc_hi = FLOAT_TYPE((sp >> 8u) & 63u);
         const FLOAT_TYPE m_lo  = FLOAT_TYPE(mp & 63u);
         const FLOAT_TYPE m_hi  = FLOAT_TYPE((mp >> 8u) & 63u);
 
@@ -68,22 +66,22 @@ void calc_superblock_n1(const uint a_offset, const uint b_offset, const uint iti
         {
             const uint32_t w = qv.x; const uint32_t w8 = w >> 8u;
             plo = fma(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024, ble0, fma(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024, blo0, plo));
-            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x64006400u) + c1024, bhe0, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x64006400u) + c1024, bho0, phi));
+            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64,   bhe0, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64,   bho0, phi));
         }
         {
             const uint32_t w = qv.y; const uint32_t w8 = w >> 8u;
             plo = fma(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024, ble1, fma(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024, blo1, plo));
-            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x64006400u) + c1024, bhe1, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x64006400u) + c1024, bho1, phi));
+            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64,   bhe1, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64,   bho1, phi));
         }
         {
             const uint32_t w = qv.z; const uint32_t w8 = w >> 8u;
             plo = fma(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024, ble2, fma(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024, blo2, plo));
-            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x64006400u) + c1024, bhe2, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x64006400u) + c1024, bho2, phi));
+            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64,   bhe2, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64,   bho2, phi));
         }
         {
             const uint32_t w = qv.w; const uint32_t w8 = w >> 8u;
             plo = fma(unpackFloat2x16((w  & 0x000F000Fu) | 0x64006400u) + c1024, ble3, fma(unpackFloat2x16((w8 & 0x000F000Fu) | 0x64006400u) + c1024, blo3, plo));
-            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x64006400u) + c1024, bhe3, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x64006400u) + c1024, bho3, phi));
+            phi = fma(unpackFloat2x16((w  & 0x00F000F0u) | 0x54005400u) + c64,   bhe3, fma(unpackFloat2x16((w8 & 0x00F000F0u) | 0x54005400u) + c64,   bho3, phi));
         }
 
         const FLOAT_TYPE dlo = FLOAT_TYPE(plo.x) + FLOAT_TYPE(plo.y);
@@ -99,6 +97,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
     const uint sh = v_im * 16u;
     const uint qw = q_offset >> 2u;
     const f16vec2 c1024 = f16vec2(-1024.0);
+    const f16vec2 c64   = f16vec2(-64.0);
 
     f16vec2 b10_e[NUM_COLS], b10_o[NUM_COLS];
     f16vec2 b132_e[NUM_COLS], b132_o[NUM_COLS];
@@ -129,11 +128,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const uint32_t m_hi = ((wh >> 4u) & 0x0F0Fu) | ((mz & 0xC0C0u) >> 2u);
 
         const f16vec2 d0 = f16vec2(dm.x * float(sy & 63u));
-        const f16vec2 d1 = f16vec2(dm.x * float((sy >> 8u) & 63u) * 0.0625);
+        const f16vec2 d1 = f16vec2(dm.x * float((sy >> 8u) & 63u));
         const f16vec2 m0 = f16vec2(-dm.y * float(mz & 63u));
         const f16vec2 m1 = f16vec2(-dm.y * float((mz >> 8u) & 63u));
         const f16vec2 d4 = f16vec2(dm.x * float(s_hi & 63u));
-        const f16vec2 d5 = f16vec2(dm.x * float((s_hi >> 8u) & 63u) * 0.0625);
+        const f16vec2 d5 = f16vec2(dm.x * float((s_hi >> 8u) & 63u));
         const f16vec2 m4 = f16vec2(-dm.y * float(m_hi & 63u));
         const f16vec2 m5 = f16vec2(-dm.y * float((m_hi >> 8u) & 63u));
 
@@ -144,12 +143,12 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
 
         const f16vec2 w0_le  = fma(unpackFloat2x16((qs0_u32  & 0x000F000Fu) | 0x64006400u) + c1024, d0, m0);
         const f16vec2 w0_lo  = fma(unpackFloat2x16((q0_8     & 0x000F000Fu) | 0x64006400u) + c1024, d0, m0);
-        const f16vec2 w0_he  = fma(unpackFloat2x16((qs0_u32  & 0x00F000F0u) | 0x64006400u) + c1024, d1, m1);
-        const f16vec2 w0_ho  = fma(unpackFloat2x16((q0_8     & 0x00F000F0u) | 0x64006400u) + c1024, d1, m1);
+        const f16vec2 w0_he  = fma(unpackFloat2x16((qs0_u32  & 0x00F000F0u) | 0x54005400u) + c64,   d1, m1);
+        const f16vec2 w0_ho  = fma(unpackFloat2x16((q0_8     & 0x00F000F0u) | 0x54005400u) + c64,   d1, m1);
         const f16vec2 w64_le = fma(unpackFloat2x16((qs64_u32 & 0x000F000Fu) | 0x64006400u) + c1024, d4, m4);
         const f16vec2 w64_lo = fma(unpackFloat2x16((q64_8    & 0x000F000Fu) | 0x64006400u) + c1024, d4, m4);
-        const f16vec2 w64_he = fma(unpackFloat2x16((qs64_u32 & 0x00F000F0u) | 0x64006400u) + c1024, d5, m5);
-        const f16vec2 w64_ho = fma(unpackFloat2x16((q64_8    & 0x00F000F0u) | 0x64006400u) + c1024, d5, m5);
+        const f16vec2 w64_he = fma(unpackFloat2x16((qs64_u32 & 0x00F000F0u) | 0x54005400u) + c64,   d5, m5);
+        const f16vec2 w64_ho = fma(unpackFloat2x16((q64_8    & 0x00F000F0u) | 0x54005400u) + c64,   d5, m5);
 
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             const f16vec2 acc = fma(w0_le,  b10_e[j],
@@ -171,7 +170,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint tid = gl_LocalInvocationID.x & 31u;
+    const uint tid = gl_SubgroupInvocationID;
 #else
     const uint tid = gl_LocalInvocationID.x;
 #endif
@@ -184,7 +183,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     if (NUM_COLS == 1) {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-        const uint it_size8 = 4u;
+        const uint it_size8 = gl_SubgroupSize >> 3u;
 #else
         const uint it_size8 = gl_WorkGroupSize.x / 8u;
 #endif
@@ -195,7 +194,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     } else {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-        const uint it_size = 2u;
+        const uint it_size = gl_SubgroupSize >> 4u;
 #else
         const uint it_size = gl_WorkGroupSize.x / 16u;
 #endif
@@ -218,8 +217,8 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
 void main() {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u;
-    const uint sg_id = gl_LocalInvocationID.x >> 5u;
+    const uint sg_per_wg = gl_NumSubgroups;
+    const uint sg_id = gl_SubgroupID;
     const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg + sg_id);
 #else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);

@@ -172,6 +172,10 @@ def default_coopmat_icd_candidates() -> list[Path]:
 
 
 def detect_coopmat_icd() -> Path | None:
+    env_icd = os.environ.get("SANDRUNE_COOPMAT_ICD", "").strip()
+    if env_icd:
+        p = Path(env_icd).expanduser()
+        return p if p.is_file() else None
     for cand in default_coopmat_icd_candidates():
         try:
             if cand.is_file():
@@ -280,8 +284,7 @@ def get_vulkan_info() -> VulkanInfo:
             vk.peak_bw_gbs = bw
             break
 
-    hk_env = os.environ.get("HK_ENABLE_COOPMAT", "").lower() in ("1", "true", "yes")
-    if vk.coopmat_live or (hk_env and icd is not None):
+    if vk.coopmat_live:
         vk.coopmat_status = "ACTIVE"
     elif icd is not None:
         vk.coopmat_status = "READY"

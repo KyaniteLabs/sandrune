@@ -184,7 +184,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint tid = gl_LocalInvocationID.x & 31u;
+    const uint tid = gl_SubgroupInvocationID;
 #else
     const uint tid = gl_LocalInvocationID.x;
 #endif
@@ -197,7 +197,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     if (NUM_COLS == 1) {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-        const uint it_size8 = 4u;
+        const uint it_size8 = gl_SubgroupSize >> 3u;
 #else
         const uint it_size8 = gl_WorkGroupSize.x / 8u;
 #endif
@@ -208,7 +208,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     } else {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-        const uint it_size = 2u;
+        const uint it_size = gl_SubgroupSize >> 4u;
 #else
         const uint it_size = gl_WorkGroupSize.x / 16u;
 #endif
@@ -231,8 +231,8 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
 void main() {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u;
-    const uint sg_id = gl_LocalInvocationID.x >> 5u;
+    const uint sg_per_wg = gl_NumSubgroups;
+    const uint sg_id = gl_SubgroupID;
     const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg + sg_id);
 #else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);

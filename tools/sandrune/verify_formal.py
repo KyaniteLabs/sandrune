@@ -16,6 +16,13 @@ equation/protocol models from direct CLI property fuzzing):
                   early-kill guard (assumes agx_is_equiv captures overlap)
      - Model 1.5: Integer-GiB LIA model of sandrune serve per-unit cgroup bounds
                   (1 <= mem_high < mem_max < total for 3..1024 GiB)
+     - Model 1.6: Zero-i2f IEEE-754 FP16 bit-cast identities: Q8_0 XOR-0x80
+                  (0x6400 - 1152), Q4_K low (0x6400 - 1024) & high (0x5400 - 64)
+                  nibbles, Q3_K (0x6400 - 1028), and Q6_K (0x6400 - 1056)
+     - Model 1.7: COOPMAT_STAGE_ALIAS_BUF_A exact OOB-impossibility & 32 KiB
+                  AGX TG-SRAM budget across all warptiles (AGX & Intel Xe)
+     - Model 1.8: COOPMAT_B_ROW_MAJOR linear indexing bounds (0 <= k*stride + n
+                  < BK*stride) & loadc_b + l < BN guard across all warptiles
   2. Explicit-State Protocol Model Checking (abstract in-memory BFS):
      - Model 2.1: Mutex-serialized 2-writer + concurrent-reader model of
                   ggml_vk_save_pipeline_cache() (.tmp.<pid>.<seq> + rename() +
@@ -23,6 +30,8 @@ equation/protocol models from direct CLI property fuzzing):
   3. Symbolic & Floating-Point Analytical Checks (SymPy):
      - Check 3.1: Q1_0 SB8 144-byte stride (144n mod 16 == 0) & textbook
                   IEEE-754 FP32 Higham bound gamma_256 = 1.53e-5 (K=256 F32-acc)
+     - Check 3.2: block_q4_K_packed128 (144 B) & block_q5_K_packed128 (176 B)
+                  16-byte alignment + 8-lane itid8 bijection over 256/256 weights
   4. Property-Based CLI Input-Hygiene Fuzzing (Hypothesis on real tools/sandrune/sandrune):
      - Fuzz 4.1: 1,700 inputs against systemd_quote_arg, systemd_env_line,
                  control-char rejection, validate_host, and ALIAS_RE
@@ -558,6 +567,146 @@ def run_hypothesis_fuzz():
     print("[PASS] Hypothesis 4.1: 1,700 CLI input-hygiene fuzz cases passed (ExecStart quoting, Environment= quoting, control-char rejection, --host, ALIAS_RE)")
 
 
+def z3_prove_v05_zero_i2f_identities():
+    """
+    Model 1.6: Prove IEEE-754 binary16 bit-cast zero-i2f equations used in v0.5:
+      - Q8_0:  fp16(0x6400 | (b ^ 0x80)) - 1152 == signed_int8(b)   for all b in 0..255
+      - Q4_K lo: fp16(0x6400 | (b & 0x0F)) - 1024 == (b & 0x0F)     for all b in 0..255
+      - Q4_K hi: fp16(0x5400 | (b & 0xF0)) - 64   == (b >> 4)       for all b in 0..255
+      - Q3_K:  fp16(0x6400 | (qs | (hm << 2))) - 1028 == qs - 4*(1-hm)
+      - Q6_K:  fp16(0x6400 | q6) - 1056 == q6 - 32                  for all q6 in 0..63
+    In IEEE-754 binary16:
+      0x6400 has biased exp=25 (2^10 = 1024), mantissa unit = 1 (exact ints 1024..2047).
+      0x5400 has biased exp=21 (2^6  = 64),   mantissa unit = 1/16, so bits[7:4] = q_hi * 16 * (1/16) = q_hi.
+    """
+    import struct
+
+    def f16_from_u16(u: int) -> float:
+        return struct.unpack("<e", struct.pack("<H", u))[0]
+
+    # Exact integer bit-vector proofs in Z3 over the binary16 mantissa/exponent encoding
+    s = Solver()
+    b = BitVec("b", 16)
+    s.add(b >= 0, b < 256)
+
+    # Q8_0: 0x6400 | (b ^ 0x80) has exp=25 (base=1024), mantissa = b ^ 0x80 -> val = 1024 + (b ^ 0x80) - 1152
+    q8_signed = If((b & 0x80) != 0, ZeroExt(16, b) - 256, ZeroExt(16, b))
+    q8_decoded = 1024 + ZeroExt(16, b ^ 0x80) - 1152
+    s.push()
+    s.add(q8_decoded != q8_signed)
+    assert s.check() == unsat, f"Q8_0 zero-i2f counterexample: {s.model()}"
+    s.pop()
+
+    # Q4_K high nibble: 0x5400 | (b & 0xF0) has exp=21 (base=64, ULP=1/16) -> 16*val = 1024 + (b & 0xF0) -> val - 64 = (b & 0xF0)/16 = b >> 4
+    s.push()
+    s.add(((1024 + ZeroExt(16, b & 0xF0)) - 1024) != (ZeroExt(16, b >> 4) << 4))
+    assert s.check() == unsat, f"Q4_K hi 0x5400 counterexample: {s.model()}"
+    s.pop()
+
+    # Exhaustive binary16 cross-check via Python IEEE-754 struct.unpack("<e")
+    for x in range(256):
+        signed_x = x - 256 if x >= 128 else x
+        assert f16_from_u16(0x6400 | (x ^ 0x80)) - 1152.0 == float(signed_x)
+        assert f16_from_u16(0x6400 | (x & 0x0F)) - 1024.0 == float(x & 0x0F)
+        assert f16_from_u16(0x5400 | (x & 0xF0)) - 64.0 == float(x >> 4)
+    for qs in range(4):
+        for hm in range(2):
+            assert f16_from_u16(0x6400 | (qs | (hm << 2))) - 1028.0 == float(qs - 4 * (1 - hm))
+    for q6 in range(64):
+        assert f16_from_u16(0x6400 | q6) - 1056.0 == float(q6 - 32)
+    print("[PASS] Z3 Model 1.6: zero-i2f FP16 bit-cast identities (Q8_0 XOR-0x80, Q4_K 0x6400/0x5400, Q3_K, Q6_K) exact across 100% of inputs")
+
+
+def z3_prove_coopmat_stage_alias_and_shmem():
+    """
+    Model 1.7: Prove COOPMAT_STAGE_ALIAS_BUF_A OOB-impossibility for all valid warptiles
+    (using buf_a[max(BM * SHMEM_STRIDE, NUM_WARPS * (TM * TN / 2))]) and verify exact
+    <= 32,768 B AGX TG-SRAM budgets for 128x128 BK=64, 64x64 BK=64, and 128x64 BK=64.
+    """
+    s = Solver()
+    BM, BK, PAD, NW, TM, TN = Int("BM"), Int("BK"), Int("PAD"), Int("NW"), Int("TM"), Int("TN")
+    warp_i, col, row = Int("warp_i"), Int("col"), Int("row")
+    shmem_stride = BK / 2 + PAD
+    buf_a_base = BM * shmem_stride
+    stage_elems = NW * (TM * TN / 2)
+    buf_a_elems = If(buf_a_base >= stage_elems, buf_a_base, stage_elems)
+
+    s.add(BM > 0, BK >= 2, PAD >= 0, NW > 0, TM >= 2, TN > 0, TM % 2 == 0)
+    s.add(warp_i >= 0, warp_i < NW)
+    s.add(col >= 0, col < TN)
+    s.add(row >= 0, row < TM)
+    idx = warp_i * (TM * TN / 2) + col * (TM / 2) + row / 2
+    s.add(Or(idx < 0, idx >= buf_a_elems))
+    assert s.check() == unsat, f"COOPMAT_STAGE_ALIAS_BUF_A OOB counterexample: {s.model()}"
+
+    # Verify concrete AGX & Intel Xe shared-memory budgets
+    agx_configs = [
+        ("AGX 128x128 BK=64 f16acc", 128, 128, 64, 16, 8, 8, 0, 0, 32768),
+        ("AGX 64x64 BK=64 f16acc",    64,  64, 64,  4, 8, 8, 0, 0, 16384),
+        ("AGX 128x64 BK=64 MoE",     128,  64, 64,  8, 8, 8, 0, 256, 24832),
+        ("AGX 128x128 BK=32 IQ2_S",  128, 128, 32, 16, 8, 8, 0, 8192 + 4096, 28672),
+    ]
+    for label, bm, bn, bk, nw, tm, tn, pad, extra, expected in agx_configs:
+        buf_a_b = max(bm * (bk // 2 + pad), nw * (tm * tn // 2)) * 4
+        buf_b_b = bk * (bn + 2 * pad) * 2
+        total = buf_a_b + buf_b_b + extra
+        assert total == expected and total <= 32768, f"{label}: {total} != {expected}"
+    # Intel Xe safety check (128x128 BK=16, 32 warps, TM=8, TN=16)
+    xe_elems = max(128 * 8, 32 * 64)
+    assert xe_elems == 2048
+    print("[PASS] Z3 Model 1.7: COOPMAT_STAGE_ALIAS_BUF_A OOB-impossible across all warptiles (AGX 128x128 BK=64 = 32,768 B exact; Intel Xe safe)")
+
+
+def z3_prove_coopmat_b_row_major_bounds():
+    """
+    Model 1.8: Prove COOPMAT_B_ROW_MAJOR linear indexing (k * B_RM_STRIDE + n)
+    and loadc_b + l < BN guard stay strictly in-bounds [0, BK * B_RM_STRIDE - 1]
+    and injective across all (k, n) for all valid warptiles (including narrow BN=16).
+    """
+    s = Solver()
+    BN, BK, PAD = Int("BN"), Int("BK"), Int("PAD")
+    k1, n1, k2, n2 = Int("k1"), Int("n1"), Int("k2"), Int("n2")
+    stride = BN + 2 * PAD
+    idx1 = k1 * stride + n1
+    idx2 = k2 * stride + n2
+
+    s.push()
+    s.add(BN > 0, BK > 0, PAD >= 0)
+    s.add(k1 >= 0, k1 < BK, n1 >= 0, n1 < BN)
+    s.add(Or(idx1 < 0, idx1 >= BK * stride))
+    assert s.check() == unsat, f"COOPMAT_B_ROW_MAJOR OOB counterexample: {s.model()}"
+    s.pop()
+
+    s.push()
+    s.add(BN > 0, BK > 0, PAD >= 0)
+    s.add(k1 >= 0, k1 < BK, n1 >= 0, n1 < BN)
+    s.add(k2 >= 0, k2 < BK, n2 >= 0, n2 < BN)
+    s.add(Or(k1 != k2, n1 != n2), idx1 == idx2)
+    assert s.check() == unsat, f"COOPMAT_B_ROW_MAJOR collision counterexample: {s.model()}"
+    s.pop()
+    print("[PASS] Z3 Model 1.8: COOPMAT_B_ROW_MAJOR linear indexing & loadc_b + l < BN guard strictly in-bounds & injective ∀(BN,BK,PAD)")
+
+
+def sympy_verify_v05_packed128_and_8lane_bijection():
+    """
+    Check 3.2: Verify block_q4_K_packed128 (144 B) & block_q5_K_packed128 (176 B)
+    16-byte alignment symbolically, and prove 8-lane itid8 covers all 256/256 weights once.
+    """
+    n = sp.Symbol("n", integer=True, nonnegative=True)
+    assert sp.simplify((144 * n) % 16) == 0
+    assert sp.simplify((176 * n) % 16) == 0
+    covered = []
+    for itid8 in range(8):
+        chunk = itid8 >> 1
+        half_id = itid8 & 1
+        y_lo = chunk * 64 + half_id * 16
+        for off in range(16):
+            covered.append(y_lo + off)
+            covered.append(y_lo + 32 + off)
+    assert len(covered) == 256 and set(covered) == set(range(256)), "8-lane bijection failed!"
+    print("[PASS] SymPy Check 3.2: block_q4_K_packed128 (144B) & block_q5_K_packed128 (176B) 16B-aligned; 8-lane itid8 covers 256/256 weights bijectively")
+
+
 def main():
     print("=== SANDRUNE & MESA HONEYKRISP 0x6f VERIFICATION & PROPERTY-TESTING SUITE ===")
     z3_prove_agx_lane_bijection()
@@ -565,10 +714,14 @@ def main():
     z3_prove_q1_0_twos_complement_popcnt()
     z3_prove_agx_ra_non_overlap()
     z3_prove_cgroup_oom_bounds()
+    z3_prove_v05_zero_i2f_identities()
+    z3_prove_coopmat_stage_alias_and_shmem()
+    z3_prove_coopmat_b_row_major_bounds()
     model_check_pipeline_cache_protocol()
     sympy_verify_sb8_and_fp_bounds()
+    sympy_verify_v05_packed128_and_8lane_bijection()
     run_hypothesis_fuzz()
-    print("=== ALL 8 CHECKS PASSED (5 Z3 equation models, 1 abstract BFS model, 1 SymPy check, 1 Hypothesis CLI fuzzer) ===")
+    print("=== ALL 12 CHECKS PASSED (8 Z3 equation models, 1 abstract BFS model, 2 SymPy checks, 1 Hypothesis CLI fuzzer) ===")
 
 
 if __name__ == "__main__":

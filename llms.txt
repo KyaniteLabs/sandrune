@@ -2,7 +2,7 @@
 
 > Apple Silicon Linux local AI inference engine (`KyaniteLabs/sandrune`) built on `llama.cpp` + Mesa Honeykrisp Vulkan 1.4 with live Apple AGX `0x6f` hardware matrix cores (`VK_KHR_cooperative_matrix`), 1-bit `Q1_0` Zero-`pcw` Bit-Plane Popcount, MoE `MUL_MAT_ID` batching, and Zero-Bounce UMA loading.
 
-Sandrune `v0.4` (`3ffd14c6`) supports 192 model architectures across all 30 GGUF data types on Asahi and Omarchy Linux ARM64, verified by `15,268 / 15,268` `test-backend-ops` passes under live `HK_ENABLE_COOPMAT=1` and an 8-check formal verification suite (Z3 SMT, explicit-state BFS model checking, SymPy, and Hypothesis).
+Sandrune `v0.5.0` supports 185 model architectures across all 30 GGUF data types on Asahi and Omarchy Linux ARM64, verified by full all-op `test-backend-ops` sweeps under both stock Mesa 26.3.1 and live `HK_ENABLE_COOPMAT=1` plus a 12-check verification & property-testing suite (8 Z3 SMT equation models, explicit-state BFS model checking, 2 SymPy checks, and 1,700 Hypothesis CLI fuzz cases).
 
 ## Core Documentation
 
@@ -16,7 +16,16 @@ Sandrune `v0.4` (`3ffd14c6`) supports 192 model architectures across all 30 GGUF
 
 ## Source Code & Shaders
 
-- [ggml/src/ggml-vulkan/ggml-vulkan.cpp](ggml/src/ggml-vulkan/ggml-vulkan.cpp): Sandrune GGML Vulkan backend — Honeykrisp `agx_sg_mult=4`, `mul_mat_l=false`, 4-warp `64x16` `s_warptile`, `MMID_BATCH`, `tpe` tile selection, `prefer_f16_b`, `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, and `SANDRUNE_PROF=1`.
+- [ggml/src/ggml-vulkan/ggml-vulkan.cpp](ggml/src/ggml-vulkan/ggml-vulkan.cpp): Sandrune GGML Vulkan backend — 16-warp `128x128 BK=64` dense and 8-warp `128x64 BK=64` MoE AGX `0x6f` coopmat tiles, `RMS_NORM` subgroup reduction, per-quant AGX matvec dispatch (`sg2_nr4`/`sg2_nr6`, `MMID_BATCH`, `tpe` tile selection, `prefer_f16_b`), auto M1–M4 core detection, `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, and `SANDRUNE_PROF=1`.
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp): Cooperative-matrix matmul shader with Row-Major `buf_b_rm` (`COOPMAT_B_ROW_MAJOR`) and safe `COOPMAT_STAGE_ALIAS_BUF_A` shared-memory aliasing (`32.0 KiB` exact at `128x128 BK=64`).
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl](ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl): Prefill dequantization kernels including single-`uvec4` `Q4_K`/`Q5_K` headers, zero-`i2f` FP16 bit-cast dequant (`Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), and `BK=64` support for `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`F8_E4M3`.
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp): 8-lane 128-bit `uvec4` coalesced `Q4_K` decode shader using zero-`i2f` `0x6400`/`0x5400` FP16 bit-casting (`286.96 us`, `115.1 GB/s`) and portable `gl_Subgroup*` math.
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp): 8-lane 128-bit `uvec4` coalesced `Q5_K` decode shader (`block_q5_K_packed128`, `176 B`, `373.89 us`, `108.0 GB/s`).
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp): Zero-`i2f` `Q2_K` decode shader (`sg2_nr4`, `489.70 us`).
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q3_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q3_k.comp): Zero-`i2f` `Q3_K` decode shader (`sg2_nr6`, `514.27 us`).
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp): `pack32` `Q6_K` decode shader (`sg4_nr2`, `510.98 us`).
+- [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp): Standard quant & non-quant matvec shader with zero-`i2f` XOR-`0x80` `Q8_0`, `sh_agx_pair[256]` FP16 pair-LUT for `Q4_0`/`IQ4_NL`/`MXFP4`, and 128-bit `F32` aligned loads.
+- [ggml/src/ggml-vulkan/vulkan-shaders/types.glsl](ggml/src/ggml-vulkan/vulkan-shaders/types.glsl): Packed GGUF block layouts including `block_q4_K_packed128` (`144 B`) and `block_q5_K_packed128` (`176 B`).
 - [ggml/src/ggml-vulkan/ggml-vulkan-common.h](ggml/src/ggml-vulkan/ggml-vulkan-common.h): Shared Vulkan backend helpers, Honeykrisp driver detection, and environment variable parsers.
 - [ggml/src/ggml-vulkan/ggml-vulkan-types.h](ggml/src/ggml-vulkan/ggml-vulkan-types.h): Vulkan device capability flags, pipeline cache state, and matmul tile configuration structs.
 - [ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp](ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp): Default 1-bit `Q1_0` Zero-`pcw` Two's-Complement Bit-Plane Popcount matvec shader using 8-block Superblock SoA (`144 B`).
@@ -31,9 +40,9 @@ Sandrune `v0.4` (`3ffd14c6`) supports 192 model architectures across all 30 GGUF
 
 ## Formal Verification & Benchmarks
 
-- [tools/sandrune/verify_formal.py](tools/sandrune/verify_formal.py): 4-method formal verification suite — 5 Z3 SMT theorems (`0x6f` bijection, `0x6f` 64-bit encoder, `Q1_0` popcount exactness, `agx_ra` non-overlap, cgroup bounds), explicit-state BFS model check on `VkPipelineCache` (`51` states / `104` interleavings), SymPy (`SB8` `144 B` alignment & Higham FP32 bound `1.53e-5`), and `1,200` Hypothesis fuzz cases.
+- [tools/sandrune/verify_formal.py](tools/sandrune/verify_formal.py): 4-method verification suite — 8 Z3 SMT equation models (`0x6f` bijection, `0x6f` 64-bit encoder, `Q1_0` popcount exactness, `agx_ra` non-overlap, cgroup bounds, `v0.5` zero-`i2f` FP16 bit-cast identities, `COOPMAT_STAGE_ALIAS_BUF_A` OOB-impossibility & 32 KiB shmem budgets, `COOPMAT_B_ROW_MAJOR` bounds), explicit-state BFS model check on `VkPipelineCache` (`55` states / `90` interleavings), 2 SymPy checks (`SB8` `144 B`, `block_q4_K`/`q5_K_packed128` 16B alignment & 8-lane bijection, Higham FP32 bound `1.53e-5`), and `1,700` Hypothesis CLI fuzz cases.
 - [tools/llama-bench/llama-bench.cpp](tools/llama-bench/llama-bench.cpp): End-to-end prefill (`pp`) and token generation (`tg`) benchmark harness.
-- [tests/test-backend-ops.cpp](tests/test-backend-ops.cpp): Operator correctness and kernel microbenchmark suite (`15,268 / 15,268` PASS under `HK_ENABLE_COOPMAT=1`).
+- [tests/test-backend-ops.cpp](tests/test-backend-ops.cpp): Operator correctness and kernel microbenchmark suite (full all-op `test-backend-ops` PASS on both stock Mesa and `HK_ENABLE_COOPMAT=1`).
 
 ## Omarchy & CLI Integration
 

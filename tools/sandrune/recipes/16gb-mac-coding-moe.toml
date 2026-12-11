@@ -62,7 +62,7 @@ table_path = "~/models/coding-docs.keng"
 env_path = "KYANITE_ENGRAM_PATH"
 
 [vulkan]
-# Enable Mesa Honeykrisp AGX 0x6f cooperative matrix cores (+48%..+80% prefill)
+# Enable Mesa Honeykrisp AGX 0x6f cooperative matrix cores (1.65x..2.65x prefill)
 coopmat_0x6f = true
 push_descriptors = true
 pipeline_cache_dir = "$XDG_CACHE_HOME/sandrune"

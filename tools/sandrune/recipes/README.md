@@ -27,7 +27,7 @@ Combined with **Mesa Honeykrisp `0x6f` cooperative matrix** (`--coopmat`),
 | Recipe | Model Class | KV Cache | Key Levers | Best For |
 | :--- | :--- | :--- | :--- | :--- |
 | [`16gb-mac-coding-moe.toml`](./16gb-mac-coding-moe.toml) | 15B Sparse MoE (`Q4_K_M`) | `q8_0` | `0x6f` coopmat, `--moe-k` width scaling, `.kloop` `T=2`, optional `.keng` | Daily local coding assistant & tool use |
-| [`16gb-mac-1bit-27b.toml`](./16gb-mac-1bit-27b.toml) | 27B Dense (`Q1_0` 1-bit) | `q8_0` | Zero-`pcw` popcount (`5.22× (B=8 default; 5.75× at B=4)`), `O_DIRECT` Zero-Bounce UMA, `0x6f` prefill | Maximum parameter count on 16 GiB UMA |
+| [`16gb-mac-1bit-27b.toml`](./16gb-mac-1bit-27b.toml) | 27B Dense (`Q1_0` 1-bit) | `q8_0` | Zero-`pcw` popcount (`5.22×` B=8 default; `5.75×` at B=4), `O_DIRECT` Zero-Bounce UMA, stock Mesa 26.3.1 | Maximum parameter count on 16 GiB UMA |
 | [`16gb-mac-longctx-64k.toml`](./16gb-mac-longctx-64k.toml) | 2B–8B Dense (`Q4_K_M`) | `q4_0` | 64k context, Flash Attention, strict cgroups, battery-safe power cap | Unplugged repo / PDF / log analysis |
 
 ## Quick Workflow
