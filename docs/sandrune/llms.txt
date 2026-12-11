@@ -16,7 +16,7 @@
 
 - [Sandrune CLI (`sandrune`)](../../tools/sandrune/sandrune): Python control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` with `--moe-k`/`--loop`/`--loop-passes`/`--engram`/`--coopmat`/`--profile`, and `preload`).
 - [Sandrune Terminal UI (`sandrune-tui`)](../../tools/sandrune/sandrune-tui): Zero-dependency `curses` dashboard inheriting the Omarchy 16-color palette (`--once` headless mode, UMA bar, `macsmc_hwmon` telemetry, systemd unit status, model inventory).
-- [Verification & Property-Testing Suite (`verify_formal.py`)](../../tools/sandrune/verify_formal.py): 14/14 checks PASS (10 `Z3` equation models covering `0x6f`, zero-`i2f`, `COOPMAT_STAGE_ALIAS_BUF_A`, `COOPMAT_B_ROW_MAJOR`, `Q1_0_SB8`/`B4`/`B6`/`B8` zero-bias, `IQ4_XS` `1/128` & DP4A `uvec4` `packed128`, 1 abstract BFS `VkPipelineCache` protocol model, 2 `SymPy` analytical checks, 1 `Hypothesis` 2,500-case CLI input-hygiene fuzzer).
+- [Verification & Property-Testing Suite (`verify_formal.py`)](../../tools/sandrune/verify_formal.py): 14/14 checks PASS (10 `Z3` equation models covering `0x6f`, zero-`i2f`, `COOPMAT_STAGE_ALIAS_BUF_A`, `COOPMAT_B_ROW_MAJOR`, `Q1_0_SB8`/`B4`/`B6`/`B8` zero-bias, `IQ4_XS` `1/16` (safe to `|b|=2,063`, exact at `2^-19`) & DP4A `uvec4` `packed128`, 1 abstract BFS `VkPipelineCache` protocol model, 2 `SymPy` analytical checks, 1 `Hypothesis` 2,500-case CLI input-hygiene fuzzer).
 
 ## Omarchy Desktop & Packaging
 

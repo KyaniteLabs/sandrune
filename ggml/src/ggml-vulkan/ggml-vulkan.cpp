@@ -2244,23 +2244,18 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
     }
 }
 
-static bool ggml_vk_q1_0_is_sb8_eligible(const ggml_tensor * tensor) {
+static bool ggml_vk_q1_0_shape_sb8_eligible(const vk_device & dev, const ggml_tensor * tensor) {
     static const bool disable_sb8 =
         (getenv("GGML_VK_DISABLE_Q1_0_SB8") != nullptr && atoi(getenv("GGML_VK_DISABLE_Q1_0_SB8")) != 0) ||
         ggml_vk_q1_0_popcnt_disabled();
-    if (disable_sb8 || !tensor) {
+    if (disable_sb8 || !tensor || !dev) {
         return false;
     }
     const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
     if (base->type != GGML_TYPE_Q1_0) {
         return false;
     }
-    if (!base->buffer || !ggml_backend_buffer_is_vk(base->buffer) || !base->buffer->context) {
-        return false;
-    }
-    const auto * buf_ctx = static_cast<const ggml_backend_vk_buffer_context *>(base->buffer->context);
-    auto dev = buf_ctx->device.lock();
-    if (!dev || dev->coopmat2 || !dev->fp16 || dev->pipeline_quantize_q1_0_planes == nullptr) {
+    if (dev->coopmat2 || !dev->fp16 || dev->pipeline_quantize_q1_0_planes == nullptr) {
         return false;
     }
     if (base->ne[2] != 1 || base->ne[3] != 1) {
@@ -2273,6 +2268,19 @@ static bool ggml_vk_q1_0_is_sb8_eligible(const ggml_tensor * tensor) {
         return false;
     }
     return true;
+}
+
+static bool ggml_vk_q1_0_is_sb8_eligible(const ggml_tensor * tensor) {
+    if (!tensor) {
+        return false;
+    }
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    if (base->type != GGML_TYPE_Q1_0 || !base->buffer || !ggml_backend_buffer_is_vk(base->buffer) || !base->buffer->context) {
+        return false;
+    }
+    const auto * buf_ctx = static_cast<const ggml_backend_vk_buffer_context *>(base->buffer->context);
+    auto dev = buf_ctx->device.lock();
+    return ggml_vk_q1_0_shape_sb8_eligible(dev, tensor);
 }
 
 static void ggml_vk_q1_0_mark_sb8(const ggml_tensor * tensor, bool is_sb8) {
@@ -2321,6 +2329,27 @@ static bool ggml_vk_q1_0_is_sb8(const ggml_tensor * tensor) {
     std::lock_guard<std::mutex> lock(buf_ctx->q1_0_sb8_mutex);
     auto it = buf_ctx->q1_0_sb8_ranges.find(start);
     return it != buf_ctx->q1_0_sb8_ranges.end() && it->second == end;
+}
+
+static bool ggml_vk_q1_0_sb8_can_use_matvec(
+        const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (ggml_vk_q1_0_popcnt_disabled()) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) ||
+        (src0->view_offs % 144) != 0 || (src0->ne[0] % 1024) != 0 ||
+        (src1->ne[0] % 128) != 0 ||
+        dst->ne[1] < 1 || dst->ne[1] > (int64_t)mul_mat_vec_max_cols) {
+        return false;
+    }
+    const uint64_t y_ne = (uint64_t)src1->ne[0] * (uint64_t)src1->ne[1] * (uint64_t)src1->ne[2] * (uint64_t)src1->ne[3];
+    const uint64_t y_sz = (y_ne / 128u) * 144u;
+    return ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange &&
+           y_ne <= std::numeric_limits<uint32_t>::max() &&
+           y_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
+           ctx->device->pipeline_quantize_q1_0_planes != nullptr &&
+           ctx->device->pipeline_mul_mat_vec_q1_0_pc[1][dst->ne[1] - 1] != nullptr;
 }
 
 static void ggml_vk_q1_0_pack_sb8(uint8_t * dst, const uint8_t * src, size_t n_sb) {
@@ -8109,6 +8138,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     if (!disable_q1_0_mm_pc &&
         !q1_0_prefer_cm &&
         src0->type == GGML_TYPE_Q1_0 &&
+        (!q1_0_sb8_src0 || (src0->view_offs % 144) == 0) &&
         src1->type == GGML_TYPE_F32 &&
         dst->type == GGML_TYPE_F32 &&
         ggml_is_contiguous(src0) &&
@@ -9388,21 +9418,12 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
                       if (env_min_n > 0) return env_min_n;
                       return ggml_vk_is_honeykrisp(ctx->device->driver_id) ? 9 : 7;
                   }()))) &&
-               (!ggml_vk_q1_0_is_sb8(src0) ||
-                (!ggml_vk_q1_0_popcnt_disabled() &&
-                 src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-                 ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
-                 (src0->view_offs % 144) == 0 && (src0->ne[0] % 1024) == 0 &&
-                 (src1->ne[0] % 128) == 0 &&
-                 ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange &&
-                 ((uint64_t)src1->ne[0] * (uint64_t)src1->ne[1] * (uint64_t)src1->ne[2] * (uint64_t)src1->ne[3]) <= std::numeric_limits<uint32_t>::max() &&
-                 (((uint64_t)src1->ne[0] * (uint64_t)src1->ne[1] * (uint64_t)src1->ne[2] * (uint64_t)src1->ne[3] / 128u) * 144u) <= ctx->device->properties.limits.maxStorageBufferRange &&
-                 ctx->device->pipeline_quantize_q1_0_planes != nullptr &&
-                 ctx->device->pipeline_mul_mat_vec_q1_0_pc[1][dst->ne[1] - 1] != nullptr)) &&
+               (!ggml_vk_q1_0_is_sb8(src0) || ggml_vk_q1_0_sb8_can_use_matvec(ctx, src0, src1, dst)) &&
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
         folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[2]);
     } else {
+        GGML_ASSERT(ctx->num_additional_fused_ops == 0);
         ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
     }
 
@@ -9492,6 +9513,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                               ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
     const bool q1_0_sb8_id = ggml_vk_q1_0_is_sb8(src0);
+    GGML_ASSERT(!q1_0_sb8_id || (src0->view_offs % 144) == 0);
     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
                                         ggml_prec_get_acc(dst), true, can_quantize_y, prefer_f16_b, q1_0_sb8_id);
 
@@ -10112,7 +10134,7 @@ static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tens
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * ids = dst->src[2];
     const bool type_ok = (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
-    if (!type_ok) return false;
+    if (!type_ok || ggml_vk_q1_0_is_sb8(src0)) return false;
     if (ids->ne[1] <= 8) return true;
     const bool disable_agx = ggml_vk_agx_tuning_disabled();
     if (disable_agx) return false;
@@ -13629,9 +13651,12 @@ void ggml_vk_cpy(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_t
 
     vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, dst, ne);
     if (dst->type == GGML_TYPE_Q1_0) {
+        const bool dst_full = !dst->view_src || (dst->view_offs == 0 && ggml_nbytes(dst) == ggml_nbytes(dst->view_src));
         const bool preserve_sb8 = src0->type == GGML_TYPE_Q1_0 && ggml_vk_q1_0_is_sb8(src0) &&
-                                  ggml_vk_q1_0_is_sb8_eligible(dst) && ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+                                  ggml_vk_q1_0_is_sb8_eligible(dst) && dst_full &&
+                                  ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
                                   (src0->view_offs % 144) == 0 && (dst->view_offs % 144) == 0;
+        GGML_ASSERT(!ggml_vk_q1_0_is_sb8(src0) || preserve_sb8);
         ggml_vk_q1_0_mark_sb8(dst, preserve_sb8);
     } else {
         ggml_vk_q1_0_mark_sb8(dst, false);
@@ -16025,12 +16050,20 @@ enum ggml_status ggml_backend_vk_buffer_init_tensor(ggml_backend_buffer_t buffer
     return GGML_STATUS_SUCCESS;
 }
 
+static void ggml_vk_q1_0_write_sb8(vk_buffer & buf, size_t tensor_base_off, size_t offset, const void * data, size_t size);
+
 void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     VK_LOG_DEBUG("ggml_backend_vk_buffer_memset_tensor(" << buffer << ", " << tensor << ", " << value << ", " << offset << ", " << size << ")");
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)buffer->context;
     vk_buffer buf = buf_ctx->dev_buffer;
 
     if (size == 0) {
+        return;
+    }
+
+    if (ggml_vk_q1_0_is_sb8(tensor) && (((tensor->view_offs + offset) % 144) != 0 || (size % 144) != 0)) {
+        std::vector<uint8_t> fill(size, value);
+        ggml_vk_q1_0_write_sb8(buf, vk_tensor_offset(tensor), tensor->view_offs + offset, fill.data(), size);
         return;
     }
 
@@ -16171,7 +16204,8 @@ bool ggml_backend_vk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_
 
     if (ggml_backend_buffer_is_vk(src->buffer)) {
         const bool src_sb8 = ggml_vk_q1_0_is_sb8(src);
-        const bool dst_sb8_ok = ggml_vk_q1_0_is_sb8_eligible(dst) && src->view_offs == 0 && dst->view_offs == 0;
+        const bool dst_full = !dst->view_src || (dst->view_offs == 0 && ggml_nbytes(dst) == ggml_nbytes(dst->view_src));
+        const bool dst_sb8_ok = ggml_vk_q1_0_is_sb8_eligible(dst) && dst_full && src->view_offs == 0 && dst->view_offs == 0;
         if (src_sb8 && !dst_sb8_ok) {
             return false;
         }
@@ -16251,8 +16285,9 @@ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggm
         if (!ggml_backend_buffer_is_vk(srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer)) {
             return false;
         }
+        const bool dst_full = !dsts[i]->view_src || (dsts[i]->view_offs == 0 && ggml_nbytes(dsts[i]) == ggml_nbytes(dsts[i]->view_src));
         if (ggml_vk_q1_0_is_sb8(srcs[i]) &&
-            !(ggml_vk_q1_0_is_sb8_eligible(dsts[i]) && srcs[i]->view_offs == 0 && dsts[i]->view_offs == 0)) {
+            !(ggml_vk_q1_0_is_sb8_eligible(dsts[i]) && dst_full && srcs[i]->view_offs == 0 && dsts[i]->view_offs == 0)) {
             return false;
         }
     }
@@ -16947,6 +16982,9 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         const ggml_tensor *mul = cgraph->nodes[node_idx];
         const ggml_tensor *add = cgraph->nodes[node_idx + 1];
 
+        if (ggml_vk_q1_0_is_sb8(mul->src[0]) && !ggml_vk_q1_0_sb8_can_use_matvec(ctx, mul->src[0], mul->src[1], mul)) {
+            return false;
+        }
         if (!mm_add_ok(mul, add)) {
             return false;
         }
@@ -19006,6 +19044,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                         return false;
                     }
                 }
+                if ((ggml_vk_q1_0_is_sb8(op->src[0]) || ggml_vk_q1_0_shape_sb8_eligible(device, op->src[0])) &&
+                    (op->src[0]->view_offs % 144) != 0) {
+                    return false;
+                }
                 if (op->op == GGML_OP_MUL_MAT_ID) {
                     if (!ggml_vk_use_mul_mat_vec_id(device, op)) {
                         const ggml_tensor * ids = op->src[2];
@@ -19161,6 +19203,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_GET_ROWS:
             {
+                if ((ggml_vk_q1_0_is_sb8(op->src[0]) || ggml_vk_q1_0_shape_sb8_eligible(device, op->src[0])) &&
+                    (op->src[0]->view_offs % 144) != 0) {
+                    return false;
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
@@ -19248,6 +19294,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 }
                 if (src1_type == GGML_TYPE_F32) {
+                    if (src0_type == GGML_TYPE_Q1_0 &&
+                        (ggml_vk_q1_0_is_sb8(op->src[0]) || ggml_vk_q1_0_shape_sb8_eligible(device, op->src[0])) &&
+                        (op->src[0]->view_offs % 144) != 0) {
+                        return false;
+                    }
                     switch (src0_type) {
                     case GGML_TYPE_F16:
                     case GGML_TYPE_BF16:
@@ -19283,6 +19334,14 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (src0_type == src1_type &&
                     (!ggml_is_quantized(src0_type) || (ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op))) &&
                     (ggml_type_size(src0_type) % 2) == 0) {
+                    if (src0_type == GGML_TYPE_Q1_0 &&
+                        (ggml_vk_q1_0_is_sb8(op->src[0]) || ggml_vk_q1_0_shape_sb8_eligible(device, op->src[0]))) {
+                        const bool dst_full = !op->view_src || (op->view_offs == 0 && ggml_nbytes(op) == ggml_nbytes(op->view_src));
+                        if (!ggml_vk_q1_0_shape_sb8_eligible(device, op) || !dst_full ||
+                            (op->src[0]->view_offs % 144) != 0 || (op->view_offs % 144) != 0) {
+                            return false;
+                        }
+                    }
                     return true;
                 }
                 return false;
