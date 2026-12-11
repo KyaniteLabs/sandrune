@@ -99,7 +99,7 @@ void main() {
     const uint r_base = tx * 4u;
     const uint c_base = ty * TN;
 
-    float acc[4][4];
+    float acc[4][TN];
     [[unroll]] for (uint r = 0u; r < 4u; ++r) {
         [[unroll]] for (uint c = 0u; c < TN; ++c) {
             acc[r][c] = 0.0;
@@ -153,59 +153,37 @@ void main() {
 
         barrier();
 
-        const uvec4 w0 = sh_w[r_base + 0u];
-        const uvec4 w1 = sh_w[r_base + 1u];
-        const uvec4 w2 = sh_w[r_base + 2u];
-        const uvec4 w3 = sh_w[r_base + 3u];
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const uvec4 w = sh_w[r_base + r];
+            const float d = sh_d[r_base + r];
 
-        const float d0 = sh_d[r_base + 0u];
-        const float d1 = sh_d[r_base + 1u];
-        const float d2 = sh_d[r_base + 2u];
-        const float d3 = sh_d[r_base + 3u];
+            [[unroll]] for (uint c = 0u; c < TN; ++c) {
+                const uint col_idx = c_base + c;
+                int t = 0;
 
-        [[unroll]] for (uint c = 0u; c < TN; ++c) {
-            const uint col_idx = c_base + c;
-            int t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+                {
+                    const uvec4 p47 = sh_p[col_idx][1u];
+                    const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][0u] : uvec4(0u);
+                    t += dot_word(w.x, p03, p47);
+                }
+                {
+                    const uvec4 p47 = sh_p[col_idx][3u];
+                    const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][2u] : uvec4(0u);
+                    t += dot_word(w.y, p03, p47);
+                }
+                {
+                    const uvec4 p47 = sh_p[col_idx][5u];
+                    const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][4u] : uvec4(0u);
+                    t += dot_word(w.z, p03, p47);
+                }
+                {
+                    const uvec4 p47 = sh_p[col_idx][7u];
+                    const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][6u] : uvec4(0u);
+                    t += dot_word(w.w, p03, p47);
+                }
 
-            {
-                const uvec4 p47 = sh_p[col_idx][1u];
-                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][0u] : uvec4(0u);
-                t0 += dot_word(w0.x, p03, p47);
-                t1 += dot_word(w1.x, p03, p47);
-                t2 += dot_word(w2.x, p03, p47);
-                t3 += dot_word(w3.x, p03, p47);
+                acc[r][c] = fma(d, fma(sh_sy2[col_idx], float(t), -sh_sy_sq[col_idx]), acc[r][c]);
             }
-            {
-                const uvec4 p47 = sh_p[col_idx][3u];
-                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][2u] : uvec4(0u);
-                t0 += dot_word(w0.y, p03, p47);
-                t1 += dot_word(w1.y, p03, p47);
-                t2 += dot_word(w2.y, p03, p47);
-                t3 += dot_word(w3.y, p03, p47);
-            }
-            {
-                const uvec4 p47 = sh_p[col_idx][5u];
-                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][4u] : uvec4(0u);
-                t0 += dot_word(w0.z, p03, p47);
-                t1 += dot_word(w1.z, p03, p47);
-                t2 += dot_word(w2.z, p03, p47);
-                t3 += dot_word(w3.z, p03, p47);
-            }
-            {
-                const uvec4 p47 = sh_p[col_idx][7u];
-                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][6u] : uvec4(0u);
-                t0 += dot_word(w0.w, p03, p47);
-                t1 += dot_word(w1.w, p03, p47);
-                t2 += dot_word(w2.w, p03, p47);
-                t3 += dot_word(w3.w, p03, p47);
-            }
-
-            const float sy2   = sh_sy2[col_idx];
-            const float sy_sq = sh_sy_sq[col_idx];
-            acc[0][c] = fma(d0, fma(sy2, float(t0), -sy_sq), acc[0][c]);
-            acc[1][c] = fma(d1, fma(sy2, float(t1), -sy_sq), acc[1][c]);
-            acc[2][c] = fma(d2, fma(sy2, float(t2), -sy_sq), acc[2][c]);
-            acc[3][c] = fma(d3, fma(sy2, float(t3), -sy_sq), acc[3][c]);
         }
 
         barrier();

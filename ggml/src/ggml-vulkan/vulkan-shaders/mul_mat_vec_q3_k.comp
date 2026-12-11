@@ -26,42 +26,30 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im4,
         b112[j] = f16vec2(data_b_v2[base_b + 56u]);
     }
 
-    // Hoist DRAM loads across num_rows (zero shmem, zero barrier!)
-    uint s01s[NUM_ROWS], s23s[NUM_ROWS], s45s[NUM_ROWS];
-    uint hmks[NUM_ROWS], qss[NUM_ROWS];
-    FLOAT_TYPE ds[NUM_ROWS];
     uint ib = a_offset + first_row * num_blocks_per_row + i;
     const uint q_idx = q_offset >> 1u;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        s01s[n] = pack32(u16vec2(data_a_packed16[ib].scales[0], data_a_packed16[ib].scales[1]));
-        s23s[n] = pack32(u16vec2(data_a_packed16[ib].scales[2], data_a_packed16[ib].scales[3]));
-        s45s[n] = pack32(u16vec2(data_a_packed16[ib].scales[4], data_a_packed16[ib].scales[5]));
-        hmks[n] = ~(uint32_t(data_a_packed16[ib].hmask[v_in]) | (uint32_t(data_a_packed16[ib].hmask[v_in + 8u]) << 16u));
-        qss[n]  = uint32_t(data_a_packed16[ib].qs[q_idx]) | (uint32_t(data_a_packed16[ib].qs[q_idx + 8u]) << 16u);
-        ds[n]   = FLOAT_TYPE(data_a[ib].d);
+        const uint s01 = pack32(u16vec2(data_a_packed16[ib].scales[0], data_a_packed16[ib].scales[1]));
+        const uint s23 = pack32(u16vec2(data_a_packed16[ib].scales[2], data_a_packed16[ib].scales[3]));
+        const uint s45 = pack32(u16vec2(data_a_packed16[ib].scales[4], data_a_packed16[ib].scales[5]));
+        const uint hmk = ~(uint32_t(data_a_packed16[ib].hmask[v_in]) | (uint32_t(data_a_packed16[ib].hmask[v_in + 8u]) << 16u));
+        const uint qs_u32 = uint32_t(data_a_packed16[ib].qs[q_idx]) | (uint32_t(data_a_packed16[ib].qs[q_idx + 8u]) << 16u);
+        const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib].d);
         ib += num_blocks_per_row;
-    }
 
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const uint s01 = s01s[n];
-        const uint s23 = s23s[n];
-        const uint s45 = s45s[n];
         const f16vec4 sc0 = f16vec4(unpack8(((s01 >> v_im4) & 0x0F0F0F0Fu) | (((s45 >> v_im4) & 0x03030303u) << 4u))) - f16vec4(32.0);
         const f16vec4 sc1 = f16vec4(unpack8(((s23 >> v_im4) & 0x0F0F0F0Fu) | (((s45 >> (v_im4 + 2u)) & 0x03030303u) << 4u))) - f16vec4(32.0);
 
-        const uint hmk = hmks[n];
         const f16vec4 hmk_0 = f16vec4(unpack8(((hmk & hm_m[0]) >> (     v_im4)) << 2u));
         const f16vec4 hmk_1 = f16vec4(unpack8(((hmk & hm_m[1]) >> (1u + v_im4)) << 2u));
         const f16vec4 hmk_2 = f16vec4(unpack8(((hmk & hm_m[2]) >> (2u + v_im4)) << 2u));
         const f16vec4 hmk_3 = f16vec4(unpack8(((hmk & hm_m[3]) >> (3u + v_im4)) << 2u));
 
-        const uint qs_u32 = qss[n];
         const f16vec4 q0 = f16vec4(unpack8(qs_u32 & 0x03030303u)) - hmk_0;
         const f16vec4 q2 = f16vec4(unpack8((qs_u32 >> 2u) & 0x03030303u)) - hmk_1;
         const f16vec4 q4 = f16vec4(unpack8((qs_u32 >> 4u) & 0x03030303u)) - hmk_2;
         const f16vec4 q6 = f16vec4(unpack8((qs_u32 >> 6u) & 0x03030303u)) - hmk_3;
 
-        const FLOAT_TYPE d = ds[n];
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             const f16vec2 sum =
                 fma(b0[j],   sc0.x * q0.xy,

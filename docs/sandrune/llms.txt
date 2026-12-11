@@ -34,4 +34,4 @@
 
 ## Optional: Runtime Source Repository
 
-- [Sandrune Vulkan Backend (`the Sandrune repo root`)](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp): Forked `llama.cpp` / `ggml-vulkan` engine (`branch v0.4.0`, `HEAD = 3ffd14c6`) containing Honeykrisp `agx_sg_mult = 4`, `Q1_0` popcount/SB8, `MMID_BATCH` + `prefer_f16_b`, `SANDRUNE_PROF=1`, and atomic self-healing `vk_pipeline_cache_*.bin`.
+- [Sandrune Vulkan Backend (`ggml-vulkan.cpp`)](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp): Forked `llama.cpp` / `ggml-vulkan` engine (`v0.5.0`) containing Honeykrisp `agx_sg_mult = 4`, auto GPU core detection, 16-warp `128×128` `0x6f` `l_warptile`, unhoisted `nr=2` K-quant decode, `Q1_0` popcount/SB8, `MMID_BATCH` + `prefer_f16_b`, `SANDRUNE_PROF=1`, and atomic self-healing `vk_pipeline_cache_*.bin`.

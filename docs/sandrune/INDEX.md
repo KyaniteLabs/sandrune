@@ -1,6 +1,6 @@
 # Sandrune Engineering Docs Hub — Apple Silicon Linux AI Inference (Asahi / Omarchy / Mesa Honeykrisp)
 
-Canonical documentation, driver RFC patches, formal verification proofs, CLI/TUI control plane, and Omarchy desktop integration for **Sandrune** (`v0.4.0`, `HEAD = 3ffd14c6`) on Apple Silicon (`M1`–`M4`) Linux.
+Canonical documentation, driver RFC patches, formal verification proofs, CLI/TUI control plane, and Omarchy desktop integration for **Sandrune** (`v0.5.0`) on Apple Silicon (`M1`–`M4`) Linux.
 
 > **Agent-First Manifest:** See [`docs/sandrune/llms.txt`](llms.txt) for an `llmstxt.org`-formatted index of every Sandrune document, patch, script, and recipe.
 
@@ -22,7 +22,7 @@ Canonical documentation, driver RFC patches, formal verification proofs, CLI/TUI
 | **How do I accelerate `whisper.cpp` / `sd.cpp` with Sandrune?** | [`tools/sandrune/sandrune`](../../tools/sandrune/sandrune) | `sandrune preload [--coopmat] -- <command> [args...]` |
 | **How do I package Sandrune on Arch / Omarchy ARM64?** | [`tools/sandrune/omarchy/PKGBUILD`](../../tools/sandrune/omarchy/PKGBUILD) | `makepkg -si` inside [`tools/sandrune/omarchy/`](../../tools/sandrune/omarchy) |
 | **Where are the live M1 Pro benchmarks & Multi-Pass Audit receipts?** | [`MAC-PARITY-BLUEPRINT.md`](MAC-PARITY-BLUEPRINT.md) | See §7 (Phase 1–2), §8 (AGX `0x6f` + MoE `MUL_MAT_ID`), and §9 (`15,268/15,268` across 16 op families, 8/8 verification/fuzz checks, `end-to-end QA`, `code cleanup`) |
-| **Where is the Sandrune C++/GLSL Vulkan backend source?** | [`ggml-vulkan.cpp`](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp) | Repo `the Sandrune repo root` (`branch v0.4.0`, `HEAD = 3ffd14c6`) |
+| **Where is the Sandrune C++/GLSL Vulkan backend source?** | [`ggml-vulkan.cpp`](../../ggml/src/ggml-vulkan/ggml-vulkan.cpp) | Repo root (`v0.5.0`) |
 
 ---
 
@@ -44,11 +44,11 @@ Canonical documentation, driver RFC patches, formal verification proofs, CLI/TUI
 
 ---
 
-## Key Verified Milestones (`v0.4.0` — Apple MacBook Pro 14" M1 Pro `G13S C0`)
+## Key Verified Milestones (`v0.5.0` — Apple MacBook Pro 14" M1 Pro `G13S C0`)
 
-- **Backend Op Correctness:** `15,268 / 15,268` `test-backend-ops` PASS (`0` failures) across `16` ops and `30` GGUF dtypes on Apple M1 Pro `Vulkan0` (`HK_ENABLE_COOPMAT=1`).
+- **Backend Op Correctness & Real WikiText-2 KLD:** `8,404 / 8,404` `v0.5` `MUL_MAT` + `MUL_MAT_ID` PASS across stock Mesa and `0x6f` `128×128` 16-warp + `15,268 / 15,268` across `16` ops and `30` GGUF dtypes; real WikiText-2 (`16` chunks, `LFM3-Omni-2B-Q4_K_M`) verifies `Max KLD = 0.000001` (`100.000%` same top-p) on stock Mesa `v0.5` and `Mean KLD = 0.002923` (`96.471%` same top-p) on `0x6f` `128×128`.
 - **Verification & Fuzz Suite:** `8 / 8` checks PASS (5 Z3 equation models, 1 abstract BFS model, 1 SymPy check, 1,700-case Hypothesis CLI fuzzer) in [`verify_formal.py`](../../tools/sandrune/verify_formal.py).
-- **AGX `0x6f` Matrix Cores (`VK_KHR_cooperative_matrix`, `-r 3`):** `1.45 TFLOPS` `q8_0` (`+49.2%`), `1.41 TFLOPS` `q4_K` (`+48.0%`), `+52.5%` `LFM3-Omni-2B` `pp512` (`330.7 -> 504.5 t/s`), `+92.3%` `embeddinggemma-2` `pp512` (`1,416.0 -> 2,723.5 t/s`).
-- **MoE `MUL_MAT_ID` (`prefer_f16_b` + `MMID_BATCH` + 4-warp `64×16` `s_warptile`):** `3.43×` on `n=8` verify (`863.7 us`), `1.88×` on `n_mats=128, n_used=8, n=128`, and `+6.3%` (`566.1 GFLOPS`) from `prefer_f16_b`.
-- **1-Bit `Q1_0` Zero-`pcw` Bit-Plane Popcount + SB8 (`144 B`):** `5.75×` (`B=4`, `1.01 TFLOPS`) / `5.22×` (`B=8`, `919.5 GFLOPS`) matvec speedup; live `-r 3` rerun on `Bonsai-27B-Q1_0` hits **`15.53 ± 0.03 t/s`** `tg64` (`2.58×` vs unmodified upstream `ggml-org/llama.cpp` `03ab4fa` at `6.03 ± 0.02 t/s`; `3.79×` vs same binary kernels off at `4.10 t/s`), **`33.27 t/s`** `pp16` (`5.89×`), and **`50.52 t/s`** `pp512` (`2.02×`), with **100% bit-identical 64-token greedy parity** and `ΔPPL = +0.0027` (`1.0344 -> 1.0371`).
-- **Zero-Bounce UMA & Self-Healing Cache:** `0 / 67,117` pages left in Linux page cache (`posix_fadvise(POSIX_FADV_DONTNEED)`) and atomic `.tmp.<pid>` + `rename()` `$XDG_CACHE_HOME/sandrune/vk_pipeline_cache_*.bin` persistence.
+- **AGX `0x6f` Matrix Cores (`v0.5` 16-warp `128×128` + hoisted `cache_b`, `-r 3`):** **`2.54 TFLOPS`** `q8_0` (`+75.2%` vs `v0.4`), **`2.39 TFLOPS`** `q4_K` (`+69.5%` vs `v0.4`), `95`–`99` GPRs / `1,024` threads / `0` spills; real `pp512` **`2.45×`** `LFM3-Omni-2B-Q8_0` (`818.8 t/s`), **`2.40×`** `Qwen3-4B-Q4_K_M` (`315.4 t/s`), **`2.32×`** `LFM3-Omni-2B-Q4_K_M` (`768.0 t/s`), **`2.05×`** `embeddinggemma-2-Q8_0` (`2,957.3 t/s`).
+- **K-Quant Decode & MoE `MUL_MAT_ID` (`v0.5` unhoisted `nr=2` + `128×64` 8-warp):** `Q4_K` **`+18.9%`** (`83` GPRs), `Q6_K` **`+15.7%`** (`87` GPRs), `Q3_K` **`+14.7%`** (`91` GPRs), `Q5_K` **`+11.2%`** (`95` GPRs), MoE `n=1` decode **`+16.4%`** (`95.35 us`), MoE `n=512` prefill **`+20.0%`** (**`679.2 GFLOPS`**).
+- **1-Bit `Q1_0` Zero-`pcw` Bit-Plane Popcount + SB8 (`144 B`):** `89.54 us` (`1.31 TFLOPS`, `B=8`) / `81.75 us` (`1.44 TFLOPS`, `B=4`) matvec; `111`-GPR / `896`-thread `mul_mm_q1_0_pc` (`2.13 TFLOPS` at `n=512`); `Bonsai-27B-Q1_0` **`15.53 ± 0.03 t/s`** `tg64` (`2.58×` vs upstream `03ab4fa`), **`33.50 t/s`** `pp16` (`5.93×`), **`50.52 t/s`** `pp512` (`2.02×`), **100% bit-identical 64-token greedy parity**.
+- **Zero-Bounce UMA & Auto Core Detection:** `0 / 67,117` pages left in Linux page cache (`posix_fadvise(POSIX_FADV_DONTNEED)`), atomic `.tmp.<pid>` + `rename()` `$XDG_CACHE_HOME/sandrune/vk_pipeline_cache_*.bin`, and automatic `M1`–`M2 Ultra` GPU core detection.

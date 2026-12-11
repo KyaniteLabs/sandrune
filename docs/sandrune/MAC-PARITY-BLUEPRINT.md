@@ -261,12 +261,55 @@ Executed via `uv run --with z3-solver --with hypothesis --with sympy python3 too
 
 ---
 
-## 10. Roadmap — Sandrune `v0.5`: Closing & Beating the macOS Metal Gap
+## 10. Live Hardware Receipts — Sandrune `v0.5.0` (2026-12-10)
 
-- **Brand lock:** `Sandrune` / `sandrune` (clean spelling, no l33t; official `A1` SoC matrix-core icon at `assets/icon.png`).
-- **v0.5 Primary Objective:** Close the remaining performance gap vs macOS Metal — and beat it wherever Linux's open driver & UMA stack gives an advantage — verified with paired, same-machine `llama-bench` receipts:
-  1. **Dense Decode Bandwidth (`66.3% -> 75%–85%` DRAM bus, `126–143 GB/s` on M1 Pro):** Vectorized 128-bit (`uvec4`) matvec loads, AGX-tuned unrolling & subgroup reductions for `Q4_K`, `Q6_K`, `Q8_0`, and `IQ4_XS` (`SANDRUNE_PROF=1` + `VK_KHR_pipeline_executable_properties` zero-spill gated).
-  2. **AGX `0x6f` Prefill Throughput (`1.45 -> 2.0+ TFLOPS`):** Double-buffered TG-SRAM staging, native `8x8x8` vs tiled `16x16x16` coopmat tile sweep, and register-pressure-aware `k`-unrolling in `ggml-vulkan` + Mesa `hk_nir_lower_cooperative_matrix.c`.
-  3. **Long-Context FlashAttention (`16k–64k`):** Profile & tune AGX `32 KiB` TG-SRAM `FLASH_ATTN_EXT` tile sizes (`Bc`/`Br`) and split-K thresholds for `q8_0`/`q4_0` KV caches.
-  4. **Same-Machine macOS Metal vs Sandrune Benchmark Receipt:** Paired `llama-bench` shootout on identical M1 Pro hardware so every Metal parity/win claim carries direct empirical evidence.
-  5. **Khronos Vulkan CTS (`dEQP-VK.compute.cooperative_matrix.*`):** Full conformance pass + `F32*F32+F32` hardware validation ahead of upstream Mesa submission.
+All measurements below were captured contention-free (`SLOT_BUSY=False` start & end) on **Apple MacBook Pro 14" M1 Pro (`G13S C0`, `15.3 GiB` UMA, Asahi / Omarchy Linux `7.2.12`, stock `Mesa 26.3.1` vs separate-prefix `Mesa 27.0-dev` `HK_ENABLE_COOPMAT=1`)**:
+
+### 10.1 AGX `0x6f` 16-Warp `128x128` Prefill & Hoisted `coopMatLoad(cache_b)` (`mul_mm.comp` + `ggml-vulkan.cpp`)
+- **Kernel changes:**
+  1. Hoisted `coopMatLoad(cache_b)` out of the `cm_row` loop into `cache_b_col[cms_per_col]` in `mul_mm.comp` (`2x` to `4x` fewer TG-SRAM loads per `K`-step, `0` extra GPRs).
+  2. Enabled **16-warp (`512`-thread) `128x128` (`WM=32, WN=32, BK=32`, `24 KiB <= 32 KiB` TG-SRAM)** `l_warptile` / `l_warptile_mmq` for dense `MUL_MAT` (`i != GGML_TYPE_BF16`), plus **8-warp (`256`-thread) `128x64`** `l_warptile_id` / `l_warptile_mmqid` for MoE `MUL_MAT_ID`.
+- **AGX ISA Stats (`VK_KHR_pipeline_executable_properties` on `matmul_quant_f16_f16acc_aligned_2`):** `1,487` / `1,573` instructions, `1,120` / `1,192` ALU, **`99` / `95` GPRs**, **`1,024` threads/core (`100%` occupancy)**, **`0` spills**.
+- **Dense `MUL_MAT` Roofline (`m=4096, n=512, k=14336`):**
+  - `q8_0`: `1.45` (`v0.4`) -> **`2.54 TFLOPS`** (`23.65 ms`, **`+75.2%`** vs `v0.4`, **`2.61x`** vs scalar `972.9 GFLOPS`).
+  - `q4_K`: `1.41` (`v0.4`) -> **`2.39 TFLOPS`** (`25.12 ms`, **`+69.5%`** vs `v0.4`, **`2.50x`** vs scalar `955.7 GFLOPS`).
+  - `f16`: `1.02` (`v0.4`) -> **`1.63 TFLOPS`** (`36.94 ms`, **`+59.8%`** vs `v0.4`, **`1.99x`** vs scalar `817.7 GFLOPS`).
+- **Real-Model `llama-bench -ngl 99 -fa 1 -p 512 -n 64 -r 3` (`--coopmat` vs Stock `Mesa 26.3.1`):**
+  - `LFM3-Omni-2B-Q8_0` (`1.71 GiB`): `334.65 ± 1.31` -> **`818.79 ± 6.12 t/s` (`2.45x`)**.
+  - `Qwen3-4B-Instruct-2507-Q4_K_M` (`2.32 GiB`): `131.16 ± 0.53` -> **`315.38 ± 2.23 t/s` (`2.40x`)**.
+  - `LFM3-Omni-2B-Q4_K_M` (`1.02 GiB`): `331.11 ± 0.54` -> **`767.99 ± 5.22 t/s` (`2.32x` vs stock, `+52.2%` vs `v0.4` `504.45 t/s`)**.
+  - `embeddinggemma-2-Q8_0` (`280 MiB`): `1,439.37 ± 28.51` -> **`2,957.29 ± 43.11 t/s` (`2.05x` vs stock, `+8.6%` vs `v0.4` `2,723.46 t/s`)**.
+- **MoE `MUL_MAT_ID` `q4_K` prefill (`n_mats=128, n_used=8, m=768, n=512, k=2048`):** `22.76 ms` (`566.1 GFLOPS`, `v0.4`) -> **`18.97 ms` (`679.17 GFLOPS`, `+20.0%`)**.
+
+### 10.2 Zero-Spill `nr=2` K-Quant Decode, `Q1_0` Occupancy & Auto Core Detection
+- Removed hoisted `hdrs[NUM_ROWS]`/`qs[NUM_ROWS]` arrays in `mul_mat_vec_q3_k.comp` and `mul_mat_vec_q4_k.comp`, packed `Q6_K` and `Q8_0` via `pack32`/`unpack8`, and enabled `nr=2` on Honeykrisp across `Q3_K`/`Q4_K`/`Q5_K`/`Q6_K` (`f32_f32`, `f16_f32`, and MoE `mul_mat_vec_id_f32`):
+  - `Q4_K` (`83` GPRs, `1,024` threads, `0` spills): `435.40 -> 366.30 us` (**`+18.9%`**); `14336x4096`: `425.85 -> 358.88 us` (**`+18.7%`**); `Qwen3-4B-Instruct-2507-Q4_K_M` `tg64`: `26.17 ± 0.78 -> 27.12 ± 0.08 t/s` (`+3.6%`); MoE `MUL_MAT_ID` `n=1`: `110.97 -> 95.35 us` (**`+16.4%`**).
+  - `Q6_K` (`87` GPRs, `1,024` threads, `0` spills): `591.55 -> 511.18 us` (**`+15.7%`**).
+  - `Q3_K` (`91` GPRs, `1,024` threads, `0` spills): `887.96 -> 774.50 us` (**`+14.7%`**).
+  - `Q5_K` (`95` GPRs, `1,024` threads, `0` spills): `624.76 -> 561.86 us` (**`+11.2%`**).
+  - `Q8_0` (`nr=2` packed): `756.20 -> 701.21 us` (**`+7.8%`**).
+- **`Q1_0` Prefill Occupancy (`mul_mm_q1_0_pc.comp`):** 1-row streaming dropped GPRs `143 -> 111` (`-32` GPRs), raising occupancy `704 -> 896` threads/core (`+27.3%`), `0` spills (`28.24 ms` / `2.13 TFLOPS` at `n=512`; `Bonsai-27B-Q1_0` `pp16 = 33.50 ± 1.70 t/s`). Contention-free `Q1_0` matvec: `89.54 us` (`1.31 TFLOPS`, `B=8`) / `81.75 us` (`1.44 TFLOPS`, `B=4`).
+- **Auto GPU Core Detection (`ggml_vk_agx_detect_cores`):** Replaced hardcoded `14u` with `/proc/device-tree/compatible` (`apple,t8103` M1=8 through `apple,t6022` M2 Ultra=76) + `deviceName` (`G13G..G14D`) fallback (`GGML_VK_AGX_CORES` override preserved). Deleted 3 stray `.bak*` shader files.
+
+### 10.3 `v0.5.0` Correctness, Real WikiText-2 KL-Divergence & Honest Falsifications
+- **Correctness:** `test-backend-ops test -b Vulkan0 -o MUL_MAT,MUL_MAT_ID`: **`4,202 / 4,202` PASS** on stock `Mesa 26.3.1` + **`4,202 / 4,202` PASS** on `0x6f` `128x128` 16-warp (`8,404 / 8,404`, `0` failures), plus `FLASH_ATTN_EXT` and `GGML_VK_DISABLE_AGX_TUNING=1` regression passes and `8/8` `verify_formal.py` checks.
+- **Real WikiText-2 KL-Divergence (`wiki.test.raw`, 16 chunks, `n_ctx=512`, `LFM3-Omni-2B-Q4_K_M`, stock PPL `34.5667 ± 2.00711`):**
+  - Stock Mesa `v0.5` vs `GGML_VK_DISABLE_AGX_TUNING=1`: **`Maximum KLD = 0.000001`**, **`Same top p = 100.000 ± 0.000%`**.
+  - `v0.5` `--coopmat` (`0x6f` `128x128` 16-warp) vs stock Mesa: **`Mean KLD = 0.002923 ± 0.000061`**, `Median KLD = 0.001928`, **`Same top p = 96.471 ± 0.289%`**.
+- **`v0.5` Honest Falsifications (Rejected & Reverted):**
+  1. `flash_attn_cm1_flip` (`kvsep`): `255` GPRs, `227` spills, `384` threads/core (`-32.5%` `pp512`, `-29.9%` `pp2048`).
+  2. `FA_Q_IN_REGS=1` (`flash_attn_cm1`): `199` GPRs, `512` threads/core, flat (`1,805.53` vs `1,811.20 t/s`).
+  3. `SHMEM_STRIDE_PAD = 1` / `2` on `0x6f` `128x128`: flat within `0.2%` of stock `4`.
+  4. `Q8_0` `nr=4`: `-3.2%` slower than `nr=2` (`713.47` vs `691.08 us`).
+  5. `Q1_0` `rm_pc=8`: `-17.3%` slower than `rm_pc=4` (`106.99` vs `91.20 us`).
+
+---
+
+## 11. Roadmap — Sandrune `v0.6`: Next Parity Targets
+
+- **Brand lock:** `Sandrune` / `sandrune` (clean spelling, no l33t; official Sphene x Fulgurite Elder Futhark icon at `assets/branding/`).
+- **Remaining `v0.6` engineering targets:**
+  1. **Same-Machine macOS Metal vs Sandrune Benchmark Receipt:** Paired `llama-bench` shootout on identical M1 Pro hardware so any Metal parity/win claim carries direct empirical evidence.
+  2. **Khronos Vulkan CTS (`dEQP-VK.compute.cooperative_matrix.*`):** Full conformance pass + `F32*F32+F32` hardware validation ahead of upstream Mesa submission.
+  3. **Extend Zero-Spill Decode & Metal-Style Fusions:** Port sequential-row `nr=2` / packed loads to `IQ4_XS` / `IQ4_NL` / `Q2_K`, plus `MUL_MAT + ADD` and `MOE_REDUCE` graph fusions.
+  4. **Long-Context FlashAttention (`16k–64k`):** Profile `fa_split_k` and `Bc`/`Br` tile shapes on AGX `32 KiB` TG-SRAM without triggering register spills.

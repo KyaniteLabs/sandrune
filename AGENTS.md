@@ -19,11 +19,13 @@ sandrune doctor --coopmat && sandrune-tui --once
 
 | Path | Responsibility |
 | :--- | :--- |
-| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Core Vulkan backend: Honeykrisp tuning (`agx_sg_mult=4`, `mul_mat_l=false`, `s_warptile`, `MMID_BATCH`, `tpe` tile fix, `prefer_f16_b`), `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, `SANDRUNE_PROF=1` |
+| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Core Vulkan backend: Honeykrisp tuning (`agx_sg_mult=4`, auto GPU core detection, 16-warp `128x128` `0x6f` `l_warptile` gated `!= BF16`, 8-warp `128x64` `l_warptile_id`, 4-warp `64x16` `s_warptile`, unhoisted `nr=2` K-quant decode, `MMID_BATCH`, `tpe` tile fix, `prefer_f16_b`), `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, `SANDRUNE_PROF=1` |
 | `ggml/src/ggml-vulkan/ggml-vulkan-common.h` | Shared Vulkan helpers, Honeykrisp detection, env helpers |
 | `ggml/src/ggml-vulkan/ggml-vulkan-types.h` | Device capability flags (`mul_mat_l`, `mul_mat_id_l`, pipeline cache state) |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp` | `coopMatLoad(cache_b)` hoisted into `cache_b_col[cms_per_col]` outside `cm_row` (cuts `2x` to `4x` TG-SRAM loads per `K`-step at `0` extra GPRs) |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q3_k.comp`, `mul_mat_vec_q4_k.comp`, `mul_mat_vec_q6_k.comp`, `mul_mat_vec.comp` | Unhoisted sequential-row `nr=2` K-quant decode (`83` to `95` GPRs, `1,024` threads/core, `0` spills) and `pack32`/`unpack8` `Q6_K`/`Q8_0` loads |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp` | Default `Q1_0` Zero-`pcw` Two's-Complement Bit-Plane Popcount matvec shader (SB8 `144 B`) |
-| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_q1_0_pc.comp` | `Q1_0` batched matmul popcount shader (`n >= GGML_VK_Q1_0_MM_MIN_N`) |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_q1_0_pc.comp` | `Q1_0` batched matmul popcount shader (`n >= GGML_VK_Q1_0_MM_MIN_N`, 1-row streaming `111` GPRs / `896` threads/core) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/quantize_q1_0_planes.comp` | Activation bit-plane packing shader for `Q1_0` (`B=4/6/8`) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_lut4.comp` | Opt-in (`GGML_VK_Q1_0_LUT4=1`) T-MAC 4-bit LUT TG-SRAM shader (falsified vs Popcount; keep opt-in) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp` | Multi-subgroup BitNet b1.58 `TQ1_0` matvec shader |
@@ -145,8 +147,8 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 Violating any invariant below causes silent numerical corruption, major regressions, crashes, or OOM kills:
 
 1. **AGX `0x6f` Register Non-Overlap (`agx_register_allocate.c`):** Destination `D` must **NEVER** overlap `A` (`src[0]`) or `B` (`src[1]`). Early-kill is legal for `C` (`src[2]`) **only** when `C` is killed and disjoint from both `A` and `B` (preserving in-place `D == C`). `simd_matrix_fmadd32` requires even-aligned contiguous 32-bit register pairs (`assert_register_is_aligned`). Proven by Z3 Theorem 1.4.
-2. **NEVER Enable `mul_mat_l` / `mul_mat_id_l` on Honeykrisp:** In `ggml-vulkan.cpp`, `device->mul_mat_l[i]` and `device->mul_mat_id_l[i]` MUST stay `false` on Honeykrisp. `128x128` `l_warptile` spills AGX registers and regresses `q8_0` from `1.38 TFLOPS` to `772 GFLOPS`. Keep zero-spill `64x64` `m_warptile` and 4-warp `64x16` `s_warptile`.
-3. **NEVER Use `nr=2, mult=4` on `Q4_K` / `Q5_K`:** Causes AGX register over-packing (`-10.3%` regression). Keep `nr=1, mult=4`.
+2. **AGX `0x6f` `l_warptile` Rules on Honeykrisp:** Upstream's 4-warp (`WM=64, WN=64`) `128x128` tile spills AGX registers (`772 GFLOPS`). In `v0.5`, Honeykrisp uses a **16-warp (`512`-thread) `128x128` (`WM=32, WN=32, BK=32`, `24 KiB <= 32 KiB` TG-SRAM)** `l_warptile` (`95` to `99` GPRs, `1,024` threads, `0` spills, `2.54 TFLOPS` `q8_0`) for dense `MUL_MAT` and an **8-warp (`256`-thread) `128x64`** `l_warptile_id` for MoE `MUL_MAT_ID`. **NEVER** enable `mul_mat_l` for `GGML_TYPE_BF16` on Honeykrisp (no `coopmat_bf16` -> explodes to `255` GPRs / `241` spills), and **NEVER** widen per-warp `WM`/`WN` past `32x32`.
+3. **Keep K-Quant `nr=2` Shaders Unhoisted (`<= 95` GPRs, `1,024` threads/core):** Do **NOT** re-introduce `hdrs[NUM_ROWS]`/`qs[NUM_ROWS]` hoisted arrays in `mul_mat_vec_q3_k.comp` or `mul_mat_vec_q4_k.comp`; hoisting pushes AGX over its `104`-GPR occupancy cliff (`-10.3%` regression). Keep the sequential row loop (`83` to `95` GPRs, `0` spills) and `nr=2` across `Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`.
 4. **NEVER Break `VkPipelineCache` Crash-Atomicity or Swallow Errors:** Always serialize to `<path>.tmp.<pid>`, flush/close, and `rename()` atomically; delete `.tmp.<pid>` on any write/rename failure; serialize concurrent writers via `pipeline_cache_dirty.exchange(false)`. On corrupt, 0-byte, or unwritable cache files, log a warning via `GGML_LOG_WARN`, reset to an empty cache, and continue — never silently ignore errors and never crash. Verified across 51 states / 104 interleavings in `verify_formal.py`.
 5. **NEVER Emit HTTP `429` or Mask Errors in Server / Tooling:** Surface real upstream/runtime errors cleanly; do not fabricate rate-limit responses or swallow cache/IO failures.
 6. **NEVER Break `Q1_0` SB8 Alignment or Popcount Identity:** Every 8-block superblock is `8 * 16 B (qs) + 8 * 2 B (fp16 d) = 144 B` (`144n mod 16 == 0` for `uvec4` loads). Keep two's-complement bit-plane weights `2^b` (`b=0..6`) and `-128` (`b=7`). Proven by Z3 Theorem 1.3 and SymPy 3.1.
@@ -158,7 +160,10 @@ Violating any invariant below causes silent numerical corruption, major regressi
 ## 5. Known Falsifications (Do Not Re-Attempt Without New Silicon Evidence)
 
 - **T-MAC LUT4 as default `Q1_0` kernel:** `2.31x` slower than Zero-`pcw` Popcount on AGX (TG-SRAM bank conflicts vs 1-cycle `bitCount()`).
-- **`128x128` `l_warptile` on AGX `0x6f`:** Spills GPRs (`1.38 TFLOPS -> 772 GFLOPS`).
+- **4-warp (`WM=64, WN=64`) `128x128` `l_warptile` or `BF16` `mul_mat_l` on AGX `0x6f`:** Spills GPRs (`1.38 TFLOPS -> 772 GFLOPS`, `BF16`: `255` GPRs / `241` spills). Keep 16-warp `WM=32, WN=32` gated `i != GGML_TYPE_BF16`.
+- **`flash_attn_cm1_flip` (`kvsep`) & `FA_Q_IN_REGS=1` on AGX:** `cm1_flip` explodes to `255` GPRs / `227` spills (`-32.5%` on `pp512`, `-29.9%` on `pp2048`); `FA_Q_IN_REGS=1` hits `199` GPRs and runs flat.
+- **`SHMEM_STRIDE_PAD = 1` or `2` on `0x6f` `128x128`:** Flat within `0.2%` of stock `4`.
+- **`Q8_0` `nr=4` & `Q1_0` `rm_pc=8`:** Regressed `-3.2%` (`Q8_0`) and `-17.3%` (`Q1_0`); keep `nr=2` and `rm_pc=4`.
 - **FP16 sign-select for `Q1_0`:** `2.15x` slower than Popcount; deleted.
 - **70/30 CPU+GPU UMA split:** Bottlenecked by `6.70 t/s` CPU straggler math on shared UMA bus.
 - **`VK_EXT_external_memory_host` in userspace Mesa:** Blocked in `drm/asahi` kernel (no `DRM_IOCTL_ASAHI_GEM_USERPTR` / Rust `mmu_interval_notifier`); Zero-Bounce UMA `posix_fadvise` + `--load-mode dio` is the live solution.

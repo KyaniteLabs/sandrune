@@ -37,18 +37,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const FLOAT_TYPE s20  = FLOAT_TYPE((by20.x  + by20.y)  + (by20.z  + by20.w));
         const FLOAT_TYPE s232 = FLOAT_TYPE((by232.x + by232.y) + (by232.z + by232.w));
 
-        uvec4 hdrs[NUM_ROWS];
-        uint32_t qs0s[NUM_ROWS];
-        uint32_t qs64s[NUM_ROWS];
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
-            hdrs[n]  = data_a_packed128[ib].q4k[0];
-            qs0s[n]  = data_a_packed32[ib].qs[qw];
-            qs64s[n] = data_a_packed32[ib].qs[qw + 16u];
-        }
-
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const uvec4 hdr = hdrs[n];
+            const uvec4 hdr = data_a_packed128[ib].q4k[0];
+            const uint32_t qs0_u32  = data_a_packed32[ib].qs[qw];
+            const uint32_t qs64_u32 = data_a_packed32[ib].qs[qw + 16u];
             const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(unpackHalf2x16(hdr.x));
 
             const uint32_t sy = hdr.y >> sh;
@@ -66,8 +59,6 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
             const FLOAT_TYPE sc6 = FLOAT_TYPE(m_hi & 63u);
             const FLOAT_TYPE sc7 = FLOAT_TYPE((m_hi >> 8u) & 63u);
 
-            const uint32_t qs0_u32  = qs0s[n];
-            const uint32_t qs64_u32 = qs64s[n];
             const uint32_t q0_8  = qs0_u32 >> 8u;
             const uint32_t q64_8 = qs64_u32 >> 8u;
 
