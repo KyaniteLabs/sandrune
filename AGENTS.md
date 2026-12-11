@@ -11,7 +11,7 @@ If `AGENTS.local.md` exists at the repository root, read it first (git-ignored, 
 ```bash
 cmake -B build-sandrune -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build-sandrune -j 3
 VK_DRIVER_FILES=~/.local/opt/mesa-hk-coopmat/share/vulkan/icd.d/asahi_icd.aarch64.json HK_ENABLE_COOPMAT=1 ./build-sandrune/bin/test-backend-ops test -b Vulkan0 -o MUL_MAT_ID
-uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py
+python3 tools/sandrune/preflight_check.py
 sandrune doctor --coopmat && sandrune-tui --once
 ```
 
@@ -36,6 +36,8 @@ sandrune doctor --coopmat && sandrune-tui --once
 | `tools/sandrune/sandrune` | Multi-GPU cross-platform control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` with `--device`, `--moe-k-schedule`, `--loop-repulsion-beta`, live VRAM/GTT guard, `preload`) |
 | `tools/sandrune/sandrune-tui` | Zero-dependency Python `curses` TUI (`--once` headless mode supported) |
 | `tools/sandrune/verify_formal.py` | 4-method formal verification suite (Z3 SMT, BFS model checker, SymPy, Hypothesis) |
+| `tools/sandrune/preflight_check.py` | Deterministic pre-PR guardrail (`verify_formal.py`, `pyflakes`, `PKGBUILD`, dash/ASCII/version/doc sync) |
+| `docs/sandrune/REVIEW-CHECKLIST.md` | Reviewer checklist for custom Vulkan storage layouts, graph fusions, two-sided FP16 bounds, and multi-seat reviews |
 | `docs/sandrune/MAC-PARITY-BLUEPRINT.md` | Silicon block inventory, roadmap, and live hardware receipts |
 | `docs/sandrune/MESA-HONEYKRISP-COOPMAT-RFC.md` | AGX `0x6f` hardware ISA spec, `VK_KHR_cooperative_matrix` design, `drm/asahi` status |
 | `docs/sandrune/patches/mesa-honeykrisp-coopmat-rfc.patch` | 13-file (`+543/-5` LOC) Mesa 27.0 Honeykrisp `VK_KHR_cooperative_matrix` patch |
@@ -200,6 +202,6 @@ Run every applicable gate and report exact pass counts:
 
 1. **Vulkan backend / shader change:** Run `test-backend-ops test -b Vulkan0` (both stock and `HK_ENABLE_COOPMAT=1` if touching matmul/MoE/FlashAttention) and confirm `0` failures (`25,721 / 25,721` on both backends).
 2. **Performance change:** Run `sandrune bench --coopmat --compare-stock` or `test-backend-ops perf` and report exact `us`, `GFLOPS`/`TFLOPS`, or `t/s` deltas. Check `SANDRUNE_PROF=1` for `0` register spills on AGX.
-3. **Formal invariant / CLI / cache / `0x6f` change:** Run `uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py` (`14 / 14` PASS, `0` counterexamples).
+3. **Pre-PR / formal / CLI / docs change:** Run `python3 tools/sandrune/preflight_check.py` (`verify_formal.py` `14 / 14` PASS, `pyflakes` 0, `PKGBUILD` OK, dash/ASCII/version/doc sync) and check `docs/sandrune/REVIEW-CHECKLIST.md` when reviewing Vulkan storage layouts, graph fusions, or FP16 scaling.
 4. **Model loader / UMA change:** Verify `0` duplicate page-cache pages with `mincore()` on a GGUF load.
 5. **Server / E2E change:** Verify `llama-server` HTTP + SSE + mid-stream cancel + `SIGTERM`, `/v1/embeddings` (`norm=1.0000`), and hostile `VkPipelineCache` recovery.
