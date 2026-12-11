@@ -119,6 +119,8 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 | `GGML_VK_MOE_VEC_MAX_TPE` | `8` | Avg tokens/expert threshold for `mul_mat_vec_id` vs `mul_mm_id` |
 | `LFM2_ENGRAM_ADAPTER` | unset | Alternate env alias for `KYANITE_ENGRAM_PATH` |
 | `MINICPM5_LOOP_PASSES` | unset | Loop pass count `T` for MiniCPM5 `.kloop` adapters |
+| `MINICPM5_LAYER_K_SCHEDULE` | unset | Comma-separated per-layer MoE active expert counts `k(l)` (`1..1024`) for MiniCPM5 |
+| `MINICPM5_LOOP_REPULSION_BETA` | unset (`0`) | Cumulative cross-pass MoE expert repulsion penalty `beta` (`0.0..100.0`) for MiniCPM5 `.kloop` (`T >= 2`) |
 | `LFM2_LOOP_CD_OMEGA` | unset | Optional `.kloop` v2 residual damping coefficient |
 | `LFM2_LOOP_ROUTER_DELTAS` | unset | Optional `.kloop` v2 per-pass MoE router delta toggle |
 | `LFM2_LOOP_EARLY_EXIT` / `LFM2_LOOP_HALT_THRESH` | unset | Optional `.kloop` v2 adaptive early-exit threshold |
@@ -158,7 +160,7 @@ Violating any invariant below causes silent numerical corruption, major regressi
 4. **NEVER Break `VkPipelineCache` Crash-Atomicity or Swallow Errors:** Always serialize to `<path>.tmp.<pid>.<seq>`, flush/close, and `rename()` atomically under `pipeline_cache_mutex` with post-rename `pipeline_cache_dirty.store(false)`; delete `.tmp.<pid>.<seq>` on any write/rename failure. On corrupt, 0-byte, or unwritable cache files, reset cleanly and never crash. Verified across 55 reachable states / 90 interleavings in `verify_formal.py`.
 5. **NEVER Emit HTTP `429` or Mask Errors in Server / Tooling:** Surface real upstream/runtime errors cleanly; do not fabricate rate-limit responses or swallow cache/IO failures.
 6. **NEVER Break `Q1_0` SB8 Alignment or Popcount Identity:** Every 8-block superblock is `8 * 16 B (qs) + 8 * 2 B (fp16 d) = 144 B` (`144n mod 16 == 0` for `uvec4` loads). Keep two's-complement bit-plane weights `2^b` (`b=0..6`) and `-128` (`b=7`). Proven by Z3 Theorem 1.3 and SymPy 3.1.
-7. **NEVER Relax `sandrune` CLI Validation or Cgroup Bounds:** Keep `reject_control_chars`, `systemd_quote_arg` (`% -> %%`, `$ -> $$`), `validate_host`, and `1 <= MemoryHigh < MemoryMax < MemTotal` (`MemorySwapMax=256M`). Proven by Z3 Theorem 1.5 and 1,700 Hypothesis fuzz cases.
+7. **NEVER Relax `sandrune` CLI Validation or Cgroup Bounds:** Keep `reject_control_chars`, `systemd_quote_arg` (`% -> %%`, `$ -> $$`), `validate_host`, and `1 <= MemoryHigh < MemoryMax < MemTotal` (`MemorySwapMax=256M`). Proven by Z3 Theorem 1.5 and 2,500 Hypothesis fuzz cases.
 8. **NEVER Modify System `/usr` Mesa:** All `HK_ENABLE_COOPMAT=1` testing uses an isolated prefix + `VK_DRIVER_FILES`.
 
 ---

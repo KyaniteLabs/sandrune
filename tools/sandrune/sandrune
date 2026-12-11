@@ -200,6 +200,10 @@ def read_text(path: str) -> str:
         return ""
 
 
+def _is_ascii_uint(s: str) -> bool:
+    return bool(s) and s.isascii() and s.isdigit()
+
+
 def get_mem_info_gib() -> dict:
     info = {}
     meminfo = read_text("/proc/meminfo")
@@ -272,7 +276,7 @@ def get_macsmc_telemetry() -> dict:
                 out["source"] = hw_name
             for pwr in (f"{hw}/power1_average", f"{hw}/power1_input"):
                 v = read_text(pwr)
-                if v.isdigit():
+                if _is_ascii_uint(v):
                     w_val = int(v) / 1e6
                     if hw_name == "amdgpu" and out["heatpipe_w"] is None:
                         out["heatpipe_w"] = w_val
@@ -285,18 +289,18 @@ def get_macsmc_telemetry() -> dict:
                 for ch in (1, 2, 3):
                     mv = read_text(f"{hw}/in{ch}_input")
                     ma = read_text(f"{hw}/curr{ch}_input")
-                    if mv.isdigit() and ma.isdigit():
+                    if _is_ascii_uint(mv) and _is_ascii_uint(ma):
                         total_mw += (int(mv) * int(ma)) / 1000.0
                 if total_mw > 0:
                     out["system_w"] = total_mw / 1000.0
             for fp in sorted(glob.glob(f"{hw}/fan*_input")):
                 fv = read_text(fp)
-                if fv.isdigit() and int(fv) > 0:
+                if _is_ascii_uint(fv) and int(fv) > 0:
                     out["fan_rpms"].append(int(fv))
     if out["system_w"] is None:
         for ps in sorted(glob.glob("/sys/class/power_supply/BAT*")):
             pn = read_text(f"{ps}/power_now")
-            if pn.isdigit() and int(pn) > 0:
+            if _is_ascii_uint(pn) and int(pn) > 0:
                 out["system_w"] = int(pn) / 1e6
                 if out["source"] == "none":
                     out["source"] = Path(ps).name
@@ -353,17 +357,34 @@ def _gpu_block_rank(block: str) -> int:
     return 4
 
 
-def _select_vulkan_gpu_block(txt: str, device_selector: str = "auto") -> str:
-    """Isolate the selected physical device block (Apple/Discrete first on auto) so extensions don't bleed."""
+def _select_vulkan_gpu_block(txt: str, device_selector: str = "auto", preferred_name: str = "") -> str | None:
+    """Isolate the selected physical device block (name match -> explicit VulkanN -> auto rank)."""
     blocks = re.split(r"(?=^GPU\d+:)", txt, flags=re.MULTILINE)
     gpu_blocks = [b for b in blocks if re.match(r"^GPU\d+:", b)]
     if not gpu_blocks:
-        return txt
-    m = re.match(r"^Vulkan(\d+)$", device_selector or "")
-    if m:
-        idx = int(m.group(1))
-        if 0 <= idx < len(gpu_blocks):
-            return gpu_blocks[idx]
+        return txt if (not device_selector or device_selector == "auto") else None
+    if preferred_name:
+        pref_norm = preferred_name.strip().lower()
+        pref_base = re.sub(r"\s*\([^)]*\)\s*$", "", pref_norm).strip()
+        for b in gpu_blocks:
+            dm = re.search(r"deviceName\s*=\s*(.+)", b)
+            if dm and dm.group(1).strip().lower() == pref_norm:
+                return b
+        for b in gpu_blocks:
+            dm = re.search(r"deviceName\s*=\s*(.+)", b)
+            if dm:
+                bn = dm.group(1).strip().lower()
+                if pref_base and (pref_base in bn or bn in pref_norm):
+                    return b
+    if device_selector and device_selector != "auto":
+        if device_selector in ("CPU", "BLAS") or device_selector.startswith("MTL"):
+            return None
+        m = re.match(r"^Vulkan(\d+)$", device_selector)
+        if m:
+            idx = int(m.group(1))
+            if 0 <= idx < len(gpu_blocks):
+                return gpu_blocks[idx]
+        return None
     return min(gpu_blocks, key=_gpu_block_rank)
 
 
@@ -451,37 +472,76 @@ def pick_preferred_device(devs: list[dict], requested: str = "auto") -> dict | N
     return min(gpu_devs, key=rank)
 
 
-def get_live_vram_guard_gib() -> dict:
-    """Query live free GPU memory (AMD DRM GTT+VRAM, NVIDIA nvidia-smi) + running LLM services."""
-    out = {"backend": "uma", "free_gib": None, "total_gib": None, "gtt_free_gib": None, "active_llm_units": [], "active_llm_pids": []}
-    # 1. AMD DRM GTT + VRAM (catches Steam Deck / RADV ttm_global_swapout exhaustion)
+def _read_amd_drm_mem() -> dict | None:
+    """Read AMD DRM GTT + VRAM bytes from sysfs (catches amdgpu ttm_global_swapout exhaustion)."""
+    lowest: dict | None = None
     for card in sorted(glob.glob("/sys/class/drm/card*/device")):
         gu = read_text(f"{card}/mem_info_gtt_used")
         gt = read_text(f"{card}/mem_info_gtt_total")
         vu = read_text(f"{card}/mem_info_vram_used")
         vt = read_text(f"{card}/mem_info_vram_total")
-        if gu.isdigit() and gt.isdigit():
+        if _is_ascii_uint(gu) and _is_ascii_uint(gt):
             gtt_free = max(0, int(gt) - int(gu)) / (1024.0 ** 3)
-            vram_free = (max(0, int(vt) - int(vu)) / (1024.0 ** 3)) if (vu.isdigit() and vt.isdigit()) else 0.0
-            out["backend"] = "amdgpu_ttm"
-            out["gtt_free_gib"] = gtt_free
-            out["free_gib"] = gtt_free + vram_free
-            out["total_gib"] = (int(gt) + (int(vt) if vt.isdigit() else 0)) / (1024.0 ** 3)
-            break
-    # 2. NVIDIA discrete VRAM
-    if out["free_gib"] is None and shutil.which("nvidia-smi"):
+            vram_free = (max(0, int(vt) - int(vu)) / (1024.0 ** 3)) if (_is_ascii_uint(vu) and _is_ascii_uint(vt)) else 0.0
+            rec = {
+                "gtt_free_gib": gtt_free,
+                "free_gib": gtt_free + vram_free,
+                "total_gib": (int(gt) + (int(vt) if _is_ascii_uint(vt) else 0)) / (1024.0 ** 3),
+            }
+            if lowest is None or rec["gtt_free_gib"] < lowest["gtt_free_gib"]:
+                lowest = rec
+    return lowest
+
+
+def get_live_vram_guard_gib(preferred_device: str = "") -> dict:
+    """Query live free GPU memory (AMD DRM GTT+VRAM, NVIDIA nvidia-smi) + running LLM services."""
+    out = {"backend": "uma", "free_gib": None, "total_gib": None, "gtt_free_gib": None, "active_llm_units": [], "active_llm_pids": []}
+    # 1. AMD DRM GTT + VRAM (always record gtt_free_gib for amdgpu ttm_global_swapout guard)
+    amd_info = _read_amd_drm_mem()
+    if amd_info is not None:
+        out["gtt_free_gib"] = amd_info["gtt_free_gib"]
+
+    # 2. NVIDIA discrete VRAM (do not skip when AMD iGPU is also present on hybrid laptops)
+    nv_info = None
+    if shutil.which("nvidia-smi"):
         try:
-            nv = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+            nv_lines = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=index,name,memory.free,memory.total", "--format=csv,noheader,nounits"],
                 stderr=subprocess.DEVNULL, text=True, timeout=2,
             ).strip().splitlines()
-            if nv and "," in nv[0]:
-                fm, tm = [float(x.strip()) for x in nv[0].split(",")[:2]]
-                out["backend"] = "nvidia_vram"
-                out["free_gib"] = fm / 1024.0
-                out["total_gib"] = tm / 1024.0
+            parsed_nv = []
+            for ln in nv_lines:
+                parts = [p.strip() for p in ln.split(",")]
+                if len(parts) >= 4:
+                    parsed_nv.append({
+                        "index": parts[0],
+                        "name": parts[1],
+                        "free_gib": float(parts[2]) / 1024.0,
+                        "total_gib": float(parts[3]) / 1024.0,
+                    })
+            if parsed_nv:
+                pref_l = (preferred_device or "").lower()
+                matched = [g for g in parsed_nv if g["name"].lower() in pref_l or (pref_l and pref_l in g["name"].lower())]
+                nv_info = matched[0] if matched else max(parsed_nv, key=lambda g: g["total_gib"])
         except (subprocess.SubprocessError, OSError, ValueError):
             pass
+
+    pref_u = (preferred_device or "").upper()
+    pref_is_nvidia = any(k in pref_u for k in ("NVIDIA", "GEFORCE", "RTX", "GTX", "QUADRO", "TESLA"))
+    pref_is_amd = any(k in pref_u for k in ("AMD", "RADEON", "RADV", "VANGOGH", "CUSTOM GPU 0405"))
+    pref_is_other = bool(pref_u) and not pref_is_nvidia and not pref_is_amd and any(
+        k in pref_u for k in ("APPLE M", "HONEYKRISP", "INTEL", "UHD", "IRIS", "ARC", "CPU", "BLAS", "MTL")
+    )
+
+    if nv_info is not None and not pref_is_amd and not pref_is_other:
+        out["backend"] = "nvidia_vram"
+        out["free_gib"] = nv_info["free_gib"]
+        out["total_gib"] = nv_info["total_gib"]
+    elif amd_info is not None and not pref_is_nvidia and not pref_is_other:
+        out["backend"] = "amdgpu_ttm"
+        out["free_gib"] = amd_info["free_gib"]
+        out["total_gib"] = amd_info["total_gib"]
+
     # 3. Active systemd user LLM units
     if shutil.which("systemctl"):
         try:
@@ -524,12 +584,34 @@ def get_vulkan_summary(env: dict | None = None, device_selector: str = "auto") -
         "selected_id": None,
         "error": None,
     }
+    amd_mem = _read_amd_drm_mem()
+    if amd_mem is not None and amd_mem["gtt_free_gib"] < 0.05:
+        res["device"] = "AMD GPU (GTT exhausted)"
+        res["driver"] = "amdgpu/radv"
+        res["api"] = "skipped"
+        res["error"] = "AMD GTT free < 50 MiB; skipped Vulkan probe to avoid amdgpu ttm_global_swapout lockup"
+        return res
+
     devs = list_backend_devices(env=env)
     res["all_devices"] = devs
     pref = pick_preferred_device(devs, device_selector)
     if pref is not None:
         res["selected_id"] = pref["id"]
         res["int_dot"] = pref.get("int_dot")
+        if pref["id"] in ("CPU", "BLAS") or pref["id"].startswith("MTL"):
+            res["device"] = pref["name"]
+            res["driver"] = pref["id"]
+            res["api"] = "n/a"
+            return res
+    elif device_selector and device_selector != "auto":
+        if devs:
+            res["error"] = f"requested device {device_selector!r} not found"
+            return res
+        if device_selector in ("CPU", "BLAS") or device_selector.startswith("MTL"):
+            res["device"] = device_selector
+            res["driver"] = device_selector
+            res["api"] = "n/a"
+            return res
 
     if shutil.which("vulkaninfo"):
         try:
@@ -538,34 +620,40 @@ def get_vulkan_summary(env: dict | None = None, device_selector: str = "auto") -
             )
             if proc.returncode == 0:
                 sel = device_selector if (device_selector and device_selector != "auto") else (res["selected_id"] or "auto")
-                txt = _select_vulkan_gpu_block(proc.stdout, sel)
-                for pat, key in [
-                    (r"deviceName\s*=\s*(.+)", "device"),
-                    (r"driverInfo\s*=\s*(.+)", "driver"),
-                ]:
-                    m = re.search(pat, txt)
+                pref_name = pref["name"] if pref is not None else ""
+                txt = _select_vulkan_gpu_block(proc.stdout, sel, preferred_name=pref_name)
+                if txt is not None:
+                    for pat, key in [
+                        (r"deviceName\s*=\s*(.+)", "device"),
+                        (r"driverInfo\s*=\s*(.+)", "driver"),
+                    ]:
+                        m = re.search(pat, txt)
+                        if m:
+                            res[key] = m.group(1).strip()
+                    res["api"] = _parse_vulkan_api_version(txt)
+                    m = re.search(r"subgroupSize\s*=\s*(\d+)", txt)
                     if m:
-                        res[key] = m.group(1).strip()
-                res["api"] = _parse_vulkan_api_version(txt)
-                m = re.search(r"subgroupSize\s*=\s*(\d+)", txt)
-                if m:
-                    res["subgroup_size"] = int(m.group(1))
-                res["push_descriptor"] = "VK_KHR_push_descriptor" in txt
-                res["coopmat"] = "VK_KHR_cooperative_matrix" in txt
-                res["external_memory_host"] = "VK_EXT_external_memory_host" in txt
-                res["calibrated_timestamps"] = "VK_KHR_calibrated_timestamps" in txt or "VK_EXT_calibrated_timestamps" in txt
-                res["pipeline_exec_props"] = "VK_KHR_pipeline_executable_properties" in txt
-                if res["int_dot"] is None:
-                    res["int_dot"] = "VK_KHR_shader_integer_dot_product" in txt
-                return res
-            err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
-            res["error"] = f"vulkaninfo exited {proc.returncode}: {' | '.join(err_tail)}"
+                        res["subgroup_size"] = int(m.group(1))
+                    res["push_descriptor"] = "VK_KHR_push_descriptor" in txt
+                    res["coopmat"] = "VK_KHR_cooperative_matrix" in txt
+                    res["external_memory_host"] = "VK_EXT_external_memory_host" in txt
+                    res["calibrated_timestamps"] = "VK_KHR_calibrated_timestamps" in txt or "VK_EXT_calibrated_timestamps" in txt
+                    res["pipeline_exec_props"] = "VK_KHR_pipeline_executable_properties" in txt
+                    if res["int_dot"] is None:
+                        res["int_dot"] = "VK_KHR_shader_integer_dot_product" in txt
+                    return res
+                if pref is None:
+                    res["error"] = f"requested device {device_selector!r} not found in vulkaninfo"
+                    return res
+            else:
+                err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+                res["error"] = f"vulkaninfo exited {proc.returncode}: {' | '.join(err_tail)}"
         except (subprocess.SubprocessError, OSError) as exc:
             res["error"] = f"vulkaninfo failed: {exc}"
     else:
         res["error"] = "vulkaninfo not found in PATH"
 
-    # Fallback to llama-bench --list-devices when vulkaninfo is unavailable
+    # Fallback to llama-bench --list-devices when vulkaninfo is unavailable or block didn't match
     if pref is not None:
         res["device"] = pref["name"]
         res["driver"] = f"{pref['id']} ({pref.get('matrix_cores', 'unknown')})"
@@ -700,6 +788,8 @@ def _validate_layer_k_schedule(raw: str) -> str:
 def _validate_repulsion_beta(val: float) -> str:
     if val != val or val < 0.0 or val > 100.0:
         raise SystemExit(f"ERROR: --loop-repulsion-beta must be finite in [0.0, 100.0], got {val}")
+    if val == 0.0:
+        val = 0.0
     return f"{val:g}"
 
 
@@ -707,31 +797,14 @@ def cmd_doctor(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     mem = get_mem_info_gib()
     smc = get_macsmc_telemetry()
-    vram_guard = get_live_vram_guard_gib()
     icd = resolve_coopmat_icd(getattr(args, "coopmat", False), allow_env=True)
     vk_env = None
     if icd is not None:
         vk_env = os.environ.copy()
         vk_env["VK_DRIVER_FILES"] = str(icd)
         vk_env["HK_ENABLE_COOPMAT"] = "1"
-    if vram_guard["gtt_free_gib"] is not None and vram_guard["gtt_free_gib"] < 0.05:
-        vk = {
-            "device": "AMD GPU (GTT exhausted)",
-            "driver": "amdgpu/radv",
-            "api": "skipped",
-            "push_descriptor": False,
-            "coopmat": False,
-            "external_memory_host": False,
-            "calibrated_timestamps": False,
-            "pipeline_exec_props": False,
-            "subgroup_size": 0,
-            "int_dot": None,
-            "all_devices": [],
-            "selected_id": None,
-            "error": "AMD GTT free < 50 MiB; skipped Vulkan probe to avoid amdgpu ttm_global_swapout lockup",
-        }
-    else:
-        vk = get_vulkan_summary(env=vk_env, device_selector=dev_sel)
+    vk = get_vulkan_summary(env=vk_env, device_selector=dev_sel)
+    vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
     is_apple = _is_apple_device(vk["device"], vk["driver"])
     is_apple_linux = is_apple and sys.platform != "darwin"
     cache_dir = _cache_dir()
@@ -771,8 +844,8 @@ def cmd_doctor(args):
     if vram_guard["free_gib"] is not None:
         gtt_note = f" (GTT free: {vram_guard['gtt_free_gib']:.2f} GiB)" if vram_guard["gtt_free_gib"] is not None else ""
         print(f"GPU Live VRAM   : {vram_guard['free_gib']:.2f} / {vram_guard['total_gib']:.2f} GiB free [{vram_guard['backend']}]{gtt_note}")
-        if vram_guard["gtt_free_gib"] is not None and vram_guard["gtt_free_gib"] < 0.5:
-            print("  WARNING: AMD GTT free < 0.5 GiB! Launching another GPU workload risks amdgpu ttm_global_swapout lockup.")
+    if vram_guard["gtt_free_gib"] is not None and vram_guard["gtt_free_gib"] < 0.5:
+        print("  WARNING: AMD GTT free < 0.5 GiB! Launching another GPU workload risks amdgpu ttm_global_swapout lockup.")
     if vram_guard["active_llm_units"] or vram_guard["active_llm_pids"]:
         print(f"Co-Resident LLMs: units={vram_guard['active_llm_units'] or 'none'} | llama-server pids={vram_guard['active_llm_pids'] or 'none'}")
     sys_w = f"{smc['system_w']:.1f} W" if smc["system_w"] is not None else "n/a"
@@ -1011,8 +1084,8 @@ def cmd_advise(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     model_path = require_model_file(args.model)
     mem = get_mem_info_gib()
-    vram_guard = get_live_vram_guard_gib()
     vk = get_vulkan_summary(device_selector=dev_sel)
+    vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
     is_apple = _is_apple_device(vk["device"], vk["driver"])
     is_apple_linux = is_apple and sys.platform != "darwin"
     peak_bw = detect_peak_bw(vk["device"])
@@ -1123,7 +1196,7 @@ def cmd_bench(args):
     model_path = require_model_file(args.model)
     bdir = find_sandrune_bin("llama-bench")
     vk = get_vulkan_summary(device_selector=dev_sel)
-    vram_guard = get_live_vram_guard_gib()
+    vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
     peak_bw = detect_peak_bw(vk["device"])
     total_b, n_shards, exp_shards = total_model_size_bytes(model_path)
     model_gb = total_b / (1024.0 ** 3)
@@ -1192,8 +1265,13 @@ def cmd_bench(args):
         print(p.stdout.strip())
 
     cm_active = args.coopmat or (resolve_coopmat_icd(False, allow_env=True) is not None)
+    if _is_apple_device(vk["device"], vk["driver"]):
+        on_label = "SANDRUNE ON (full Honeykrisp + push_desc + cache" + (" + AGX 0x6f coopmat)" if cm_active else ")")
+    else:
+        dev_lbl = vk["device"] if vk["device"] != "unknown" else "Vulkan"
+        on_label = f"SANDRUNE ON ({dev_lbl} tuned Vulkan + cache)"
     run_once(
-        "SANDRUNE ON (full Honeykrisp + push_desc + cache" + (" + AGX 0x6f coopmat)" if cm_active else ")"),
+        on_label,
         {},
         use_coopmat=args.coopmat,
         allow_env_cm=True,
@@ -1267,7 +1345,7 @@ def cmd_serve(args):
     engram_path = require_model_file(args.engram, check_gguf_magic=False) if args.engram else None
     if args.moe_k is not None and not (1 <= args.moe_k <= 256):
         raise SystemExit(f"ERROR: invalid --moe-k {args.moe_k} (must be 1..256)")
-    moe_k_sched = _validate_layer_k_schedule(args.moe_k_schedule) if getattr(args, "moe_k_schedule", None) else None
+    moe_k_sched = _validate_layer_k_schedule(args.moe_k_schedule) if getattr(args, "moe_k_schedule", None) is not None else None
     if args.loop_passes is not None and not (1 <= args.loop_passes <= 16):
         raise SystemExit(f"ERROR: invalid --loop-passes {args.loop_passes} (must be 1..16)")
     rep_beta = _validate_repulsion_beta(args.loop_repulsion_beta) if getattr(args, "loop_repulsion_beta", None) is not None else None
@@ -1276,7 +1354,7 @@ def cmd_serve(args):
     bdir = find_sandrune_bin("llama-server")
     vk = get_vulkan_summary(device_selector=dev_sel)
     mem = get_mem_info_gib()
-    vram_guard = get_live_vram_guard_gib()
+    vram_guard = get_live_vram_guard_gib(preferred_device=vk["device"])
     total = mem["total"]
     if total < 3.0:
         raise SystemExit(f"ERROR: cannot compute safe cgroup limits (detected MemTotal={total:.2f} GiB < 3.0 GiB)")
@@ -1370,7 +1448,8 @@ def cmd_serve(args):
     unit_name = f"sandrune-{args.alias}.service"
     unit_dir = Path.home() / ".config/systemd/user"
     unit_path = unit_dir / unit_name
-    gpu_desc = vk["device"] if vk["device"] != "unknown" else "Vulkan"
+    gpu_raw = vk["device"] if vk["device"] != "unknown" else "Vulkan"
+    gpu_desc = re.sub(r"[\x00-\x1f\x7f]+", " ", gpu_raw).strip().replace("%", "%%")
     unit_text = f"""[Unit]
 Description=Sandrune ({args.alias}, profile={profile}) on {gpu_desc} (:{args.port})
 After=network-online.target

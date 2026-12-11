@@ -5,13 +5,18 @@
 #include "../llama-impl.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 static thread_local int32_t g_minicpm5_active_passes_override = 0;
 
@@ -151,17 +156,6 @@ llama_model_minicpm5_moe::~llama_model_minicpm5_moe() {
         loop_ctx = nullptr;
     }
 }
-
-#include "../llama-impl.h"
-
-#include <algorithm>
-#include <cctype>
-#include <cerrno>
-#include <cstdint>
-#include <cstdlib>
-#include <stdexcept>
-#include <string>
-#include <vector>
 
 namespace kyanite_minicpm5_layer_k {
 
@@ -311,16 +305,6 @@ static void apply_if_configured(llama_hparams & hparams, const char * caller_fun
 }
 
 } // namespace kyanite_minicpm5_layer_k
-
-#include "../llama-impl.h"
-
-#include <cctype>
-#include <cerrno>
-#include <cmath>
-#include <cstdlib>
-#include <stdexcept>
-#include <string>
-#include <vector>
 
 namespace kyanite_minicpm5_repulsion {
 
@@ -953,18 +937,31 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
                     router_logits_in = ggml_sub(ctx0, router_logits_in, rep_pen);
                     cb(router_logits_in, "ffn_moe_logits_repulsed", slot);
                 }
-                // Match build_moe_ffn selection probabilities exactly and hand selected_experts_override
-                // directly to build_moe_ffn (zero duplicate top-k sort!).
-                ggml_tensor * sel_probs = (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX)
-                    ? ggml_soft_max(ctx0, router_logits_in)
-                    : ggml_sigmoid(ctx0, router_logits_in);
-                if (model.layers[slot].ffn_exp_probs_b != nullptr) {
-                    sel_probs = ggml_add(ctx0, sel_probs, model.layers[slot].ffn_exp_probs_b);
-                }
-                selected_experts_override = ggml_argsort_top_k(ctx0, sel_probs, (int32_t) k_il);
-
-                // Accumulate binary union mask of experts chosen in passes 0..pass_idx (skipped on final pass).
+                // Accumulate binary union mask of experts chosen in passes 0..pass_idx (skipped on final pass,
+                // allowing build_moe_ffn to run fused topk_moe directly on repulsed router_logits_in).
                 if (pass_idx + 1 < repulsion_eff_passes) {
+                    ggml_tensor * sel_probs = nullptr;
+                    switch ((llama_expert_gating_func_type) hparams.expert_gating_func) {
+                        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
+                            sel_probs = ggml_soft_max(ctx0, router_logits_in);
+                            break;
+                        case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:
+                            sel_probs = ggml_sigmoid(ctx0, router_logits_in);
+                            break;
+                        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
+                            sel_probs = router_logits_in;
+                            break;
+                        case LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS:
+                            sel_probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, router_logits_in));
+                            break;
+                        default:
+                            GGML_ABORT("unsupported expert_gating_func in minicpm5 repulsion");
+                    }
+                    if (model.layers[slot].ffn_exp_probs_b != nullptr) {
+                        sel_probs = ggml_add(ctx0, sel_probs, model.layers[slot].ffn_exp_probs_b);
+                    }
+                    selected_experts_override = ggml_argsort_top_k(ctx0, sel_probs, (int32_t) k_il);
+
                     const int64_t n_tok = router_logits_in->ne[1];
                     ggml_tensor * zeros_3d = ggml_fill(
                         ctx0, ggml_reshape_3d(ctx0, router_logits_in, 1, n_expert, n_tok), 0.0f);

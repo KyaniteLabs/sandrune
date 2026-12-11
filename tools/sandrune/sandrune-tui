@@ -227,6 +227,27 @@ def get_mem_info() -> MemInfo:
     return MemInfo()
 
 
+def _is_ascii_uint(s: str) -> bool:
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+def _read_amd_gtt_free_gib() -> float | None:
+    lowest: float | None = None
+    for card in sorted(glob.glob("/sys/class/drm/card*/device")):
+        gu = read_text(f"{card}/mem_info_gtt_used")
+        gt = read_text(f"{card}/mem_info_gtt_total")
+        if _is_ascii_uint(gu) and _is_ascii_uint(gt):
+            gtt_free = max(0, int(gt) - int(gu)) / (1024.0 ** 3)
+            if lowest is None or gtt_free < lowest:
+                lowest = gtt_free
+    return lowest
+
+
+def _is_apple_device(device_name: str, driver_name: str = "") -> bool:
+    s = f"{device_name} {driver_name}"
+    return ("Apple M" in s) or ("Honeykrisp" in s) or ("MTL" in s and sys.platform == "darwin")
+
+
 def get_thermal_info() -> ThermalInfo:
     info = ThermalInfo()
     for ps in sorted(glob.glob("/sys/class/power_supply/*")):
@@ -257,7 +278,7 @@ def get_thermal_info() -> ThermalInfo:
         elif hw_name in ("amdgpu", "steamdeck_hwmon", "dell_smm", "pwmfan", "ina3221"):
             for pwr in (f"{hw}/power1_average", f"{hw}/power1_input"):
                 v = read_text(pwr)
-                if v.isdigit():
+                if _is_ascii_uint(v):
                     w_val = int(v) / 1e6
                     if hw_name == "amdgpu" and info.heatpipe_w is None:
                         info.heatpipe_w = w_val
@@ -269,18 +290,18 @@ def get_thermal_info() -> ThermalInfo:
                 for ch in (1, 2, 3):
                     mv = read_text(f"{hw}/in{ch}_input")
                     ma = read_text(f"{hw}/curr{ch}_input")
-                    if mv.isdigit() and ma.isdigit():
+                    if _is_ascii_uint(mv) and _is_ascii_uint(ma):
                         total_mw += (int(mv) * int(ma)) / 1000.0
                 if total_mw > 0:
                     info.system_w = total_mw / 1000.0
             for fp in sorted(glob.glob(f"{hw}/fan*_input")):
                 fv = read_text(fp)
-                if fv.isdigit() and int(fv) > 0:
+                if _is_ascii_uint(fv) and int(fv) > 0:
                     info.fan_rpms.append(int(fv))
     if info.system_w is None:
         for ps in sorted(glob.glob("/sys/class/power_supply/BAT*")):
             pn = read_text(f"{ps}/power_now")
-            if pn.isdigit() and int(pn) > 0:
+            if _is_ascii_uint(pn) and int(pn) > 0:
                 info.system_w = int(pn) / 1e6
                 break
     if info.heatpipe_w is None and shutil.which("nvidia-smi"):
@@ -321,6 +342,15 @@ def get_vulkan_info() -> VulkanInfo:
     icd = detect_coopmat_icd()
     if icd is not None:
         vk.coopmat_icd = str(icd)
+
+    amd_gtt_free = _read_amd_gtt_free_gib()
+    if amd_gtt_free is not None and amd_gtt_free < 0.05:
+        vk.device = "AMD GPU (GTT exhausted)"
+        vk.driver = "amdgpu/radv"
+        vk.api = "skipped"
+        vk.error = "AMD GTT free < 50 MiB; skipped Vulkan probe to avoid amdgpu ttm_global_swapout lockup"
+        vk.coopmat_status = "READY" if icd is not None else "OFF"
+        return vk
 
     if shutil.which("vulkaninfo"):
         try:
@@ -364,13 +394,20 @@ def get_vulkan_info() -> VulkanInfo:
         if env_bin:
             cand_bins.append(Path(env_bin).expanduser() / "llama-bench")
         if cli_path is not None:
-            cand_bins.append(cli_path.resolve().parents[2] / "build-sandrune/bin/llama-bench")
+            resolved_cli = cli_path.resolve()
+            if len(resolved_cli.parents) >= 3:
+                cand_bins.append(resolved_cli.parents[2] / "build-sandrune/bin/llama-bench")
         cand_bins.extend([Path.cwd() / "build-sandrune/bin/llama-bench", Path("/opt/sandrune/bin/llama-bench")])
         for lb in cand_bins:
             if lb.is_file() and os.access(lb, os.X_OK):
                 try:
                     env_lb = os.environ.copy()
-                    env_lb["LD_LIBRARY_PATH"] = f"{lb.parent}:{env_lb.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+                    ld_parts = [str(lb.parent)]
+                    if (lb.parent.parent / "lib").is_dir():
+                        ld_parts.append(str(lb.parent.parent / "lib"))
+                    if env_lb.get("LD_LIBRARY_PATH"):
+                        ld_parts.append(env_lb["LD_LIBRARY_PATH"])
+                    env_lb["LD_LIBRARY_PATH"] = ":".join(ld_parts)
                     p = subprocess.run([str(lb), "--list-devices"], env=env_lb, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)
                     comb = (p.stdout or "") + "\n" + (p.stderr or "")
                     devs = re.findall(r"^\s*(Vulkan\d+|MTL\d+):\s*(.+?)\s*\((\d+)\s*MiB,", comb, flags=re.MULTILINE)
@@ -433,7 +470,7 @@ def get_systemd_units() -> list[ServiceUnit]:
         unit_name, load, active, sub = parts[0], parts[1], parts[2], parts[3]
         desc = parts[4].strip() if len(parts) > 4 else ""
         lower = unit_name.lower()
-        if not any(k in lower for k in ("sandrune-", "llama", "minicpm", "embeddinggemma")):
+        if not any(k in lower for k in ("sandrune-", "llama", "minicpm", "embeddinggemma", "qwen", "ollama")):
             continue
         units.append(ServiceUnit(
             name=unit_name.removesuffix(".service"),
@@ -640,7 +677,7 @@ def render_once(snap: Snapshot, use_color: bool = False) -> str:
 
     vk = snap.vulkan
     mem = snap.mem
-    is_apple = ("Apple M" in vk.device) or ("Honeykrisp" in vk.driver)
+    is_apple = _is_apple_device(vk.device, vk.driver)
     power_src, watts_s, fans_s = format_thermal_summary(snap.thermal, is_apple=is_apple)
     cm_tag = "0x6f" if is_apple else "CM"
     coop_badge = f"{cm_tag}:{vk.coopmat_status}"
@@ -859,7 +896,7 @@ def draw_dashboard(
     accent_b = accent | curses.A_BOLD
     vk = snap.vulkan
     mem = snap.mem
-    is_apple = ("Apple M" in vk.device) or ("Honeykrisp" in vk.driver)
+    is_apple = _is_apple_device(vk.device, vk.driver)
     power_src, watts_s, fans_s = format_thermal_summary(snap.thermal, is_apple=is_apple)
 
     # ── Top Header Bar ───────────────────────────────────────────────────────
@@ -966,7 +1003,8 @@ def draw_dashboard(
     draw_box(stdscr, mod_y, 0, mod_h, w, title=mod_title, border_attr=accent, title_attr=accent_b)
 
     # Column header
-    safe_addstr(stdscr, mod_y + 1, 2, f"{'SIZE':>9s}  {'UMA FIT':<12s}  MODEL", curses.A_BOLD | curses.A_DIM)
+    fit_col = "UMA FIT" if is_apple else "MEM FIT"
+    safe_addstr(stdscr, mod_y + 1, 2, f"{'SIZE':>9s}  {fit_col:<12s}  MODEL", curses.A_BOLD | curses.A_DIM)
     body_y = mod_y + 2
     visible_rows = max(1, mod_h - 3)
 

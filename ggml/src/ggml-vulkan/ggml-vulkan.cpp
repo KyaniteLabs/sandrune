@@ -803,7 +803,6 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     }
 #endif
 
-#if VK_HEADER_VERSION >= 287
     // Roll the scalar mul_mm BK loop on Asahi Linux; skip coopmat (0x6f has free GPRs for LDS/MMA pipelining), bf16, and mmq.
     static const bool agx_roll_cm1 = getenv("GGML_VK_AGX_ROLL_CM1") != nullptr && atoi(getenv("GGML_VK_AGX_ROLL_CM1")) != 0;
     if (ggml_vk_is_honeykrisp(device->driver_id) &&
@@ -819,7 +818,6 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
             shader_module_create_info = vk::ShaderModuleCreateInfo({}, spirv.size() * sizeof(uint32_t), spirv.data());
         }
     }
-#endif
 
     try {
         pipeline->shader_module = device->device.createShaderModule(shader_module_create_info);
@@ -6261,7 +6259,6 @@ vk_device ggml_vk_get_device(size_t idx) {
                 break;
             }
 
-#if VK_HEADER_VERSION >= 287
             // Honeykrisp driver for Asahi Linux doesn't report VK_VENDOR_ID_APPLE.
             // Check for Honeykrisp driver and force same configuration as the VK_VENDOR_ID_APPLE case.
             if (ggml_vk_is_honeykrisp(device->driver_id)) {
@@ -6276,7 +6273,6 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->mul_mat_id_m[i] = true;
                 device->mul_mat_id_s[i] = !disable_agx_s;
             }
-#endif
 
             device->mul_mat_l_int[i]    = device->mul_mat_l[i];
             device->mul_mat_m_int[i]    = device->mul_mat_m[i];

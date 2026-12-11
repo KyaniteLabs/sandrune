@@ -202,7 +202,7 @@ Sandrune `v0.5.1` adds Vulkan header portability (`1.3.204` through `1.4.363`), 
 | **NVIDIA RTX 2060 Max-Q** | `Q4_K` `n=1` (`K=14336` / `K=4096`) | `220.95` / `68.47 us` | **`160.63` / `47.93 us`** | **`+37.6%`** / **`+42.9%`** |
 | **NVIDIA RTX 2060 Max-Q** | `Q5_K` / `IQ4_XS` / `MXFP4` `n=1` | `257.62` / `271.04` / `312.94 us` | **`204.87` / `223.18` / `238.66 us`** | **`+25.7%`** / **`+21.4%`** / **`+31.1%`** |
 | **NVIDIA RTX 2060 Max-Q** | `Q3_K` (zero-`i2f`) / `Q8_0` (`95.5%` bus) / `Q4_0` (`93.6%` bus) | `301.28` / `279.27` / `301.03 us` | **`229.32` / `247.33` / `133.89 us`** | **`+31.4%`** / **`+12.9%`** / **`2.25x`** |
-| **NVIDIA RTX 2060 Max-Q** | MoE `MUL_MAT_ID` `q4_K` `128x8` (`n=32` / `n=128`) | `3.16 ms` (`TPE=0`) / `6.72 ms` (`v0.5.0`) | **`1.82 ms` / `3.61 ms`** | **`1.73x`** (`n=32`) / **`1.86x`** (`n=128`) |
+| **NVIDIA RTX 2060 Max-Q** | MoE `MUL_MAT_ID` `q4_K` `128x8` (`n=32` / `n=128`) | `3,161 us` (`TPE=0`) / `6,720 us` (`v0.5.0`) | **`1,823 us` / `3,610 us`** | **`1.73x`** (`n=32`) / **`1.86x`** (`n=128`) |
 | **Intel UHD CML GT2** *(Mesa ANV `SIMD16`, no `DP4A`)* | `Q1_0` / `Q4_K` / `Q5_K` `n=1` | `1,557.8` / `3,715.1` / `4,468.5 us` | **`571.6` / `2,497.6` / `3,157.5 us`** | **`2.73x`** / **`+48.7%`** / **`+41.5%`** |
 | **Intel UHD CML GT2** | MoE `MUL_MAT_ID` `q4_K` `128x8` (`n=64` / `n=128`) | `228.44` / `224.26 ms` (`TPE=0`) | **`55.29` / `112.12 ms`** | **`4.13x`** / **`2.00x`** |
 | **AMD VanGogh RDNA2** *(Steam Deck `RADV`, `fp16: dot2` + `DP4A`)* | `Q2_K` `n=1` (`DP4A`) & `IQ4_XS` `n=1` (protected FP16) | `693.02 us` (`Q2_K`) / `799.74 us` (`IQ4_XS` `MMVQ`) | **`502.50 us` (`Q2_K`) / `497.84 us` (`IQ4_XS`)** | **`+37.9%`** (`Q2_K`) / **`+60.6%`** (`IQ4_XS` vs `MMVQ`) |
@@ -273,8 +273,9 @@ Sandrune `v0.5.1` adds Vulkan header portability (`1.3.204` through `1.4.363`), 
 
 | Capability | CLI / Env Flag | What It Does |
 | :--- | :--- | :--- |
-| **MoE Width Scaling** | `sandrune serve --moe-k <k>` (`--override-kv <arch>.expert_used_count=int:<k>`) | Adjusts active experts per token at runtime with zero retraining and zero extra RAM. |
-| **Looped Depth (`.kloop` v2)** | `--loop <file.kloop> --loop-passes <T>` (`LFM2_LOOP_ADAPTER` / `LFM2_LOOP_PASSES`) | Runs `T=1..16` recurrent core passes (`T=2` default escalation) with zero extra VRAM weight copies. |
+| **MoE Width & Layer `k(l)` Scaling** | `sandrune serve --moe-k <k>` / `--moe-k-schedule <k0,k1,...>` (`MINICPM5_LAYER_K_SCHEDULE`) | Adjusts uniform or per-layer active experts at runtime with zero retraining and zero extra RAM. |
+| **Looped Depth (`.kloop` v2)** | `--loop <file.kloop> --loop-passes <T> --loop-repulsion-beta <B>` (`LFM2_LOOP_*` / `MINICPM5_LOOP_*`) | Runs `T=1..16` recurrent core passes (`T=2` default escalation) with optional cross-pass expert repulsion and zero extra VRAM weight copies. |
+| **Multi-GPU Device Selection** | `sandrune doctor\|advise\|bench\|prof\|serve --device auto\|Vulkan0\|Vulkan1\|MTL0` | Selects a specific GPU (default `auto` prefers Apple Silicon or discrete GPUs over integrated GPUs) with live VRAM/GTT pre-flight checks. |
 | **Engram v2 Memory (`.keng`)** | `--engram <file.keng>` (`KYANITE_ENGRAM_PATH`) | Attaches CPU-resident Q8 lookup memory tables served from Firestorm L2/UMA with zero GPU VRAM overhead. |
 | **Multimodal VLM & Omni** | `--mmproj <mmproj.gguf>` (`llama-mtmd-cli` / `llama-server`) | Vision & omni models (`LFM3-VL-2B`, `LFM3-Omni-2B`, `Qwen3-VL`, `Gemma4-VL`). |
 | **Audio, TTS & Embeddings** | 185 model architectures in `src/llama-arch.cpp` | Serves dense, sparse MoE, hybrid SSM/GDN, VLM, TTS, and OpenAI `/v1/embeddings`. |
@@ -286,7 +287,7 @@ Sandrune `v0.5.1` adds Vulkan header portability (`1.3.204` through `1.4.363`), 
 
 ### 1. Build Sandrune on Asahi / Omarchy Linux
 
-Requires `cmake`, `make` (or `ninja`), `vulkan-headers`, `vulkan-icd-loader`, `glslc` (from `shaderc`), and `mesa` (`vulkan-asahi`).
+Requires `cmake`, `make` (or `ninja`), `vulkan-headers`, `vulkan-icd-loader`, `glslc` (from `shaderc`), and a Vulkan ICD (`mesa` / `vulkan-asahi` on Apple Silicon ARM64, `vulkan-radeon` on AMD, `vulkan-intel` on Intel, or the NVIDIA Vulkan driver).
 
 ```bash
 git clone https://github.com/KyaniteLabs/sandrune.git

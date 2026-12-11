@@ -577,16 +577,28 @@ def run_hypothesis_fuzz():
         except SystemExit:
             pass
 
-    # 4.8 Repulsion beta only accepts finite floats in [0.0, 100.0]
+    # 4.8 Repulsion beta only accepts finite floats in [0.0, 100.0] and normalizes -0.0 -> "0"
     @settings(max_examples=200)
     @given(st.floats(allow_nan=True, allow_infinity=True))
     def prop_repulsion_beta(val: float):
         try:
             out = cli._validate_repulsion_beta(val)
+            assert not out.startswith("-"), f"Negative string emitted: {out!r}"
             fval = float(out)
             assert fval == fval and 0.0 <= fval <= 100.0
         except SystemExit:
             pass
+
+    assert cli._validate_repulsion_beta(-0.0) == "0"
+    assert not cli._is_ascii_uint("¹") and not cli._is_ascii_uint("") and cli._is_ascii_uint("42")
+    try:
+        cli._validate_layer_k_schedule("")
+        raise AssertionError("Empty --moe-k-schedule was NOT rejected!")
+    except SystemExit:
+        pass
+    assert cli._select_vulkan_gpu_block("GPU0:\n\tdeviceName = llvmpipe\nGPU1:\n\tdeviceName = NVIDIA RTX 2060\n", "Vulkan0", preferred_name="NVIDIA RTX 2060").startswith("GPU1:")
+    assert cli._select_vulkan_gpu_block("GPU0:\n\tdeviceName = Foo\n", "Vulkan9") is None
+    assert cli._select_vulkan_gpu_block("GPU0:\n\tdeviceName = Foo\n", "CPU") is None
 
     # 4.9 Vulkan apiVersion parser handles both "1.4.350" and "4206843 (1.3.251)" formats
     @settings(max_examples=100)
