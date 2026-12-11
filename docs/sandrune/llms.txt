@@ -5,7 +5,7 @@
 ## Documentation
 
 - [Sandrune Engineering Docs Hub](INDEX.md): Master navigation hub with quick-lookup table mapping common engineering and ops questions to exact files and commands.
-- [Sandrune Master Parity Blueprint](MAC-PARITY-BLUEPRINT.md): Silicon inventory, Tier 1–2 optimization levers, model compatibility matrix, live M1 Pro hardware receipts (§7–§8), and Formal Verification / `end-to-end QA` / `code cleanup` / Multi-Pass Audit sign-off (§9).
+- [Sandrune Master Parity Blueprint](MAC-PARITY-BLUEPRINT.md): Silicon inventory, Tier 1–2 optimization levers, model compatibility matrix, live M1 Pro hardware receipts (§7–§10), and Formal Verification, End-to-End QA & Multi-Pass Audit sign-off.
 - [Mesa Honeykrisp `VK_KHR_cooperative_matrix` RFC](MESA-HONEYKRISP-COOPMAT-RFC.md): Exact AGX `0x6f` lane bijection, 13-file (`+543/-5` lines) Mesa patch breakdown, 3 advertised configs (`8×8×8` & `16×16×16`), compiler/RA/pack guards, local build recipe, upstream MR items, and `drm/asahi` `VK_EXT_external_memory_host` roadmap.
 
 ## Patches

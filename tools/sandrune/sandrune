@@ -79,9 +79,12 @@ SANDRUNE_OVERRIDE_VARS = (
     "GGML_VK_Q1_0_POPCNT",
     "GGML_VK_Q1_0_LUT4",
     "GGML_VK_Q1_0_BITS",
+    "GGML_VK_Q1_0_MM_MIN_N",
     "GGML_VK_AGX_CORES",
     "GGML_VK_AGX_SMALL_M_LARGE",
+    "GGML_VK_AGX_ROLL_CM1",
     "GGML_VK_MOE_VEC_MAX_TPE",
+    "GGML_VK_FORCE_FA_FLIP",
 )
 
 
@@ -483,7 +486,12 @@ def cmd_models(args):
     exts = {".gguf", ".kloop", ".keng"}
 
     for root in dirs:
-        for f in root.rglob("*"):
+        try:
+            entries = list(root.rglob("*"))
+        except OSError as exc:
+            print(f"WARN: skipping unreadable dir {root}: {exc}", file=sys.stderr)
+            continue
+        for f in entries:
             if f.suffix.lower() not in exts:
                 continue
             if "ggml-vocab" in f.name.lower():
@@ -646,7 +654,7 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                     )
                 ):
                     meta[k] = v
-    except (OSError, EOFError, struct.error, ValueError):
+    except (OSError, EOFError, struct.error, ValueError, OverflowError):
         pass
     return meta
 
@@ -684,8 +692,8 @@ def cmd_advise(args):
         print(f"Est. Decode  : ~{est_tps:.0f} t/s roofline estimate on {vk['device']} (~{peak_bw:.0f} GB/s)")
 
     print("Recommendations:")
+    is_1bit = any(t in model_path.name.upper() for t in ("IQ1_", "Q1_0"))
     if fit == "OOM_RISK":
-        is_1bit = any(t in model_path.name.upper() for t in ("IQ1_", "Q1_0"))
         if is_1bit:
             print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe UMA budget ({safe_budget:.1f} GiB) even at 1-bit -> use a smaller parameter class (<= 27B Q1_0 / <= 15B Q4_K_M).")
         else:
@@ -695,7 +703,7 @@ def cmd_advise(args):
     elif is_1bit:
         print("  [KV]    Clean UMA fit -> use -ctk q8_0 -ctv q8_0 -fa on (Q1_0 popcount decode runs on stock Mesa; no --coopmat needed).")
     else:
-        print("  [KV]    Clean UMA fit -> use -ctk q8_0 -ctv q8_0 -fa on; enable `--coopmat` for 2.05x..2.65x AGX 0x6f prefill.")
+        print("  [KV]    Clean UMA fit -> use -ctk q8_0 -ctv q8_0 -fa on; enable `--coopmat` for 1.32x..2.65x AGX 0x6f prefill (2.09x..2.65x dense).")
     if n_exp > 1 and k_used > 0:
         hi_k = min(n_exp, k_used + max(2, k_used // 3))
         print(f"  [WIDTH] Sparse MoE detected ({n_exp} experts, default k={k_used}) -> test `--moe-k {hi_k}` for higher coding/reasoning accuracy (zero retraining, zero extra RAM).")
@@ -1011,10 +1019,11 @@ def cmd_preload(args):
     if not cmd or not cmd[0]:
         raise SystemExit("Usage: sandrune preload [--coopmat] -- <command> [args...]")
     bdir = None
-    for d in BIN_DIRS_DEFAULT:
+    candidates = ([os.environ["SANDRUNE_BIN_DIR"]] if os.environ.get("SANDRUNE_BIN_DIR", "").strip() else []) + SANDRUNE_BIN_FALLBACKS
+    for d in candidates:
         dp = Path(d).expanduser()
         if any((dp / lib).is_file() or (dp.parent / "lib" / lib).is_file() for lib in ("libsandrune.so", "libggml-vulkan.so")):
-            bdir = dp
+            bdir = dp.resolve()
             break
     if bdir is None:
         bdir = find_sandrune_bin("llama-bench")

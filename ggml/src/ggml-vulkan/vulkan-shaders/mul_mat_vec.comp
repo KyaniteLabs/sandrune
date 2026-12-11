@@ -33,9 +33,10 @@ void init_agx_pair_lut() {
             float16_t(kvalues_mxfp4_const[i & 15u]) * float16_t(0.5),
             float16_t(kvalues_mxfp4_const[i >> 4u]) * float16_t(0.5));
 #elif defined(DATA_A_IQ4_NL)
+        // Pre-scale by 1/128 (exact power of 2 in FP16) so 4-term f16vec2 dot stays safe up to |b| ~ 16,500.
         sh_agx_pair[i] = f16vec2(
-            float16_t(kvalues_iq4nl_const[i & 15u]),
-            float16_t(kvalues_iq4nl_const[i >> 4u]));
+            float16_t(kvalues_iq4nl_const[i & 15u]) * float16_t(0.0078125),
+            float16_t(kvalues_iq4nl_const[i >> 4u]) * float16_t(0.0078125));
 #else
         sh_agx_pair[i] = f16vec2(
             float16_t(int(i & 15u) - 8),
@@ -90,7 +91,8 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         b10[j] = f16vec2(bv1.xy);
         b11[j] = f16vec2(bv1.zw);
     }
-    const f16vec2 c1152 = f16vec2(-1152.0);
+    // 0x4800 has exp=18 (8.0, ULP=1/128): fp16(0x4800 | (q^0x80)) - 9.0 == q_signed / 128.0 (exact power of 2; safe up to |b| ~ 16,384).
+    const f16vec2 c9 = f16vec2(-9.0);
     uint ibi = first_row*p.ncols;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint ib = (ibi + col)/QUANT_K;
@@ -100,11 +102,11 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         const uint p1 = (uint(uint16_t(data_a_packed16[a_offset + ib].qs[qoff + 1u])) ^ 0x8080u);
         const uint p2 = (uint(uint16_t(data_a_packed16[a_offset + ib].qs[qoff + 2u])) ^ 0x8080u);
         const uint p3 = (uint(uint16_t(data_a_packed16[a_offset + ib].qs[qoff + 3u])) ^ 0x8080u);
-        const f16vec2 v00 = unpackFloat2x16(((p0 & 0x00FFu) | ((p0 & 0xFF00u) << 8u)) | 0x64006400u) + c1152;
-        const f16vec2 v01 = unpackFloat2x16(((p1 & 0x00FFu) | ((p1 & 0xFF00u) << 8u)) | 0x64006400u) + c1152;
-        const f16vec2 v10 = unpackFloat2x16(((p2 & 0x00FFu) | ((p2 & 0xFF00u) << 8u)) | 0x64006400u) + c1152;
-        const f16vec2 v11 = unpackFloat2x16(((p3 & 0x00FFu) | ((p3 & 0xFF00u) << 8u)) | 0x64006400u) + c1152;
-        const FLOAT_TYPE d = FLOAT_TYPE(data_a[a_offset + ib].d);
+        const f16vec2 v00 = unpackFloat2x16(((p0 & 0x00FFu) | ((p0 & 0xFF00u) << 8u)) | 0x48004800u) + c9;
+        const f16vec2 v01 = unpackFloat2x16(((p1 & 0x00FFu) | ((p1 & 0xFF00u) << 8u)) | 0x48004800u) + c9;
+        const f16vec2 v10 = unpackFloat2x16(((p2 & 0x00FFu) | ((p2 & 0xFF00u) << 8u)) | 0x48004800u) + c9;
+        const f16vec2 v11 = unpackFloat2x16(((p3 & 0x00FFu) | ((p3 & 0xFF00u) << 8u)) | 0x48004800u) + c9;
+        const FLOAT_TYPE d = FLOAT_TYPE(data_a[a_offset + ib].d) * FLOAT_TYPE(128.0);
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             const f16vec2 acc = fma(b00[j], v00, fma(b01[j], v01, fma(b10[j], v10, b11[j] * v11)));
             temp[j][n] = fma(d, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
@@ -150,7 +152,11 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint ib = (ibi + col) / QUANT_K;
         ibi += p.ncols;
+#if defined(DATA_A_IQ4_NL)
+        const FLOAT_TYPE d = FLOAT_TYPE(data_a[a_offset + ib].d) * FLOAT_TYPE(128.0);
+#else
         const FLOAT_TYPE d = FLOAT_TYPE(data_a[a_offset + ib].d);
+#endif
         const uint p0 = uint(data_a_packed16[a_offset + ib].qs[iqs >> 1u]);
         const uint p1 = uint(data_a_packed16[a_offset + ib].qs[(iqs >> 1u) + 1u]);
         const f16vec2 v0 = sh_agx_pair[p0 & 0xFFu];

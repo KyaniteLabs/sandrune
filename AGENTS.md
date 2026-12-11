@@ -23,9 +23,9 @@ sandrune doctor --coopmat && sandrune-tui --once
 | `ggml/src/ggml-vulkan/ggml-vulkan-common.h` | Shared Vulkan helpers, Honeykrisp detection, env helpers |
 | `ggml/src/ggml-vulkan/ggml-vulkan-types.h` | Device capability flags (`mul_mat_l`, `mul_mat_id_l`, pipeline cache state) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp` & `mul_mm_funcs.glsl` | Hoisted `cache_b_col`, Row-Major `buf_b_rm` (1 coalesced `vec2` `coopMatLoad`), `coopmat_stage` aliased onto `buf_a` for `f16acc` (`32.0 KiB` exact at `BK=64`), `loadc_b < BN` bounds guard, single-`uvec4` zero-`i2f` `Q4_K` and FP16 `Q8_0` `load_a_to_shmem` |
-| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp` .. `q6_k.comp`, `mul_mat_vec.comp`, `types.glsl` | 8-lane 128-bit `uvec4` `Q4_K`/`Q5_K` (`111.1 GB/s`), zero-`i2f` `unpackFloat2x16` `Q2_K`/`Q3_K`/`Q8_0`, unhoisted `Q4_0`, 16-lane `pack32` `Q6_K` (`0` spills) |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp` .. `q6_k.comp`, `mul_mat_vec.comp`, `types.glsl` | 8-lane 128-bit `uvec4` `Q4_K`/`Q5_K` (`115.1` / `108.0 GB/s`), zero-`i2f` `unpackFloat2x16` `Q2_K`/`Q3_K`/`Q8_0`, unhoisted `Q4_0`, `IQ4_NL` pair-LUT, 16-lane `pack32` `Q6_K`, portable `gl_Subgroup*` (`0` spills) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_pc.comp` | Default `Q1_0` Zero-`pcw` Two's-Complement Bit-Plane Popcount matvec shader (SB8 `144 B`) |
-| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_q1_0_pc.comp` | `Q1_0` batched matmul popcount shader (`n >= GGML_VK_Q1_0_MM_MIN_N`, 1-row streaming `111` GPRs / `896` threads/core) |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_q1_0_pc.comp` | `Q1_0` batched matmul popcount shader (`n >= GGML_VK_Q1_0_MM_MIN_N`, outer-loop-`c` `sh_p` reuse for `50+ t/s` `Bonsai-27B` `pp512`) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/quantize_q1_0_planes.comp` | Activation bit-plane packing shader for `Q1_0` (`B=4/6/8`) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q1_0_lut4.comp` | Opt-in (`GGML_VK_Q1_0_LUT4=1`) T-MAC 4-bit LUT TG-SRAM shader (falsified vs Popcount; keep opt-in) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp` | Multi-subgroup BitNet b1.58 `TQ1_0` matvec shader |
@@ -60,7 +60,7 @@ cmake --build build-sandrune -j "$(nproc)"
 # Stock Honeykrisp
 ./build-sandrune/bin/test-backend-ops test -b Vulkan0
 
-# With isolated Mesa 27.0 AGX 0x6f coopmat ICD (full 15,268-op matrix)
+# With isolated Mesa 27.0 AGX 0x6f coopmat ICD (full 25,721-op matrix)
 VK_DRIVER_FILES="$SANDRUNE_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
   ./build-sandrune/bin/test-backend-ops test -b Vulkan0
 
@@ -73,7 +73,7 @@ VK_DRIVER_FILES="$SANDRUNE_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
   ./build-sandrune/bin/test-backend-ops test -b Vulkan0 -o FLASH_ATTN_EXT
 ```
 
-### Run Formal Verification Suite (`8 / 8` Proofs)
+### Run Formal Verification Suite (`12 / 12` Checks)
 
 ```bash
 uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py
@@ -194,8 +194,8 @@ Violating any invariant below causes silent numerical corruption, major regressi
 
 Run every applicable gate and report exact pass counts:
 
-1. **Vulkan backend / shader change:** Run `test-backend-ops test -b Vulkan0` (both stock and `HK_ENABLE_COOPMAT=1` if touching matmul/MoE/FlashAttention) and confirm `0` failures (`15,268 / 15,268` for full coopmat sweep).
+1. **Vulkan backend / shader change:** Run `test-backend-ops test -b Vulkan0` (both stock and `HK_ENABLE_COOPMAT=1` if touching matmul/MoE/FlashAttention) and confirm `0` failures (`25,721 / 25,721` on both backends).
 2. **Performance change:** Run `sandrune bench --coopmat --compare-stock` or `test-backend-ops perf` and report exact `us`, `GFLOPS`/`TFLOPS`, or `t/s` deltas. Check `SANDRUNE_PROF=1` for `0` register spills on AGX.
-3. **Formal invariant / CLI / cache / `0x6f` change:** Run `uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py` (`8 / 8` PASS, `0` counterexamples).
+3. **Formal invariant / CLI / cache / `0x6f` change:** Run `uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py` (`12 / 12` PASS, `0` counterexamples).
 4. **Model loader / UMA change:** Verify `0` duplicate page-cache pages with `mincore()` on a GGUF load.
 5. **Server / E2E change:** Verify `llama-server` HTTP + SSE + mid-stream cancel + `SIGTERM`, `/v1/embeddings` (`norm=1.0000`), and hostile `VkPipelineCache` recovery.

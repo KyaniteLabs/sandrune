@@ -44,7 +44,6 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
-import sys
 from collections import deque
 from pathlib import Path
 
@@ -57,13 +56,11 @@ from z3 import (
     BitVecVal,
     Bool,
     Extract,
-    ForAll,
     If,
     Int,
     Not,
     Or,
     Solver,
-    Sum,
     ZeroExt,
     unsat,
 )
@@ -287,7 +284,7 @@ def z3_prove_agx_ra_non_overlap():
     s = Solver()
     av, bv, cv, dv = Int("av"), Int("bv"), Int("cv"), Int("dv")
     dn = Int("dn")
-    k0, k1, k2 = Bool("k0"), Bool("k1"), Bool("k2")
+    k2 = Bool("k2")
     eq20, eq21 = Bool("eq20"), Bool("eq21")
 
     def overlaps(x, xn, y, yn):
@@ -607,14 +604,20 @@ def z3_prove_v05_zero_i2f_identities():
     for x in range(256):
         signed_x = x - 256 if x >= 128 else x
         assert f16_from_u16(0x6400 | (x ^ 0x80)) - 1152.0 == float(signed_x)
+        # Q8_0 scaled matvec: 0x4800 has exp=18 (8.0, ULP=1/128) -> val - 9.0 == signed_x / 128.0 exact
+        assert (f16_from_u16(0x4800 | (x ^ 0x80)) - 9.0) * 128.0 == float(signed_x)
         assert f16_from_u16(0x6400 | (x & 0x0F)) - 1024.0 == float(x & 0x0F)
         assert f16_from_u16(0x5400 | (x & 0xF0)) - 64.0 == float(x >> 4)
+        # Q2_K scaled matvec: 0x5400 | sc (sc in 0..15) -> val - 64.0 == sc / 16.0 exact
+        assert (f16_from_u16(0x5400 | (x & 0x0F)) - 64.0) * 16.0 == float(x & 0x0F)
     for qs in range(4):
         for hm in range(2):
             assert f16_from_u16(0x6400 | (qs | (hm << 2))) - 1028.0 == float(qs - 4 * (1 - hm))
     for q6 in range(64):
         assert f16_from_u16(0x6400 | q6) - 1056.0 == float(q6 - 32)
-    print("[PASS] Z3 Model 1.6: zero-i2f FP16 bit-cast identities (Q8_0 XOR-0x80, Q4_K 0x6400/0x5400, Q3_K, Q6_K) exact across 100% of inputs")
+        # Q3_K scaled matvec: 0x5000 has exp=20 (32.0, ULP=1/32) -> val - 33.0 == (sc - 32) / 32.0 exact
+        assert (f16_from_u16(0x5000 | q6) - 33.0) * 32.0 == float(q6 - 32)
+    print("[PASS] Z3 Model 1.6: zero-i2f FP16 bit-cast & power-of-2 overflow-safe scaling identities (Q8_0, Q4_K, Q3_K, Q2_K, Q6_K) exact across 100% of inputs")
 
 
 def z3_prove_coopmat_stage_alias_and_shmem():

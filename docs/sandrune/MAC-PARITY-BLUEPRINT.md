@@ -252,7 +252,7 @@ Executed via `uv run --with z3-solver --with hypothesis --with sympy python3 too
 7. **SymPy 3.1:** `Q1_0` SB8 stride `144 B` (`n * 144 mod 16 == 0 ∀ n >= 0`) and textbook IEEE-754 FP32 Higham bound `gamma_256 = 1.53e-05` (`K=256`, F32-acc only).
 8. **Hypothesis 4.1:** `1,700` CLI input-hygiene fuzz cases passed directly against `tools/sandrune/sandrune` (`systemd_quote_arg`, `systemd_env_line`, control-char rejection, `validate_host`, and `ALIAS_RE`).
 
-### 9.3 Hostile end-to-end QA E2E & code cleanup Sign-Off
+### 9.3 Hostile End-to-End QA & Code Cleanup Sign-Off
 - **Hostile E2E Verification:** Verified live `llama-server` chat serving, embeddings (`embeddinggemma-2-Q8_0`), multimodal vision (`LFM3-VL-2B` + `mmproj` via `libmtmd.so`), and self-healing `VkPipelineCache` recovery against corrupt/truncated `$XDG_CACHE_HOME/sandrune/vk_pipeline_cache_*.bin` inputs.
 - **code cleanup Pass (`3ffd14c6`):** Extracted shared `ggml_vk_agx_tuning_disabled()` and `ggml_vk_q1_0_popcnt_disabled()` helpers, eliminated silent `catch (...)` blocks in `VkPipelineCache` load/save with explicit `GGML_LOG_WARN` diagnostics + automatic empty-cache reset + `.tmp` cleanup on failure, and achieved `0` compiler warnings.
 - **Multi-Pass Code & Spec Audit:**
@@ -292,7 +292,7 @@ All measurements below were captured contention-free (`SLOT_BUSY=False` start & 
   - `MiniCPM5-15B-A2.5B-Q4_K_M` (`8.49 GiB`, MoE): `pp512` `155.54` -> **`205.60 ± 1.60 t/s` (`1.32x`)**, `tg64` `34.05` (stock) / **`35.20 ± 0.03 t/s`** (`0x6f`).
   - `LFM2.5-24B-A2B-UD-Q3_K_XL` (`10.19 GiB`, MoE): `pp512` `142.38` -> **`248.90 ± 0.61 t/s` (`1.75x`)**, `tg64` `33.09` / **`33.17 ± 0.34 t/s`**.
   - `Inkling-2-Mini-UD-Q2_K_XL` (`8.50 GiB`, 26.07B `inkling2_loop`): `pp512` `50.24` -> **`82.81 ± 0.06 t/s` (`1.65x`)**, `tg64` `8.93` / **`9.15 ± 0.06 t/s`**.
-  - `Bonsai-27B-Q1_0` (`3.53 GiB`, 26.90B 1-bit): Stock Mesa `pp512` **`41.43 ± 0.01 t/s`** (`+24.5%` vs `v0.4`), `tg64` **`15.78 ± 0.12 t/s`** (`15.94 ± 0.22 t/s` on `0x6f`).
+  - `Bonsai-27B-Q1_0` (`3.53 GiB`, 26.90B 1-bit): Stock Mesa `pp512` **`50.08`–`50.52 t/s`**, `tg64` **`15.53`–`15.83 t/s`** (reverted `mul_mm_q1_0_pc.comp` 1-row streaming after catching a `-20%` `50.52 -> 40.03 t/s` real-model `pp512` regression).
 - **MoE `MUL_MAT_ID` (`n_mats=128, n_used=8, m=768, k=2048`):**
   - `q8_0` `n=512` prefill: **`1.05 TFLOPS`**.
   - `q4_K` `n=512` prefill: `566.1` (`v0.4`) -> **`846.11 GFLOPS` (`+49.4%`)**.
@@ -305,7 +305,8 @@ All measurements below were captured contention-free (`SLOT_BUSY=False` start & 
   - `Q5_K` (`1,024` threads, `0` spills): `624.76 -> 373.89 us` (**`+67.1%`**, **`108.0 GB/s`**).
   - `IQ4_NL` (pair-LUT): **`332.57 us`** (**`99.3 GB/s`**); `Q4_0`: **`332.98 us`** (**`99.2 GB/s`**); `Q8_0`: **`637.45 us`** (**`97.9 GB/s`**).
   - `Q3_K` (`87` GPRs, `0` spills, `sg2_nr6`): `887.96 -> 514.27 us` (**`+72.7%`**); `Q2_K`: `651.20 -> 489.70 us` (**`+33.0%`**); `Q6_K`: `591.55 -> 510.98 us` (**`+15.8%`**).
-- **`Q1_0` Prefill Occupancy (`mul_mm_q1_0_pc.comp`):** 1-row streaming dropped GPRs `143 -> 111` (`-32` GPRs), raising occupancy `704 -> 896` threads/core (`+27.3%`), `0` spills (`29.84 ms` / `2.02 TFLOPS` at `n=512`; `Bonsai-27B-Q1_0` `pp512 = 41.43 t/s`). Contention-free `Q1_0` matvec: **`91.71 us`** (`1.28 TFLOPS`, `B=8`) / `81.75 us` (`1.44 TFLOPS`, `B=4`).
+- **`Q1_0` Contention-Free Matvec:** **`91.71 us`** (`1.28 TFLOPS`, `B=8`) / `81.75 us` (`1.44 TFLOPS`, `B=4`).
+- **Overflow-Safe Power-of-2 FP16 Scaling Across K-Quants & `Q8_0`/`IQ4_NL`:** `Q8_0` uses `0x48004800u` + `-9.0` + `d * 128.0` (`|b| < 16,384`), `IQ4_NL` pre-scales `sh_agx_pair` by `1/128` (`|b| < 16,500`), `Q3_K` uses `0x50005000u` + `-33.0` + `d * 32.0` (`|b| < 2,048`), `Q2_K` uses `0x54005400u` + `-64.0` + `dm * 16.0` (`|b| < 2,911`), `Q4_K` high nibbles use `0x54005400u` + `-64.0`, and `Q5_K` promotes `plo`/`phi` at midpoint (`|b| < 528`). All zero-`i2f` identities proved exact by Z3 Model 1.6.
 - **Auto GPU Core Detection (`ggml_vk_agx_detect_cores`):** Replaced hardcoded `14u` with `/proc/device-tree/compatible` (`apple,t8103` M1=8 through M4/M3 IDs `t8132`/`t6040`/`t6041` + `G13..G16` fallback; `GGML_VK_AGX_CORES` override preserved). Guarded `agx_small_m_large` with `!ggml_vk_agx_tuning_disabled()`. Deleted 3 stray `.bak*` shader files.
 
 ### 10.3 `v0.5.0` Correctness, True CPU-NEON WikiText-2 KLD, Hostile E2E & Honest Falsifications

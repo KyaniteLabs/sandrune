@@ -77,6 +77,11 @@ void calc_superblock_n1(const uint a_offset, const uint b_offset, const uint iti
             plo = fma(unpackFloat2x16((ql & 0x001F001Fu) | 0x64006400u) + c1024, ble1, fma(unpackFloat2x16(((ql >> 8u) & 0x001F001Fu) | 0x64006400u) + c1024, blo1, plo));
             phi = fma(unpackFloat2x16((qh & 0x001F001Fu) | 0x64006400u) + c1024, bhe1, fma(unpackFloat2x16(((qh >> 8u) & 0x001F001Fu) | 0x64006400u) + c1024, bho1, phi));
         }
+        // Promote at midpoint so each f16vec2 accumulates at most 4 terms (2x outlier headroom, |b| < 528).
+        FLOAT_TYPE dlo = FLOAT_TYPE(plo.x) + FLOAT_TYPE(plo.y);
+        FLOAT_TYPE dhi = FLOAT_TYPE(phi.x) + FLOAT_TYPE(phi.y);
+        plo = f16vec2(0.0);
+        phi = f16vec2(0.0);
         {
             const uint32_t w = qv.z; const uint32_t h = qhv.z >> qh_shift;
             const uint32_t ql = ( w        & 0x0F0F0F0Fu) | ((h & 0x01010101u) << 4u);
@@ -92,8 +97,8 @@ void calc_superblock_n1(const uint a_offset, const uint b_offset, const uint iti
             phi = fma(unpackFloat2x16((qh & 0x001F001Fu) | 0x64006400u) + c1024, bhe3, fma(unpackFloat2x16(((qh >> 8u) & 0x001F001Fu) | 0x64006400u) + c1024, bho3, phi));
         }
 
-        const FLOAT_TYPE dlo = FLOAT_TYPE(plo.x) + FLOAT_TYPE(plo.y);
-        const FLOAT_TYPE dhi = FLOAT_TYPE(phi.x) + FLOAT_TYPE(phi.y);
+        dlo += FLOAT_TYPE(plo.x) + FLOAT_TYPE(plo.y);
+        dhi += FLOAT_TYPE(phi.x) + FLOAT_TYPE(phi.y);
         const FLOAT_TYPE smin = fma(s_lo, m_lo, s_hi * m_hi);
         temp[0][n] = fma(dm.x, fma(dlo, sc_lo, dhi * sc_hi), fma(-dm.y, smin, temp[0][n]));
     }
