@@ -19,10 +19,11 @@ export SANDRUNE_BIN_DIR="$PWD/build-sandrune/bin"
 | :--- | ---: | ---: | :--- |
 | **1-Bit `Bonsai-27B-Q1_0` (`tg64`, `-r 3`)** | `6.03 ± 0.02 t/s` *(upstream `03ab4fa`)* | **`15.53 ± 0.03 t/s`** | **`2.58x`** vs upstream (`3.79x` vs kernels off) |
 | **1-Bit `Bonsai-27B-Q1_0` (`pp16` / `pp512`, `-r 3`)** | `5.65` / `24.95 t/s` *(upstream `03ab4fa`)* | **`33.50`** / **`50.52 t/s`** | **`5.93x`** (`pp16`) / **`2.02x`** (`pp512`) |
-| **Dense Prefill (`--coopmat`, `pp512`, `-fa 1`, `-r 3`)** | `334.7` / `131.2` / `331.1` / `1,439.4 t/s` | **`818.8`** / **`315.4`** / **`768.0`** / **`2,957.3 t/s`** | **`2.45x`** (`LFM3-2B-Q8`) / **`2.40x`** (`Qwen3-4B`) / **`2.32x`** (`LFM3-2B-Q4`) / **`2.05x`** (`emb-gemma2`) |
-| **AGX `0x6f` Dense `MUL_MAT` (`4096x512x14336`)** | `972.9` / `955.7 GFLOPS` *(scalar)* | **`2.54`** / **`2.39 TFLOPS`** | **`2.61x`** (`q8_0`) / **`2.50x`** (`q4_K`), `+75%` / `+70%` over `v0.4` |
-| **K-Quant Decode (`4096x1x14336`, stock Mesa)** | `435.4` / `591.6` / `888.0 us` *(`v0.4` `nr=1`)* | **`366.3`** / **`511.2`** / **`774.5 us`** | **`+18.9%`** (`q4_K`) / **`+15.7%`** (`q6_K`) / **`+14.7%`** (`q3_K`) |
-| **MoE `MUL_MAT_ID` (`q4_K`, `128x8` `n=1` / `n=512`)** | `110.97 us` / `22.76 ms` *(`v0.4`)* | **`95.35 us`** / **`18.97 ms`** | **`+16.4%`** decode / **`+20.0%`** prefill (`679.2 GFLOPS`) |
+| **Dense Prefill (`--coopmat`, `pp512`, `-fa 1`, `-r 3`)** | `329.6` / `121.0` / `300.1` / `1,408.2 t/s` | **`841.2`** / **`320.2`** / **`775.4`** / **`2,886.5 t/s`** | **`2.55x`** (`LFM3-2B-Q8`) / **`2.65x`** (`Qwen3-4B`) / **`2.58x`** (`LFM3-2B-Q4`) / **`2.05x`** (`emb-gemma2`) |
+| **AGX `0x6f` Dense `MUL_MAT` (`4096x512x14336`)** | `972.9` / `955.7` / `817.7 GFLOPS` *(scalar)* | **`2.62`** / **`2.47`** / **`2.49 TFLOPS`** | **`2.69x`** (`q8_0`) / **`2.58x`** (`q4_K`) / **`3.05x`** (`f16`), `0` spills |
+| **K-Quant & `Q8_0` Decode (`4096x1x14336`, stock Mesa)** | `435.4` / `624.8` / `888.0` / `756.2 us` *(`v0.4`)* | **`297.2`** / **`393.9`** / **`514.3`** / **`639.4 us`** | **`+46.5%`** (`q4_K`, `111.1 GB/s`) / **`+58.6%`** (`q5_K`) / **`+72.7%`** (`q3_K`) / **`+18.3%`** (`q8_0`) |
+| **End-to-End Dense Decode (`tg64`, `-r 3`, `Qwen3-4B` / `LFM3-2B`)** | `23.7` / `47.5` / `36.3 t/s` *(`v0.4`)* | **`29.23`** / **`54.38`** / **`40.95 t/s`** | **`+23.3%`** (`Qwen3-4B-Q4_K_M`) / **`+14.5%`** (`LFM3-2B-Q4_K_M`) / **`+12.8%`** (`LFM3-2B-Q8_0`) |
+| **MoE `MUL_MAT_ID` (`q4_K`, `128x8` `n=1` / `n=512`)** | `110.97 us` / `22.76 ms` *(`v0.4`)* | **`79.62 us`** / **`18.97 ms`** | **`+39.4%`** decode (`316.1 GFLOPS`) / **`+20.0%`** prefill (`679.2 GFLOPS`) |
 | **16 GB Zero-Bounce UMA (`mincore()` on 1 GiB GGUF)** | `7,401` to `52,416` pages (`115.6` to `819.0 MiB`) | **`0 / 67,117` pages (`0.0 MiB`)** | **Zero duplicate Linux page-cache copy** |
 
 ---
@@ -32,7 +33,7 @@ export SANDRUNE_BIN_DIR="$PWD/build-sandrune/bin"
 On macOS, local AI tools like `llama.cpp` use Apple's Metal GPU and matrix hardware out of the box. On Asahi and Omarchy Linux, Apple GPUs run on Vulkan instead, leaving Apple's `0x6f` matrix units unused by default, running 1-bit, K-quant, and Mixture-of-Experts models slowly, and double-loading large model files into Linux's page cache until a 16 GB MacBook hits zram or OOM.
 
 **Sandrune fixes those three bottlenecks on top of `llama.cpp`:**
-- **Faster on Apple Silicon GPUs:** Tuned Vulkan compute kernels deliver **2.58x** end-to-end 1-bit (`Q1_0`) `tg64` decode on `Bonsai-27B` vs unmodified upstream `ggml-org/llama.cpp` (`6.03 -> 15.53 t/s` on stock `Mesa 26.3.1`, and `3.79x` vs the same binary with Sandrune kernels switched off at `4.10 t/s`), **+11% to +19%** faster K-quant decode (`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K` unhoisted `nr=2` at `83` to `95` GPRs and `1,024` threads/core), and **+16.4% to +20.0%** faster MoE `MUL_MAT_ID` (`679.2 GFLOPS`). With the optional separate-prefix Mesa `27.0-dev` patch (`--coopmat`), `v0.5`'s zero-spill 16-warp `128x128` `0x6f` cooperative-matrix tile pushes dense `MUL_MAT` to **2.54 TFLOPS** (`q8_0`) / **2.39 TFLOPS** (`q4_K`) and real-model `-fa 1` `pp512` prefill to **2.05x to 2.45x** over stock Mesa without modifying `/usr`.
+- **Faster on Apple Silicon GPUs:** Tuned Vulkan compute kernels deliver **2.58x** end-to-end 1-bit (`Q1_0`) `tg64` decode on `Bonsai-27B` vs unmodified upstream `ggml-org/llama.cpp` (`6.03 -> 15.53 t/s` on stock `Mesa 26.3.1`, and `3.79x` vs the same binary with Sandrune kernels switched off at `4.10 t/s`), **+33% to +73%** faster K-quant decode (`Q4_K`/`Q5_K` 8-lane 128-bit `uvec4` coalesced loads hitting `111.1 GB/s`, `Q2_K`/`Q3_K`/`Q8_0` zero-`i2f` `unpackFloat2x16`, pushing `Qwen3-4B-Q4_K_M` decode to `29.23 t/s`, `+23.3%` over `v0.4`), and **+39.4% / +20.0%** faster MoE `MUL_MAT_ID` (`316.1` decode / `679.2 GFLOPS` prefill). With the optional separate-prefix Mesa `27.0-dev` patch (`--coopmat`), `v0.5`'s zero-spill 16-warp `128x128 BK=64` `0x6f` tile (with Row-Major `buf_b`, `coopmat_stage` aliased onto `buf_a` at `32.0 KiB` exact, and `F16` `prefer_f16_b`) pushes dense `MUL_MAT` to **2.62 TFLOPS** (`q8_0`) / **2.49 TFLOPS** (`f16`) / **2.47 TFLOPS** (`q4_K`) and real-model `-fa 1` `pp512` prefill to **2.05x to 2.65x** over stock Mesa without modifying `/usr`.
 - **No duplicate RAM bloat on 16 GB Macs:** Streams weights directly into GPU-accessible buffers (`--load-mode dio` + `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()`) and leaves `0` duplicate pages pinned in Linux page cache.
 - **Built for Omarchy & desktop Linux:** Auto-detects Apple Silicon GPU core counts (`M1` through `M2 Ultra` via `/proc/device-tree/compatible` and Vulkan `deviceName`), and ships the `sandrune` CLI, a zero-dependency `curses` dashboard (`sandrune-tui`), a Waybar status widget, AUR `PKGBUILD`, and AC/battery `systemd --user` service presets with per-unit memory caps.
 - **How it compares to macOS Metal:** We have not yet run a same-machine macOS Metal head-to-head `llama-bench` comparison, so we make no direct speed claim against Metal. On 16 GB machines, Linux avoids macOS's default 75% wired-RAM cap and desktop daemon overhead; publishing paired same-machine macOS Metal vs Asahi/Omarchy receipts is tracked for `v0.6`.
@@ -59,10 +60,12 @@ Every rejected optimization we benchmarked on real Apple M1 Pro silicon is docum
 | **FP16 sign-select for `Q1_0`** | `2.15x` slower than bit-plane popcount on AGX. | Deleted. |
 | **70/30 CPU + GPU UMA Split** | Killed by `6.70 t/s` CPU straggler math on shared Apple Silicon UMA bandwidth. | Rejected; full GPU offload (`-ngl 999`) wins. |
 | **Hoisted `Q4_K` / `Q5_K` `nr=2` (`v0.4`)** | Hoisting `hdrs[NUM_ROWS]` / `qs[NUM_ROWS]` pushed AGX over its `104`-GPR cliff (`-10.3%` regression: `445.29 us` vs `399.40 us`). | Solved in `v0.5` by switching to a sequential row loop (`83` to `95` GPRs, `1,024` threads/core, `0` spills), delivering `+11.2%` to `+18.9%` faster `Q3_K`/`Q4_K`/`Q5_K`/`Q6_K` decode. |
-| **`flash_attn_cm1_flip` (`GGML_VK_FORCE_FA_FLIP=kvsep`)** | Compiled to `255` GPRs, `227` register spills, and `384` threads/core on AGX; regressed `embeddinggemma-2` by `-32.5%` on `pp512` (`2,970 -> 2,005 t/s`) and `-29.9%` on `pp2048` (`1,814 -> 1,272 t/s`). | Rejected; standard `flash_attn_cm1` stays default. |
+| **`flash_attn_cm1_flip` (`kvsep` / `direct`)** | `kvsep` compiled to `255` GPRs / `227` spills (`-32.5%` on `embeddinggemma-2` `pp512`, `294.39 -> 248.94 t/s` on `Qwen3-4B` `pp2048`); `direct` regressed `Qwen3-4B` `pp2048` (`294.39 -> 280.95 t/s`). | Rejected; standard `flash_attn_cm1` stays default. |
 | **`FA_Q_IN_REGS=1` on `flash_attn_cm1`** | Raised register usage to `199` GPRs (`512` threads/core) and measured flat within noise (`1,805.53` vs `1,811.20 t/s` on `pp2048`). | Reverted. |
-| **`SHMEM_STRIDE_PAD = 1` or `2` on `0x6f` `128x128` tile** | Measured flat within `0.2%` of stock `4` (`24.93` vs `24.98` vs `25.04 ms`). | Reverted. |
-| **`Q8_0` `nr=4` and `Q1_0` `rm_pc=8` matvec unrolling** | `Q8_0` `nr=4` regressed `-3.2%` (`713.47` vs `691.08 us` at `nr=2`); `Q1_0` `rm_pc=8` regressed `-17.3%` (`106.99` vs `91.20 us` at `rm_pc=4`). | Kept `Q8_0` `nr=2` and `Q1_0` `rm_pc=4`. |
+| **8-lane `Q6_K` (`mul_mat_vec_q6_k.comp`)** | Because `block_q6_K` is `210 B` (not 16-byte aligned), 8-lane forced 12 scalar 16-bit loads + doubled B registers (`511 -> 627 us`, `-22.7%` regression). | Reverted; 16-lane `pack32` `nr=2` (`511.0 us`) stays default. |
+| **Unhoisting `IQ4_XS` / `MXFP4` LUT matvec & 128-bit `F16` matvec** | `IQ4_XS` (`347.8 -> 376.5 us`) and `MXFP4` (`412.0 -> 691.2 us`) need hoisted loads to hide TG-SRAM LUT latency; 128-bit `F16` matvec was flat (`1,214.3` vs `1,228.7 us`). | Reverted all three; kept `Q4_0` unhoisted (`335.8 us`) and `Q8_0` zero-`i2f` (`639.4 us`). |
+| **`cache_a_row[4]` preload & `16x16x16` / `BK=16` / `WM=64,WN=32` `0x6f` tiles** | Preloading all 4 `cache_a` tiles serialized loads ahead of `0x6f` MMA (`2.54 -> 2.46 TFLOPS`); `16x16x16` (`1.96 TFLOPS`), `BK=16` (`1.78 TFLOPS`), and `WM=64,WN=32 BK=64` (`2.31 TFLOPS`) all lost to 16-warp `128x128 BK=64` (`2.62 TFLOPS`). | Reverted; 16-warp `128x128 BK=64` + Row-Major `buf_b` stays default. |
+| **`Q1_0` `rm_pc=8`, `DMMV_WG_SIZE_LARGE` `wg=256` & `LARGE_MAX_M=10000`** | `Q1_0` `rm_pc=8` regressed `-17.3%` (`106.99` vs `91.71 us`); `wg=256` regressed `Q4_K` (`483` vs `361 us`); raising `LARGE_MAX_M` to `10000` dropped `Qwen3-4B` decode from `29.2` to `23.4 t/s`. | Reverted; kept `Q1_0` `rm_pc=4`, `wg=128`, `LARGE_MAX_M=2048`. |
 | **`VK_EXT_external_memory_host`** | Blocked in Linux `drm/asahi` today (no `DRM_IOCTL_ASAHI_GEM_USERPTR` or Rust `mmu_interval_notifier` bindings). | Shipped userspace Zero-Bounce UMA (`posix_fadvise` + `--load-mode dio`) until kernel userptr lands. |
 
 ---
@@ -75,53 +78,59 @@ Every rejected optimization we benchmarked on real Apple M1 Pro silicon is docum
 
 #### Compiler Pipeline Impact (`VK_KHR_pipeline_executable_properties`)
 
-| Pipeline / Metric | Scalar Honeykrisp | `v0.4` `0x6f` (`64x64`) | `v0.5` `0x6f` (`128x128`, 16-warp `matmul_quant`) |
-| :--- | ---: | ---: | ---: |
-| Total AGX Instructions | `2,640` | `1,850` (`-29.9%`) | **`1,487` / `1,573`** |
-| ALU Instructions | `2,133` | `1,185` (`-44.4%`) | **`1,120` / `1,192`** |
-| GPRs Used | `105` | `95` | **`99` / `95`** (under `104`-GPR cliff) |
+| Pipeline / Metric | Scalar Honeykrisp | `v0.4` `0x6f` (`64x64`) | `v0.5` `0x6f` (`128x128 BK=64`, 16-warp `q8_0` / `q4_K` / `f16`) |
+| :--- | ---: | ---: | :--- |
+| Total AGX Instructions | `2,640` | `1,850` (`-29.9%`) | **`1,780`** (`q8_0`) / **`1,988`** (`q4_K`) / **`1,677`** (`f16`) |
+| ALU Instructions | `2,133` | `1,185` (`-44.4%`) | **`1,277`** (`q8_0`) / **`1,481`** (`q4_K`) / **`1,184`** (`f16`) |
+| GPRs Used | `105` | `95` | **`83`** (`q8_0`) / **`89`** (`q4_K`) / **`79`** (`f16`) |
 | Max Occupancy (threads/core) | `896` | `1,024` | **`1,024` (`100%`)** |
 | Register Spills | `0` | `0` | **`0` spills** |
 
 #### Dense `MUL_MAT` Roofline (`m=4096, n=512, k=14336`, `Vulkan0`)
 
-`v0.5` hoists `coopMatLoad(cache_b)` out of the `cm_row` loop in `mul_mm.comp` (cutting `2x` to `4x` redundant TG-SRAM loads per `K`-step) and switches dense Honeykrisp `0x6f` to a 16-warp (`512`-thread) `128x128` (`WM=32, WN=32, BK=32`, `24 KiB <= 32 KiB` TG-SRAM) zero-spill tile:
+`v0.5` hoists `coopMatLoad(cache_b)` out of the `cm_row` loop, stores `buf_b_rm` Row-Major (replacing 2 scalar 16-bit `local_load`s per `coopMatLoad` with 1 coalesced 32-bit `vec2` load), aliases `coopmat_stage` onto `buf_a` for `f16acc` so a **16-warp (`512`-thread) `128x128 BK=64` (`PAD=0`)** tile fits in `32.0 KiB` TG-SRAM exactly (halving K-loop barriers), adds single-`uvec4` `Q4_K` header loads + zero-`i2f` dequant in `mul_mm_funcs.glsl`, and enables `prefer_f16_b` for `F16` on Honeykrisp (while clamping `f32acc`, `MUL_MAT_ID`, `QUANT_R=2`, and LUT quants cleanly to `BK=32`):
 
-| Data Type | Scalar Honeykrisp | `v0.4` `0x6f` (`64x64`) | **`v0.5` `0x6f` (`128x128`, 16-warp)** | Speedup vs Scalar (`vs v0.4`) |
+| Data Type | Scalar Honeykrisp | `v0.4` `0x6f` (`64x64`) | **`v0.5` `0x6f` (`128x128 BK=64`, 16-warp)** | Speedup vs Scalar (`vs v0.4`) |
 | :--- | ---: | ---: | ---: | :--- |
-| **`q8_0`** | `972.9 GFLOPS` (`61.80 ms`) | `1.45 TFLOPS` (`41.43 ms`) | **`2.54 TFLOPS` (`23.65 ms`)** | **`2.61x`** (`+75.2%` vs `v0.4`) |
-| **`q4_K`** | `955.7 GFLOPS` (`62.92 ms`) | `1.41 TFLOPS` (`42.51 ms`) | **`2.39 TFLOPS` (`25.12 ms`)** | **`2.50x`** (`+69.5%` vs `v0.4`) |
-| **`f16`** | `817.7 GFLOPS` (`73.53 ms`) | `1.02 TFLOPS` (`59.04 ms`) | **`1.63 TFLOPS` (`36.94 ms`)** | **`1.99x`** (`+59.8%` vs `v0.4`) |
+| **`q8_0`** | `972.9 GFLOPS` (`61.80 ms`) | `1.45 TFLOPS` (`41.43 ms`) | **`2.62 TFLOPS` (`22.96 ms`)** | **`2.69x`** (`+80.7%` vs `v0.4`) |
+| **`f16`** | `817.7 GFLOPS` (`73.53 ms`) | `1.02 TFLOPS` (`59.04 ms`) | **`2.49 TFLOPS` (`24.12 ms`)** | **`3.05x`** (`+144.1%` vs `v0.4`) |
+| **`q4_K`** | `955.7 GFLOPS` (`62.92 ms`) | `1.41 TFLOPS` (`42.51 ms`) | **`2.47 TFLOPS` (`24.38 ms`)** | **`2.58x`** (`+75.2%` vs `v0.4`) |
+| **`q5_K`** | n/a | n/a | **`2.33 TFLOPS` (`25.79 ms`)** | `0` spills (`BK=64` Row-Major `buf_b`) |
+| **`q6_K`** | n/a | n/a | **`2.14 TFLOPS` (`28.15 ms`)** | `0` spills (`BK=64` Row-Major `buf_b`) |
 
-#### End-to-End Model `-fa 1` Prefill (`llama-bench -ngl 99 -fa 1 -p 512 -n 64 -r 3`, M1 Pro `Vulkan0`)
+#### End-to-End Model `-fa 1` Prefill & Decode (`llama-bench -ngl 99 -fa 1 -p 512 -n 64 -r 3`, M1 Pro `Vulkan0`)
 
-| Model | Prompt | Stock `Mesa 26.3.1` (`matrix cores: none`) | `v0.4` `--coopmat` | **`v0.5` `--coopmat` (`128x128` 16-warp)** | Speedup vs Stock |
+| Model | Workload | Stock `Mesa 26.3.1` (`matrix cores: none`) | `v0.4` `--coopmat` | **`v0.5` `--coopmat` (`128x128 BK=64`)** | Speedup vs Stock |
 | :--- | :---: | ---: | ---: | ---: | ---: |
-| **`LFM3-Omni-2B-Q8_0`** (`1.71 GiB`) | `pp512` | `334.65 ± 1.31 t/s` | n/a | **`818.79 ± 6.12 t/s`** | **`2.45x` (`+144.7%`)** |
-| **`Qwen3-4B-Instruct-2507-Q4_K_M`** (`2.32 GiB`) | `pp512` | `131.16 ± 0.53 t/s` | n/a | **`315.38 ± 2.23 t/s`** | **`2.40x` (`+140.5%`)** |
-| **`LFM3-Omni-2B-Q4_K_M`** (`1.02 GiB`) | `pp512` | `331.11 ± 0.54 t/s` | `504.45 ± 3.44 t/s` | **`767.99 ± 5.22 t/s`** | **`2.32x` (`+52.2%` vs `v0.4`)** |
-| **`embeddinggemma-2-Q8_0`** (`280 MiB`) | `pp512` | `1,439.37 ± 28.51 t/s` | `2,723.46 ± 23.74 t/s` | **`2,957.29 ± 43.11 t/s`** | **`2.05x` (`+8.6%` vs `v0.4`)** |
+| **`LFM3-Omni-2B-Q8_0`** (`1.71 GiB`) | `pp512` / `tg64` | `329.57` / `39.31 t/s` | n/a | **`841.18 ± 4.10`** / **`40.95 ± 1.62 t/s`** | **`2.55x`** `pp512` (`+12.8%` `tg64` vs `v0.4`) |
+| **`Qwen3-4B-Instruct-2507-Q4_K_M`** (`2.32 GiB`) | `pp512` / `tg64` | `121.00` / `28.20 t/s` | n/a | **`320.22 ± 0.57`** / **`29.23 ± 0.11 t/s`** | **`2.65x`** `pp512` (`+23.3%` `tg64` vs `v0.4`) |
+| **`LFM3-Omni-2B-Q4_K_M`** (`1.02 GiB`) | `pp512` / `tg64` | `300.10` / `53.91 t/s` | `504.45 t/s` | **`775.41 ± 4.12`** / **`54.38 ± 0.75 t/s`** | **`2.58x`** `pp512` (`+53.7%` vs `v0.4`) |
+| **`embeddinggemma-2-Q8_0`** (`280 MiB`) | `pp512` | `1,408.17 ± 59.98 t/s` | `2,723.46 ± 23.74 t/s` | **`2,886.51 ± 102.33 t/s`** | **`2.05x`** `pp512` |
 
 ### 2. 1-Bit `Q1_0` Zero-`pcw` Bit-Plane Popcount & Quantized Decode
 
 #### `MUL_MAT` Matvec (`m=4096, n=1, k=14336`, `Vulkan0`, Stock `Mesa 26.3.1`)
 
-`v0.5` removes the hoisted `hdrs[NUM_ROWS]`/`qs[NUM_ROWS]` arrays in `mul_mat_vec_q3_k.comp` and `mul_mat_vec_q4_k.comp`, packs `Q6_K` and `Q8_0` through `pack32`/`unpack8`, and enables zero-spill `nr=2` across `Q3_K`/`Q4_K`/`Q5_K`/`Q6_K` (`83` to `95` GPRs, `1,024` threads/core) on dense `f32_f32`, `f16_f32`, and MoE `mul_mat_vec_id_f32`:
+`v0.5` breaks the `90 GB/s` single-matvec wall on M1 Pro (raw `Vulkan0` `CPY` ceiling: `163.5 GB/s`, pure `f32` zero-dequant matvec ceiling: `116.4 GB/s`) via 8-lane 128-bit `uvec4` coalesced `Q4_K`/`Q5_K` kernels (1 cache-line burst per 128-byte superblock, `sg_mult=2, nr=4`), zero-`i2f` `unpackFloat2x16(... | 0x64006400u)` dequant across `Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q8_0`, unhoisted `Q4_0` (`sg_mult=2, nr=4`), and 16-lane `pack32` `Q6_K` (`sg_mult=4, nr=2`):
 
 | Quant / Kernel | Baseline | Sandrune `v0.5` | Speedup / AGX ISA |
 | :--- | ---: | ---: | :--- |
 | **`q1_0` Popcount `B=4`** | `667.32 us` (`176.0 GFLOPS`, stock) | **`81.75 us` (`1.44 TFLOPS`)** *(116.14 us shared)* | **`5.75x` to `8.16x`** |
-| **`q1_0` Popcount `B=8` (default)** | `667.32 us` (`176.0 GFLOPS`, stock) | **`89.54 us` (`1.31 TFLOPS`)** *(127.72 us shared)* | **`5.22x` to `7.45x`** |
-| **`q1_0` Prefill (`n=512`)** | `143` GPRs / `704` threads (`v0.4`) | **`28.24 ms` (`2.13 TFLOPS`)** | **`111` GPRs (`-32`), `896` threads (`+27.3%`)** |
-| **`q4_K` (`nr=2` unhoisted)** | `435.40 us` (`v0.4` `nr=1`) | **`366.30 us` (`320.6 GFLOPS`)** | **`+18.9%`** (`83` GPRs, `1,024` threads, `0` spills) |
-| **`q6_K` (`nr=2` packed)** | `591.55 us` (`v0.4` `nr=1`) | **`511.18 us` (`229.7 GFLOPS`)** | **`+15.7%`** (`87` GPRs, `1,024` threads, `0` spills) |
-| **`q3_K` (`nr=2` unhoisted)** | `887.96 us` (`v0.4` `nr=1`) | **`774.50 us` (`151.6 GFLOPS`)** | **`+14.7%`** (`91` GPRs, `1,024` threads, `0` spills) |
-| **`q5_K` (`nr=2`)** | `624.76 us` (`v0.4` `nr=1`) | **`561.86 us` (`209.0 GFLOPS`)** | **`+11.2%`** (`95` GPRs, `1,024` threads, `0` spills) |
-| **`q8_0` (`nr=2` packed)** | `756.20 us` (`v0.4`) | **`701.21 us` (`167.5 GFLOPS`)** | **`+7.8%`** (`0` spills) |
+| **`q1_0` Popcount `B=8` (default)** | `667.32 us` (`176.0 GFLOPS`, stock) | **`91.71 us` (`1.28 TFLOPS`)** *(127.72 us shared)* | **`5.22x` to `7.28x`** |
+| **`q1_0` Prefill (`n=512`)** | `143` GPRs / `704` threads (`v0.4`) | **`29.84 ms` (`2.02 TFLOPS`)** *(28.24 ms `BK=32`)* | **`111` GPRs (`-32`), `896` threads (`+27.3%`)** |
+| **`q4_K` (8-lane `uvec4`, `sg2_nr4`)** | `435.40 us` (`v0.4` `nr=1`) | **`297.23 us` (`395.1 GFLOPS`, `111.1 GB/s`)** | **`+46.5%`** (`103` GPRs, `1,024` threads, `0` spills) |
+| **`q5_K` (8-lane `uvec4`, `sg2_nr4`)** | `624.76 us` (`v0.4` `nr=1`) | **`393.88 us` (`298.2 GFLOPS`, `102.5 GB/s`)** | **`+58.6%`** (`1,024` threads, `0` spills) |
+| **`q3_K` (zero-`i2f`, `sg2_nr6`)** | `887.96 us` (`v0.4` `nr=1`) | **`514.27 us` (`228.4 GFLOPS`)** | **`+72.7%`** (`87` GPRs, `1,024` threads, `0` spills) |
+| **`q2_K` (zero-`i2f`, `sg2_nr4`)** | `651.20 us` (`v0.4` `nr=1`) | **`489.70 us` (`239.8 GFLOPS`)** | **`+33.0%`** (`0` spills) |
+| **`q6_K` (`nr=2` packed)** | `591.55 us` (`v0.4` `nr=1`) | **`510.98 us` (`229.8 GFLOPS`, `94.4 GB/s`)** | **`+15.8%`** (`87` GPRs, `1,024` threads, `0` spills) |
+| **`q8_0` (zero-`i2f`, `sg2_nr4`)** | `756.20 us` (`v0.4`) | **`639.43 us` (`183.7 GFLOPS`, `97.6 GB/s`)** | **`+18.3%`** (`0` spills) |
+| **`q4_0` (unhoisted, `sg2_nr4`)** | n/a | **`335.82 us` (`349.7 GFLOPS`, `98.4 GB/s`)** | `0` spills |
+| **`iq4_xs`** (`sh_kvals2` LUT) | n/a | **`337.03 us` (`348.5 GFLOPS`, `92.5 GB/s`)** | `0` spills |
+| **`mxfp4`** (`sh_agx_pair` LUT) | n/a | **`412.03 us` (`285.0 GFLOPS`)** | `0` spills |
 | **`nvfp4`** (`agx_sg_mult=4`) | `1,222.01 us` (`96.1 GFLOPS`, stock) | **`1,070.32 us` (`109.7 GFLOPS`)** | **`+14.2%`** |
 | **`tq1_0` BitNet b1.58** (multi-sg) | `888.69 us` (`132.2 GFLOPS`, stock) | **`783.20 us` (`150.0 GFLOPS`)** | **`+13.5%`** |
 
-*(End-to-end dense `Q4_K_M` decode on `Qwen3-4B-Instruct-2507-Q4_K_M` `tg64` `-r 3`: `26.17 ± 0.78 -> 27.12 ± 0.08 t/s`, `+3.6%`.)*
+*(End-to-end dense `Q4_K_M` decode on `Qwen3-4B-Instruct-2507-Q4_K_M` `tg64` `-r 3`: `23.7 t/s` (`v0.4`) -> `28.20 ± 0.74 t/s` (stock Mesa) / **`29.23 ± 0.11 t/s`** (`0x6f`), **`+23.3%`**.)*
 
 #### End-to-End 1-Bit Model Decode, Prefill & Quality Parity (`Bonsai-27B-Q1_0`, `3.53 GiB`, `26.90 B`)
 
@@ -137,9 +146,13 @@ Measured on `Apple MacBook Pro (14-inch, M1 Pro, 2021)` (`Apple M1 Pro (G13S C0)
 - **Why `--compare-stock` (`4.10 t/s`) is slower than upstream `llama.cpp` (`6.03 t/s`):** `--compare-stock` disables all Sandrune kernels plus Honeykrisp dispatch tuning in the same binary (`4.10 t/s`, or `4.64 t/s` with only `Q1_0` popcount off), whereas unmodified upstream `ggml-org/llama.cpp` (`03ab4fa`) uses its own Vulkan `Q1_0` scalar dequant shader at `6.03 ± 0.02 t/s`. Headline speedups above compare against unmodified upstream `03ab4fa`.
 - **Output parity & perplexity check (`Bonsai-27B-Q1_0`, `B=8` popcount + `144 B` SB8 vs `GGML_VK_DISABLE_Q1_0_POPCNT=1` FP32 dequant reference):**
   - **64-token greedy output (`--temp 0 --seed 42`):** **100% bit-identical** (`sha256: ddfce75bbc52c03731718c402ba5199bd1d61df4bc6dcd8f760ff9e68174ed5e`).
-  - **Real WikiText-2 KL-divergence (`llama-perplexity -f wiki.test.raw -ngl 99 -fa on -c 512 --chunks 16` on `LFM3-Omni-2B-Q4_K_M`, stock PPL `34.5667 ± 2.00711`):**
-    - `v0.5` stock Mesa (`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K` `nr=2` + `Q8_0` packed) vs `GGML_VK_DISABLE_AGX_TUNING=1`: **`Maximum KLD = 0.000001`**, **`Same top p = 100.000 ± 0.000%`**.
-    - `v0.5` `--coopmat` (`0x6f` `128x128` 16-warp, FP16 tile accumulation) vs stock Mesa: **`Mean KLD = 0.002923 ± 0.000061`** (`Median KLD = 0.001928`), **`Same top p = 96.471 ± 0.289%`**.
+  - **Real WikiText-2 KL-divergence (`llama-perplexity -f wiki.test.raw -ngl 99 -fa on -c 512 --chunks 16`):**
+    - `LFM3-Omni-2B-Q4_K_M` (stock PPL `34.5867 ± 2.00910`):
+      - `v0.5` stock Mesa (8-lane `uvec4` `Q4_K` + `Q6_K` `nr=2`) vs `GGML_VK_DISABLE_AGX_TUNING=1`: **`Mean Δp = 0.000 ± 0.000%`**, **`Maximum Δp = 0.000%`**, **`Same top p = 100.000 ± 0.000%`**.
+      - `v0.5` `--coopmat` (`0x6f` `128x128 BK=64` + Row-Major `buf_b`) vs stock Mesa: **`Median KLD = 0.001885`**, **`Same top p = 96.887 ± 0.272%`**.
+    - `LFM3-Omni-2B-Q8_0` (stock PPL `34.3648 ± 2.00969`):
+      - `v0.5` stock Mesa (zero-`i2f` `Q8_0` `sg2_nr4`) vs `GGML_VK_DISABLE_AGX_TUNING=1`: **`Mean Δp = 0.000 ± 0.000%`**, **`Maximum Δp = 0.000%`**, **`Same top p = 100.000 ± 0.000%`**.
+      - `v0.5` `--coopmat` (`0x6f` `128x128 BK=64` + Row-Major `buf_b`) vs stock Mesa: **`Median KLD = 0.001923`**, **`Same top p = 96.887 ± 0.272%`**.
   - **1-bit `Bonsai-27B-Q1_0` sanity check:** `64/64` bit-identical greedy tokens above (`sha256: ddfce75bbc52c03731718c402ba5199bd1d61df4bc6dcd8f760ff9e68174ed5e`), plus synthetic 4-chunk pass (`1.0344 -> 1.0371`, `2.05x` faster).
 
 ### 3. MoE `MUL_MAT_ID` Batching & Tile Selection (`q4_K`, `Vulkan0`)
@@ -148,7 +161,7 @@ Combines auto-enabled `MMID_BATCH` (`group_experts_small`), average tokens-per-e
 
 | Shape (`n_mats`, `n`) | Use Case | Baseline | Sandrune `v0.5` | Speedup / Throughput |
 | :--- | :--- | ---: | ---: | :--- |
-| `n_mats=128, n_used=8, n=1` | MoE single-token decode | `110.97 us` (`v0.4` `nr=1`) | **`95.35 us`** (`nr=2`) | **`+16.4%`** |
+| `n_mats=128, n_used=8, n=1` | MoE single-token decode | `110.97 us` (`v0.4` `nr=1`) | **`79.62 us`** (8-lane `uvec4`) | **`+39.4%` (`316.1 GFLOPS`)** |
 | `n_mats=32, n_used=4, n=8` | Speculative / MTP verify | `2,964.6 us` | **`863.7 us`** (`272.0 GFLOPS`) | **`3.43x`** |
 | `n_mats=128, n_used=8, n=128` | MoE `-ub 128` prefill | `23.79 ms` | **`12.62 ms`** (`255.3 GFLOPS`) | **`1.88x`** |
 | `n_mats=128, n_used=8, n=256` | MoE batched prefill | `24.30 ms` | **`13.36 ms`** (`482.1 GFLOPS`) | **`1.82x`** |
