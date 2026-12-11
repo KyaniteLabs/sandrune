@@ -40,20 +40,29 @@ cache_ram_mib = 0           # Keep prompt cache off host RAM on 16 GiB UMA
 
 [moe_width]
 # Override active experts per token at inference time (zero retraining, zero extra RAM).
-# Raise k from model default (e.g. 4 -> 6) for harder multi-file coding & debugging tasks.
+# Raise k from model default (e.g. 4 -> 6) for harder multi-file coding & debugging tasks,
+# or pass a per-layer MiniCPM5-MoE bell schedule via --moe-k-schedule.
 enabled = true
 default_k = 4
 override_k = 6
 cli_flag = "--moe-k 6"
+# Optional per-layer k(l) schedule for MiniCPM5-15B-A2.5B (27 MoE layers L1..L27, mean_k=12.0):
+# env_layer_k_schedule = "MINICPM5_LAYER_K_SCHEDULE"
+# layer_k_schedule = "8,8,8,8,8,8,10,16,16,16,16,16,16,16,16,16,16,16,16,16,10,8,8,8,8,8,8"
 
 [loop_depth]
 # Zero-extra-VRAM recurrent depth escalation (.kloop v2 adapter).
 # T=1 = fast autocomplete; T=2 = deeper reasoning/refactor pass on the same weights.
+# Supports both LFM2_LOOP_* and MINICPM5_LOOP_* env vars (+ cumulative cross-pass repulsion beta).
 enabled = true
 adapter_path = "~/models/coder-15b-moe.kloop"
 passes = 2
-env_adapter = "LFM2_LOOP_ADAPTER"
-env_passes = "LFM2_LOOP_PASSES"
+env_adapter = "MINICPM5_LOOP_ADAPTER"
+env_passes = "MINICPM5_LOOP_PASSES"
+env_adapter_lfm2 = "LFM2_LOOP_ADAPTER"
+env_passes_lfm2 = "LFM2_LOOP_PASSES"
+repulsion_beta = 0.0
+env_repulsion_beta = "MINICPM5_LOOP_REPULSION_BETA"
 
 [engram]
 # Optional CPU-resident Q8 Engram v2 memory table (0 B GPU/VRAM overhead).

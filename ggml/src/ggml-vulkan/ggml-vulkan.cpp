@@ -3799,11 +3799,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
             {
                 const bool kq_n1 = (i == 0);
+                const bool intel_nodp4a_kq = (!ggml_vk_agx_tuning_disabled() && device->vendor_id == VK_VENDOR_ID_INTEL &&
+                                              kq_n1 && use_subgroups16 && !device->integer_dot_product);
                 const uint32_t m_q2 = (is_agx_sg && kq_n1) ? agx_sg2_mult : agx_sg_mult;
                 const uint32_t wg_q2 = (is_agx_sg && kq_n1) ? wg_size_agx2 : wg_size_agx;
                 const uint32_t nr_q2 = is_agx_sg ? (kq_n1 ? 4u : 2u) : rm_kq;
                 const uint32_t nr_q3 = is_agx_sg ? (kq_n1 ? 6u : 2u) : rm_kq;
-                const uint32_t nr_q45 = (is_agx_hk && kq_n1) ? 4u : (is_agx_sg ? 2u : rm_kq);
+                const uint32_t nr_q45 = (is_agx_hk && kq_n1) ? 4u : (is_agx_sg ? 2u : (intel_nodp4a_kq ? 8u : rm_kq));
                 const uint32_t nr_q6 = is_agx_sg ? 2u : rm_kq;
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q2_K][i], "mul_mat_vec_q2_k_f32_f32", arr_dmmv_q2_k_f32_f32_len[reduc16], arr_dmmv_q2_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {m_q2*nr_q2, 1, 1}, {wg_q2, nr_q2, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_Q3_K][i], "mul_mat_vec_q3_k_f32_f32", arr_dmmv_q3_k_f32_f32_len[reduc16], arr_dmmv_q3_k_f32_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {m_q2*nr_q3, 1, 1}, {wg_q2, nr_q3, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
@@ -3842,11 +3844,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
             {
                 const bool kq_n1 = (i == 0);
+                const bool intel_nodp4a_kq = (!ggml_vk_agx_tuning_disabled() && device->vendor_id == VK_VENDOR_ID_INTEL &&
+                                              kq_n1 && use_subgroups16 && !device->integer_dot_product);
                 const uint32_t m_q2 = (is_agx_sg && kq_n1) ? agx_sg2_mult : agx_sg_mult;
                 const uint32_t wg_q2 = (is_agx_sg && kq_n1) ? wg_size_agx2 : wg_size_agx;
                 const uint32_t nr_q2 = is_agx_sg ? (kq_n1 ? 4u : 2u) : rm_kq;
                 const uint32_t nr_q3 = is_agx_sg ? (kq_n1 ? 6u : 2u) : rm_kq;
-                const uint32_t nr_q45 = (is_agx_hk && kq_n1) ? 4u : (is_agx_sg ? 2u : rm_kq);
+                const uint32_t nr_q45 = (is_agx_hk && kq_n1) ? 4u : (is_agx_sg ? 2u : (intel_nodp4a_kq ? 8u : rm_kq));
                 const uint32_t nr_q6 = is_agx_sg ? 2u : rm_kq;
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q2_K][i], "mul_mat_vec_q2_k_f16_f32", arr_dmmv_q2_k_f16_f32_len[reduc16], arr_dmmv_q2_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {m_q2*nr_q2, 1, 1}, {wg_q2, nr_q2, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f16_f32[w][GGML_TYPE_Q3_K][i], "mul_mat_vec_q3_k_f16_f32", arr_dmmv_q3_k_f16_f32_len[reduc16], arr_dmmv_q3_k_f16_f32_data[reduc16], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {m_q2*nr_q3, 1, 1}, {wg_q2, nr_q3, i+1}, 1, true, use_subgroups16, force_subgroup_size16);
@@ -3900,11 +3904,24 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
                 const bool rdna4_amd_prop = device->architecture == AMD_RDNA4 && device->driver_id == vk::DriverId::eAmdProprietary;
+                const bool nv_turing_plus_dmmv = !ggml_vk_agx_tuning_disabled() &&
+                                                 device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+                                                 device->architecture != vk_device_architecture::NVIDIA_PRE_TURING;
                 for (const auto & shader : shaders) {
                     // Four rows can be slower for these quants on the AMD proprietary driver.
                     const bool use_default_rows = rdna4_amd_prop &&
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
-                    const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+                    uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+                    if (nv_turing_plus_dmmv) {
+                        // Empirically tuned on Turing (RTX 2060): amortizes Q8_1 loads across rows
+                        // (+13%..+58% n=1, +42% K=4096, 2.16x..2.17x n=4..8 batched decode).
+                        if (shader.type == GGML_TYPE_Q4_K || shader.type == GGML_TYPE_Q5_K ||
+                            shader.type == GGML_TYPE_IQ4_XS || shader.type == GGML_TYPE_MXFP4) {
+                            rows = 4u;
+                        } else if (shader.type == GGML_TYPE_Q4_0) {
+                            rows = 2u;
+                        }
+                    }
 
                     ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],
                                             shader.name, shader.spv_size, shader.spv_data, "main", mul_mat_vec_num_bindings,
@@ -5494,7 +5511,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                                 (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote);
 
         // Submit at least every 100 nodes, in case there are workloads without as much matmul.
-        device->max_nodes_per_submit = (device->driver_id == vk::DriverId::eMesaHoneykrisp) ? 4096 : 100;
+        device->max_nodes_per_submit = (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) ? 4096 : 100;
         const char* GGML_VK_MAX_NODES_PER_SUBMIT = getenv("GGML_VK_MAX_NODES_PER_SUBMIT");
         if (GGML_VK_MAX_NODES_PER_SUBMIT != nullptr) {
             uint32_t max_nodes_per_submit = std::stoul(GGML_VK_MAX_NODES_PER_SUBMIT);
@@ -8343,25 +8360,41 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
 
     // Quantization overhead is not worth it for small k
     switch (device->vendor_id) {
-    case VK_VENDOR_ID_NVIDIA:
+    case VK_VENDOR_ID_NVIDIA: {
+        const bool nv_turing_plus = !ggml_vk_agx_tuning_disabled() &&
+                                    device->architecture != vk_device_architecture::NVIDIA_PRE_TURING;
+        if (nv_turing_plus && src0_type == GGML_TYPE_Q3_K) {
+            // Zero-i2f FP16 Q3_K shader beats DP4A MMVQ by +30.5% at n=1 on Turing.
+            return false;
+        }
         if (src0_type == GGML_TYPE_Q2_0 || src0_type == GGML_TYPE_Q2_K || src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_IQ1_S || src0_type == GGML_TYPE_IQ1_M) {
             return true;
         }
 
-        if (k <= 4096) {
+        if (k < (nv_turing_plus ? 2048u : 4097u)) {
             return false;
         }
 
         switch (src0_type) {
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_Q8_0:
-            return device->architecture == vk_device_architecture::NVIDIA_PRE_TURING;
+            return nv_turing_plus || device->architecture == vk_device_architecture::NVIDIA_PRE_TURING;
         default:
             return true;
         }
+    }
     case VK_VENDOR_ID_AMD:
         if (k < 2048) {
             return false;
+        }
+
+        if (!ggml_vk_agx_tuning_disabled() && device->architecture == vk_device_architecture::AMD_RDNA2) {
+            // RDNA2 (fp16: dot2) FP16 dequant + zero-i2f beats DP4A MMVQ on these quants at n=1
+            // (IQ4_XS +60.6%, Q4_0 +24.7%, Q3_K +18.7%, MXFP4 +5.4%), while Q2_K/Q4_K/Q5_K keep MMVQ.
+            if (src0_type == GGML_TYPE_IQ4_XS || src0_type == GGML_TYPE_Q4_0 ||
+                src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_MXFP4) {
+                return false;
+            }
         }
 
         switch (src0_type) {
@@ -8451,7 +8484,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const bool widen_bf16 = src1->type == GGML_TYPE_BF16;
     static const bool use_f16_b_mmv = std::getenv("GGML_VK_DISABLE_F16_B_MMV") == nullptr;
     const bool cast_y_f16 = use_f16_b_mmv &&
-        ctx->device->driver_id == vk::DriverId::eMesaHoneykrisp &&
+        ggml_vk_is_honeykrisp(ctx->device->driver_id) && !ggml_vk_agx_tuning_disabled() &&
         src1->type == GGML_TYPE_F32 && ggml_vk_dim01_contiguous(src1) &&
         !swap_inputs && ne11 >= 3 && (ne00 * ne01) >= (8ull * 1024ull * 1024ull) &&
         (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q8_0);
@@ -9946,7 +9979,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 }
 
-static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
+static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * ids = dst->src[2];
     const bool type_ok = (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
@@ -9955,15 +9988,19 @@ static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
     const bool disable_agx = ggml_vk_agx_tuning_disabled();
     if (disable_agx) return false;
     static const char * tpe_env = getenv("GGML_VK_MOE_VEC_MAX_TPE");
-    static const int64_t max_tpe = tpe_env ? (int64_t)atoi(tpe_env) : 8;
+    // Hardware-coopmat discrete GPUs (NVIDIA Tensor Cores, RDNA3/4 WMMA, Arc XMX) switch to
+    // cooperative matrix MUL_MAT_ID earlier (tpe > 2: 1.31x..2.25x faster), while non-coopmat
+    // GPUs and Honeykrisp AGX benefit from matvec up to tpe <= 8 (2.0x..4.9x faster).
+    const int64_t default_max_tpe = (device && device->coopmat_support && !ggml_vk_is_honeykrisp(device->driver_id)) ? 2 : 8;
+    const int64_t max_tpe = tpe_env ? (int64_t)atoi(tpe_env) : default_max_tpe;
     if (max_tpe > 0 && src0->ne[2] > 0 && ids->ne[1] <= 128 && ids->view_offs == 0 && src0->view_offs == 0 && dst->src[1]->view_offs == 0) {
         return (ids->ne[0] * ids->ne[1]) <= (src0->ne[2] * max_tpe);
     }
     return false;
 }
 
-bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx) {
-    return ggml_vk_use_mul_mat_vec_id(cgraph->nodes[node_idx]);
+bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const struct ggml_cgraph * cgraph, int node_idx) {
+    return ggml_vk_use_mul_mat_vec_id(device, cgraph->nodes[node_idx]);
 }
 
 void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -9973,7 +10010,7 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
     ggml_tensor * src2 = dst->src[2];
     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
     bool folded = false;
-    if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
+    if (ggml_vk_use_mul_mat_vec_id(ctx->device, cgraph, node_idx)) {
         ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
         folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[3]);
     } else {
@@ -16657,7 +16694,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
             return false;
         }
         // mat-vec only
-        if (!ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
+        if (!ggml_vk_use_mul_mat_vec_id(ctx->device, cgraph, node_idx)) {
             return false;
         }
         // shaders assume the types match
@@ -16692,7 +16729,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
             return false;
         }
         // mat-vec only
-        if (!ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
+        if (!ggml_vk_use_mul_mat_vec_id(ctx->device, cgraph, node_idx)) {
             return false;
         }
         // shaders assume the types match
@@ -18535,7 +18572,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 }
                 if (op->op == GGML_OP_MUL_MAT_ID) {
-                    if (!ggml_vk_use_mul_mat_vec_id(op)) {
+                    if (!ggml_vk_use_mul_mat_vec_id(device, op)) {
                         const ggml_tensor * ids = op->src[2];
                         // Shaders store row IDs as uint16_t slot and token indices.
                         if (ids->ne[0] > int64_t(UINT16_MAX) + 1 || ids->ne[1] > int64_t(UINT16_MAX) + 1) {

@@ -1,9 +1,9 @@
 # Maintainer: KyaniteLabs <maintainers@kyanitelabs.org>
 pkgname=sandrune-git
-pkgver=0.5.0.r0.g0000000
+pkgver=0.5.1.r0.g0000000
 pkgrel=1
-pkgdesc='Apple Silicon Linux local AI stack (Honeykrisp Vulkan, AGX 0x6f, CLI, TUI & Omarchy integration)'
-arch=('aarch64')
+pkgdesc='Multi-vendor Vulkan local AI stack for Apple Silicon (Honeykrisp AGX 0x6f), AMD RADV, NVIDIA & Intel ANV'
+arch=('aarch64' 'x86_64')
 url='https://github.com/KyaniteLabs/sandrune'
 license=('MIT')
 depends=(
@@ -12,11 +12,11 @@ depends=(
   'openssl'
   'python'
   'mesa'
-  'vulkan-asahi'
   'vulkan-icd-loader'
   'vulkan-tools'
   'systemd-libs'
 )
+depends_aarch64=('vulkan-asahi')
 makedepends=(
   'git'
   'cmake'

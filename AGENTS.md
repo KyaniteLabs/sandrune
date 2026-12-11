@@ -19,8 +19,8 @@ sandrune doctor --coopmat && sandrune-tui --once
 
 | Path | Responsibility |
 | :--- | :--- |
-| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Core Vulkan backend: Honeykrisp tuning (auto GPU core detection, 16-warp `128x128 BK=64` `0x6f` `l_warptile` for `f16acc` `QUANT_R=1` zero-LUT types with `BK=32` clamp for `f32acc`/LUT/`QUANT_R=2`, 8-warp `128x64` `l_warptile_id`, 4-warp `64x16` `s_warptile`, `sg2_nr4`/`sg2_nr6` K-quant + `Q8_0`/`Q4_0` decode, `MMID_BATCH`, `tpe` tile fix, `prefer_f16_b` for quants + `F16`), `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, `SANDRUNE_PROF=1` |
-| `ggml/src/ggml-vulkan/ggml-vulkan-common.h` | Shared Vulkan helpers, Honeykrisp detection, env helpers |
+| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Core Vulkan backend: Honeykrisp tuning (auto GPU core detection, 16-warp `128x128 BK=64` `0x6f` `l_warptile`, 8-warp `128x64` `l_warptile_id`, 4-warp `64x16` `s_warptile`, `sg2_nr4`/`sg2_nr6` K-quant + `Q8_0`/`Q4_0` decode, `MMID_BATCH`, `tpe` tile fix, `prefer_f16_b`), multi-vendor `v0.5.1` tuning (NVIDIA Turing+ `DP4A MMVQ` `rows=4` + `Q3_K` zero-`i2f` + `K>=2048` + `max_tpe=2`, AMD RDNA2 `fp16: dot2` selective `MMVQ`, Intel non-DP4A `nr=8` `Q4_K`/`Q5_K`), `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, `SANDRUNE_PROF=1` |
+| `ggml/src/ggml-vulkan/ggml-vulkan-common.h` | Shared Vulkan helpers, Honeykrisp detection, device-aware `ggml_vk_use_mul_mat_vec_id` |
 | `ggml/src/ggml-vulkan/ggml-vulkan-types.h` | Device capability flags (`mul_mat_l`, `mul_mat_id_l`, pipeline cache state) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp` & `mul_mm_funcs.glsl` | Hoisted `cache_b_col`, Row-Major `buf_b_rm` (1 coalesced `vec2` `coopMatLoad`), `coopmat_stage` aliased onto `buf_a` for `f16acc` (`32.0 KiB` exact at `BK=64`), `loadc_b < BN` bounds guard, single-`uvec4` zero-`i2f` `Q4_K` and FP16 `Q8_0` `load_a_to_shmem` |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp` .. `q6_k.comp`, `mul_mat_vec.comp`, `types.glsl` | 8-lane 128-bit `uvec4` `Q4_K`/`Q5_K` (`115.1` / `108.0 GB/s`), zero-`i2f` `unpackFloat2x16` `Q2_K`/`Q3_K`/`Q8_0`, unhoisted `Q4_0`, `IQ4_NL` pair-LUT, 16-lane `pack32` `Q6_K`, portable `gl_Subgroup*` (`0` spills) |
@@ -32,8 +32,8 @@ sandrune doctor --coopmat && sandrune-tui --once
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp` | Multi-subgroup BitNet `TQ2_0` matvec shader |
 | `src/llama-model-loader.cpp` | Zero-Bounce UMA `posix_fadvise(POSIX_FADV_DONTNEED)` across both `mmap` and `read()` paths |
 | `src/models/kyanite_engram_v2.hpp` | Zero-VRAM CPU-resident `.keng` Engram v2 lookup runtime (`KYANITE_ENGRAM_PATH`) |
-| `src/models/lfm2moe.cpp`, `src/models/minicpm5-moe.cpp` & `src/models/models.h` | `.kloop` v2 recurrent loop state (`LFM2_LOOP_ADAPTER`, `LFM2_LOOP_PASSES`, `MINICPM5_LOOP_ADAPTER`) |
-| `tools/sandrune/sandrune` | Control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve`, `preload`) |
+| `src/models/lfm2moe.cpp`, `src/models/minicpm5-moe.cpp` & `src/models/models.h` | `.kloop` v2 recurrent loop state (`LFM2_LOOP_ADAPTER`, `LFM2_LOOP_PASSES`, `MINICPM5_LOOP_ADAPTER`), per-layer MoE `k(l)` schedule (`MINICPM5_LAYER_K_SCHEDULE`), and GPU-native cross-pass expert repulsion (`MINICPM5_LOOP_REPULSION_BETA`) |
+| `tools/sandrune/sandrune` | Multi-GPU cross-platform control-plane CLI (`doctor`, `models`, `advise`, `waybar`, `bench`, `prof`, `serve` with `--device`, `--moe-k-schedule`, `--loop-repulsion-beta`, live VRAM/GTT guard, `preload`) |
 | `tools/sandrune/sandrune-tui` | Zero-dependency Python `curses` TUI (`--once` headless mode supported) |
 | `tools/sandrune/verify_formal.py` | 4-method formal verification suite (Z3 SMT, BFS model checker, SymPy, Hypothesis) |
 | `docs/sandrune/MAC-PARITY-BLUEPRINT.md` | Silicon block inventory, roadmap, and live hardware receipts |

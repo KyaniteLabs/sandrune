@@ -46,6 +46,10 @@ APPLE_SUSTAINED_BW_GBS = {
     "M1 Max": 340.0,
     "M1 Pro": 168.6,
     "M1": 58.0,
+    "RADV VANGOGH": 88.0,
+    "Custom GPU 0405": 88.0,
+    "RTX 2060": 264.0,
+    "Orin": 102.0,
 }
 
 # ANSI color pair IDs (mapped onto terminal's 16-color Omarchy theme palette)
@@ -187,16 +191,40 @@ def detect_coopmat_icd() -> Path | None:
 
 def get_mem_info() -> MemInfo:
     vals: dict[str, float] = {}
-    for line in read_text("/proc/meminfo").splitlines():
-        m = re.match(r"^(\w+):\s+(\d+)\s+kB", line)
-        if m:
-            vals[m.group(1)] = int(m.group(2)) / (1024.0 * 1024.0)
-    return MemInfo(
-        total_gib=vals.get("MemTotal", 0.0),
-        available_gib=vals.get("MemAvailable", 0.0),
-        swap_total_gib=vals.get("SwapTotal", 0.0),
-        swap_free_gib=vals.get("SwapFree", 0.0),
-    )
+    meminfo = read_text("/proc/meminfo")
+    if meminfo:
+        for line in meminfo.splitlines():
+            m = re.match(r"^(\w+):\s+(\d+)\s+kB", line)
+            if m:
+                vals[m.group(1)] = int(m.group(2)) / (1024.0 * 1024.0)
+        return MemInfo(
+            total_gib=vals.get("MemTotal", 0.0),
+            available_gib=vals.get("MemAvailable", 0.0),
+            swap_total_gib=vals.get("SwapTotal", 0.0),
+            swap_free_gib=vals.get("SwapFree", 0.0),
+        )
+    if sys.platform == "darwin":
+        total = 0.0
+        avail = 0.0
+        try:
+            raw_tot = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
+            total = int(raw_tot) / (1024.0 ** 3)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
+        try:
+            vs = subprocess.check_output(["vm_stat"], text=True, timeout=3)
+            pm = re.search(r"page size of (\d+) bytes", vs)
+            psize = int(pm.group(1)) if pm else 16384
+            pages = 0
+            for key in ("Pages free", "Pages inactive", "Pages speculative"):
+                km = re.search(rf"^{re.escape(key)}:\s+(\d+)\.", vs, re.MULTILINE)
+                if km:
+                    pages += int(km.group(1))
+            avail = (pages * psize) / (1024.0 ** 3)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
+        return MemInfo(total_gib=total, available_gib=avail)
+    return MemInfo()
 
 
 def get_thermal_info() -> ThermalInfo:
@@ -211,23 +239,73 @@ def get_thermal_info() -> ThermalInfo:
                 break
 
     for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
-        if read_text(f"{hw}/name") != "macsmc_hwmon":
-            continue
-        for lbl_path in sorted(glob.glob(f"{hw}/*_label")):
-            lbl = read_text(lbl_path)
-            inp_path = lbl_path.removesuffix("_label") + "_input"
-            val_s = read_text(inp_path)
-            try:
-                val = int(val_s)
-            except ValueError:
-                continue
-            if lbl == "Total System Power":
-                info.system_w = val / 1e6
-            elif lbl == "Heatpipe Power":
-                info.heatpipe_w = val / 1e6
-            elif lbl.startswith("Fan "):
-                info.fan_rpms.append(val)
+        hw_name = read_text(f"{hw}/name")
+        if hw_name == "macsmc_hwmon":
+            for lbl_path in sorted(glob.glob(f"{hw}/*_label")):
+                lbl = read_text(lbl_path)
+                inp_path = lbl_path.removesuffix("_label") + "_input"
+                try:
+                    val = int(read_text(inp_path))
+                except ValueError:
+                    continue
+                if lbl == "Total System Power":
+                    info.system_w = val / 1e6
+                elif lbl == "Heatpipe Power":
+                    info.heatpipe_w = val / 1e6
+                elif lbl.startswith("Fan "):
+                    info.fan_rpms.append(val)
+        elif hw_name in ("amdgpu", "steamdeck_hwmon", "dell_smm", "pwmfan", "ina3221"):
+            for pwr in (f"{hw}/power1_average", f"{hw}/power1_input"):
+                v = read_text(pwr)
+                if v.isdigit():
+                    w_val = int(v) / 1e6
+                    if hw_name == "amdgpu" and info.heatpipe_w is None:
+                        info.heatpipe_w = w_val
+                    elif info.system_w is None:
+                        info.system_w = w_val
+                    break
+            if hw_name == "ina3221" and info.system_w is None:
+                total_mw = 0.0
+                for ch in (1, 2, 3):
+                    mv = read_text(f"{hw}/in{ch}_input")
+                    ma = read_text(f"{hw}/curr{ch}_input")
+                    if mv.isdigit() and ma.isdigit():
+                        total_mw += (int(mv) * int(ma)) / 1000.0
+                if total_mw > 0:
+                    info.system_w = total_mw / 1000.0
+            for fp in sorted(glob.glob(f"{hw}/fan*_input")):
+                fv = read_text(fp)
+                if fv.isdigit() and int(fv) > 0:
+                    info.fan_rpms.append(int(fv))
+    if info.system_w is None:
+        for ps in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+            pn = read_text(f"{ps}/power_now")
+            if pn.isdigit() and int(pn) > 0:
+                info.system_w = int(pn) / 1e6
+                break
+    if info.heatpipe_w is None and shutil.which("nvidia-smi"):
+        try:
+            nv = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL, text=True, timeout=2,
+            ).strip().splitlines()
+            if nv:
+                info.heatpipe_w = float(nv[0].strip())
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
     return info
+
+
+def _gpu_block_rank(block: str) -> int:
+    if "Apple M" in block or "Honeykrisp" in block:
+        return 0
+    if "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU" in block:
+        return 1
+    if "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU" in block:
+        return 2
+    if "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU" in block:
+        return 3
+    return 4
 
 
 def _select_vulkan_gpu_block(txt: str) -> str:
@@ -235,10 +313,7 @@ def _select_vulkan_gpu_block(txt: str) -> str:
     gpu_blocks = [b for b in blocks if re.match(r"^GPU\d+:", b)]
     if not gpu_blocks:
         return txt
-    for b in gpu_blocks:
-        if "Apple M" in b or "Honeykrisp" in b:
-            return b
-    return gpu_blocks[0]
+    return min(gpu_blocks, key=_gpu_block_rank)
 
 
 def get_vulkan_info() -> VulkanInfo:
@@ -261,11 +336,13 @@ def get_vulkan_info() -> VulkanInfo:
                 for pat, attr in (
                     (r"deviceName\s*=\s*(.+)", "device"),
                     (r"driverInfo\s*=\s*(.+)", "driver"),
-                    (r"apiVersion\s*=\s*([0-9.]+)", "api"),
                 ):
                     m = re.search(pat, txt)
                     if m:
                         setattr(vk, attr, m.group(1).strip())
+                m_api = re.search(r"apiVersion\s*=\s*(?:\d+\s*\()?([0-9]+\.[0-9]+\.[0-9]+)", txt)
+                if m_api:
+                    vk.api = m_api.group(1).strip()
                 m = re.search(r"subgroupSize\s*=\s*(\d+)", txt)
                 if m:
                     vk.subgroup_size = int(m.group(1))
@@ -278,6 +355,41 @@ def get_vulkan_info() -> VulkanInfo:
             vk.error = f"vulkaninfo error: {exc}"
     else:
         vk.error = "vulkaninfo not found in PATH"
+
+    # Fallback to llama-bench --list-devices when vulkaninfo is unavailable (e.g. hybrid Linux/macOS)
+    if vk.device == "unknown":
+        cli_path = find_sandrune_cli()
+        env_bin = os.environ.get("SANDRUNE_BIN_DIR", "").strip()
+        cand_bins: list[Path] = []
+        if env_bin:
+            cand_bins.append(Path(env_bin).expanduser() / "llama-bench")
+        if cli_path is not None:
+            cand_bins.append(cli_path.resolve().parents[2] / "build-sandrune/bin/llama-bench")
+        cand_bins.extend([Path.cwd() / "build-sandrune/bin/llama-bench", Path("/opt/sandrune/bin/llama-bench")])
+        for lb in cand_bins:
+            if lb.is_file() and os.access(lb, os.X_OK):
+                try:
+                    env_lb = os.environ.copy()
+                    env_lb["LD_LIBRARY_PATH"] = f"{lb.parent}:{env_lb.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+                    p = subprocess.run([str(lb), "--list-devices"], env=env_lb, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)
+                    comb = (p.stdout or "") + "\n" + (p.stderr or "")
+                    devs = re.findall(r"^\s*(Vulkan\d+|MTL\d+):\s*(.+?)\s*\((\d+)\s*MiB,", comb, flags=re.MULTILINE)
+                    if devs:
+                        def _drank(item: tuple[str, str, str]) -> tuple[int, int]:
+                            _, nm, mb = item
+                            if "Apple M" in nm or "Honeykrisp" in nm:
+                                return (0, -int(mb))
+                            if any(v in nm for v in ("NVIDIA", "GeForce", "RTX", "Radeon", "Arc")):
+                                return (1, -int(mb))
+                            return (2, -int(mb))
+                        best_id, best_name, _ = min(devs, key=_drank)
+                        vk.device = best_name.strip()
+                        vk.driver = best_id
+                        vk.coopmat_live = "KHR_coopmat" in comb or "NV_coopmat" in comb
+                        vk.error = None
+                except (subprocess.SubprocessError, OSError):
+                    pass
+                break
 
     for chip, bw in APPLE_SUSTAINED_BW_GBS.items():
         if chip in vk.device:
@@ -321,7 +433,7 @@ def get_systemd_units() -> list[ServiceUnit]:
         unit_name, load, active, sub = parts[0], parts[1], parts[2], parts[3]
         desc = parts[4].strip() if len(parts) > 4 else ""
         lower = unit_name.lower()
-        if not (lower.startswith("sandrune-") or "llama" in lower):
+        if not any(k in lower for k in ("sandrune-", "llama", "minicpm", "embeddinggemma")):
             continue
         units.append(ServiceUnit(
             name=unit_name.removesuffix(".service"),
@@ -424,7 +536,13 @@ def scan_models(model_dirs: list[Path], mem: MemInfo) -> list[ModelEntry]:
     entries: list[ModelEntry] = []
     for sz, path, disp, note in raw_entries:
         gb = sz / (1024.0 ** 3)
-        if path.suffix.lower() in (".kloop", ".keng") or "mmproj" in path.name.lower():
+        name_l = path.name.lower()
+        parts_l = {p.lower() for p in path.parts}
+        if (
+            path.suffix.lower() in (".kloop", ".keng")
+            or any(tok in name_l for tok in ("mmproj", "lora", "cvector"))
+            or bool(parts_l & {"loras", "lora", "cvectors", "cvector"})
+        ):
             tag = "ADDON"
         elif gb <= safe_budget * 0.80:
             tag = "FITS_CLEAN"
@@ -498,12 +616,13 @@ def progress_bar(ratio: float, width: int) -> str:
     return "█" * filled + "░" * (w - filled)
 
 
-def format_thermal_summary(t: ThermalInfo) -> tuple[str, str, str]:
+def format_thermal_summary(t: ThermalInfo, is_apple: bool = True) -> tuple[str, str, str]:
     power_src = "AC" if t.ac_online is True else ("BAT" if t.ac_online is False else "n/a")
     sys_s = f"{t.system_w:.1f}W" if t.system_w is not None else "n/a"
     hp_s = f"{t.heatpipe_w:.1f}W" if t.heatpipe_w is not None else "n/a"
     fans_s = ", ".join(f"{r} RPM" for r in t.fan_rpms) if t.fan_rpms else "n/a"
-    return power_src, f"sys {sys_s} | heatpipe {hp_s}", fans_s
+    gpu_lbl = "heatpipe" if is_apple else "gpu"
+    return power_src, f"sys {sys_s} | {gpu_lbl} {hp_s}", fans_s
 
 
 def compact_path(p: Path) -> str:
@@ -521,9 +640,10 @@ def render_once(snap: Snapshot, use_color: bool = False) -> str:
 
     vk = snap.vulkan
     mem = snap.mem
-    power_src, watts_s, fans_s = format_thermal_summary(snap.thermal)
-
-    coop_badge = f"0x6f:{vk.coopmat_status}"
+    is_apple = ("Apple M" in vk.device) or ("Honeykrisp" in vk.driver)
+    power_src, watts_s, fans_s = format_thermal_summary(snap.thermal, is_apple=is_apple)
+    cm_tag = "0x6f" if is_apple else "CM"
+    coop_badge = f"{cm_tag}:{vk.coopmat_status}"
     if vk.coopmat_status == "ACTIVE":
         coop_styled = ansi("32;1", coop_badge)
     elif vk.coopmat_status == "READY":
@@ -534,6 +654,8 @@ def render_once(snap: Snapshot, use_color: bool = False) -> str:
     bw_s = f" (~{vk.peak_bw_gbs:.0f} GB/s)" if vk.peak_bw_gbs else ""
     used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
     bar = progress_bar(used_ratio, 24)
+    mem_lbl = "UMA Mem  " if is_apple else "Memory   "
+    pwr_lbl = "macsmc   " if is_apple else "Thermal  "
 
     lines: list[str] = []
     lines.append(
@@ -546,10 +668,10 @@ def render_once(snap: Snapshot, use_color: bool = False) -> str:
         drv_line += f"  [{vk.error}]"
     lines.append(drv_line)
     lines.append(
-        f"UMA Mem  : [{bar}] {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB avail "
+        f"{mem_lbl}: [{bar}] {mem.available_gib:.2f} / {mem.total_gib:.2f} GiB avail "
         f"(safe ~{mem.safe_budget_gib:.1f} GiB | swap {mem.swap_used_gib:.2f}/{mem.swap_total_gib:.2f} GiB)"
     )
-    lines.append(f"macsmc   : {watts_s}  |  fans: {fans_s}")
+    lines.append(f"{pwr_lbl}: {watts_s}  |  fans: {fans_s}")
 
     lines.append("")
     lines.append(ansi("36;1", "Services (systemd --user: sandrune-* / llama*)"))
@@ -737,14 +859,16 @@ def draw_dashboard(
     accent_b = accent | curses.A_BOLD
     vk = snap.vulkan
     mem = snap.mem
-    power_src, watts_s, fans_s = format_thermal_summary(snap.thermal)
+    is_apple = ("Apple M" in vk.device) or ("Honeykrisp" in vk.driver)
+    power_src, watts_s, fans_s = format_thermal_summary(snap.thermal, is_apple=is_apple)
 
     # ── Top Header Bar ───────────────────────────────────────────────────────
     bw_s = f" (~{vk.peak_bw_gbs:.0f} GB/s)" if vk.peak_bw_gbs else ""
     title_left = f" ◆ SANDRUNE  {vk.device}{bw_s} "
     safe_addstr(stdscr, 0, 0, title_left, accent_b)
 
-    coop_label = f" 0x6f {vk.coopmat_status} "
+    cm_tag = "0x6f" if is_apple else "CM"
+    coop_label = f" {cm_tag} {vk.coopmat_status} "
     coop_attr = (
         curses.color_pair(C_OK) | curses.A_BOLD
         if vk.coopmat_status == "ACTIVE"
@@ -763,8 +887,8 @@ def draw_dashboard(
     left_w = max(26, (w * 56) // 100)
     right_w = w - left_w
 
-    # Left Card: UMA Memory + Vulkan driver
-    draw_box(stdscr, card_y, 0, card_h, left_w, title="UMA Memory & Vulkan", border_attr=accent, title_attr=accent_b)
+    # Left Card: Memory + Vulkan driver
+    draw_box(stdscr, card_y, 0, card_h, left_w, title=("UMA Memory & Vulkan" if is_apple else "Memory & Vulkan"), border_attr=accent, title_attr=accent_b)
     used_ratio = (mem.used_gib / mem.total_gib) if mem.total_gib > 0 else 0.0
     bar_w = max(8, left_w - 30)
     bar = progress_bar(used_ratio, bar_w)
@@ -791,8 +915,8 @@ def draw_dashboard(
     drv_info = f"{vk.driver} (VK {vk.api}, sg={vk.subgroup_size})" if not vk.error else vk.error
     safe_addstr(stdscr, card_y + 3, 2, f"Driver: {drv_info}", curses.A_DIM)
 
-    # Right Card: macsmc_hwmon Power & Fans
-    draw_box(stdscr, card_y, left_w, card_h, right_w, title="macsmc_hwmon", border_attr=accent, title_attr=accent_b)
+    # Right Card: Power & Fans
+    draw_box(stdscr, card_y, left_w, card_h, right_w, title=("macsmc_hwmon" if is_apple else "Power & Thermals"), border_attr=accent, title_attr=accent_b)
     safe_addstr(stdscr, card_y + 1, left_w + 2, f"Power : {watts_s}", curses.A_NORMAL)
     safe_addstr(stdscr, card_y + 2, left_w + 2, f"Fans  : {fans_s}", curses.A_NORMAL)
     push_s = "push_desc" if vk.push_descriptor else "std_desc"
@@ -800,7 +924,7 @@ def draw_dashboard(
         stdscr,
         card_y + 3,
         left_w + 2,
-        f"Levers: 0x6f={vk.coopmat_status.lower()} | {push_s}",
+        f"Levers: {cm_tag}={vk.coopmat_status.lower()} | {push_s}",
         curses.A_DIM,
     )
 
