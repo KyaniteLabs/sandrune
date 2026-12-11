@@ -44,6 +44,17 @@ layout (binding = 6) readonly buffer R_I {uvec2 rope_data_i[];}; // indices for 
 layout (binding = 3) readonly buffer C {C_TYPE data_c[];};
 layout (binding = 4) readonly buffer E {float data_e[];};
 
+#elif RMS_NORM_PRE_ADD_FUSION
+
+layout (binding = 3) readonly buffer C {float data_c[];};
+layout (binding = 4) buffer R {float data_r[];};
+
+#elif RMS_NORM_SANDWICH_FUSION
+
+layout (binding = 3) readonly buffer C {float data_c[];};
+layout (binding = 4) buffer R {float data_r[];};
+layout (binding = 5) readonly buffer W1 {float data_w1[];};
+
 #elif RMS_NORM_SET_ROWS_FUSION
 
 layout (binding = 3) readonly buffer I {uvec2 data_i[];};
@@ -92,6 +103,15 @@ void rms_norm(uint num_iters) {
                 // The min clamp is a workaround for an Nvidia compiler bug
                 const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_offset + min(col, ncols - 1)]);
                 sum += xi * xi;
+            }
+#elif RMS_NORM_PRE_ADD_FUSION
+            [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                FLOAT_TYPE ri = FLOAT_TYPE(0);
+                if (col < ncols) {
+                    ri = FLOAT_TYPE(data_a[d_offset + col]) + FLOAT_TYPE(data_c[d_offset + col]);
+                    data_r[d_offset + col] = ri;
+                }
+                sum += ri * ri;
             }
 #else
             [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
@@ -147,6 +167,71 @@ void rms_norm(uint num_iters) {
                     value *= FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
                 }
                 data_d[d_offset + col] = D_TYPE(value);
+            }
+#elif RMS_NORM_PRE_ADD_FUSION
+            if (ncols > p.ne10) {
+                [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                    if (col >= ncols) {
+                        continue;
+                    }
+                    data_d[d_offset + col] = scale * data_r[d_offset + col] * data_b[b_offset + fastmod(col, p.ne10)];
+                }
+            } else {
+                [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                    if (col >= ncols) {
+                        continue;
+                    }
+                    data_d[d_offset + col] = scale * data_r[d_offset + col] * data_b[b_offset + col];
+                }
+            }
+#elif RMS_NORM_SANDWICH_FUSION
+            // Pass 2: r = scale1 * x * w0 + res, store residual stream r and accumulate sum(r^2)
+            FLOAT_TYPE sum2 = FLOAT_TYPE(0.0f);
+            [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                FLOAT_TYPE ri = FLOAT_TYPE(0);
+                if (col < ncols) {
+                    ri = scale * data_a[d_offset + col] * data_b[col] + data_c[d_offset + col];
+                    data_r[d_offset + col] = ri;
+                }
+                sum2 += ri * ri;
+            }
+            // Wait for all subgroups to finish reading Pass 1 sumsh[] before reusing it
+            barrier();
+            #if USE_SUBGROUP_ADD
+                sum2 = subgroupAdd(sum2);
+                if (subgroupElect()) {
+                    sumsh[gl_SubgroupID] = sum2;
+                }
+                barrier();
+                sum2 = FLOAT_TYPE(0.0f);
+                if (gl_NumSubgroups <= 4) {
+                    [[unroll]] for (uint i = 0; i < gl_NumSubgroups; ++i) {
+                        sum2 += sumsh[i];
+                    }
+                } else {
+                    for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+                        sum2 += sumsh[i];
+                    }
+                    sum2 = subgroupAdd(sum2);
+                }
+            #else
+                sumsh[tid] = sum2;
+                barrier();
+                [[unroll]] for (int s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+                    if (tid < s) {
+                        sum2 += sumsh[tid + s];
+                        sumsh[tid] = sum2;
+                    }
+                    barrier();
+                }
+                sum2 = sumsh[0];
+            #endif
+            const FLOAT_TYPE scale2 = inversesqrt(sum2 / FLOAT_TYPE(ncols) + FLOAT_TYPE(p.param2));
+            [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                if (col >= ncols) {
+                    continue;
+                }
+                data_d[d_offset + col] = scale2 * data_r[d_offset + col] * data_w1[col];
             }
 #else
             if (do_multiply) {

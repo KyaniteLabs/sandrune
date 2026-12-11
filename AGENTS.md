@@ -19,7 +19,7 @@ sandrune doctor --coopmat && sandrune-tui --once
 
 | Path | Responsibility |
 | :--- | :--- |
-| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Core Vulkan backend: Honeykrisp tuning (auto GPU core detection, 16-warp `128x128 BK=64` `0x6f` `l_warptile`, 8-warp `128x64` `l_warptile_id`, 4-warp `64x16` `s_warptile`, `sg2_nr4`/`sg2_nr6` K-quant + `Q8_0`/`Q4_0` decode, `MMID_BATCH`, `tpe` tile fix, `prefer_f16_b`), multi-vendor `v0.5.1` tuning (NVIDIA Turing+ `DP4A MMVQ` `rows=4` + `Q3_K` zero-`i2f` + `K>=2048` + `max_tpe=2`, AMD RDNA2 `fp16: dot2` selective `MMVQ`, Intel non-DP4A `nr=8` `Q4_K`/`Q5_K`), `VK_KHR_push_descriptor`, self-healing atomic `VkPipelineCache`, `SANDRUNE_PROF=1` |
+| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | Core Vulkan backend: Honeykrisp tuning (auto GPU core detection, 16-warp `128x128 BK=64` `0x6f` `l_warptile`, 8-warp `128x64` `l_warptile_id`, 8-warp `128x32 BK=64` (`WM=16, WN=32`) `m_warptile_id`, 4-warp `64x16` `s_warptile`, `sg2_nr4`/`sg2_nr6` K-quant + `Q8_0`/`Q4_0`/`F16` decode, `MMID_BATCH`, `tpe` tile fix, `prefer_f16_b`, FA short-KV `split_k` clamp), multi-vendor tuning (NVIDIA Turing+ `DP4A MMVQ` `rows=4` + `uvec4 packed128` `Q4_K`/`Q5_K` + `Q3_K` zero-`i2f` + `K>=2048` + `max_tpe=2`, AMD RDNA2 `fp16: dot2` selective `MMVQ`, Intel non-DP4A `nr=8` `Q4_K`/`Q5_K`), `Q1_0_SB8` native `mul_mm` 3-regime dispatch, RMSNorm/SSM-conv graph fusions (`RMS_NORM_SANDWICH`, `ADD_RMS_NORM_MUL`, `SSM_CONV_MUL`, `SSM_CONV` `{64,1}` `n_t=1`), `VK_KHR_push_descriptor`, race-free atomic `VkPipelineCache`, `SANDRUNE_PROF=1` |
 | `ggml/src/ggml-vulkan/ggml-vulkan-common.h` | Shared Vulkan helpers, Honeykrisp detection, device-aware `ggml_vk_use_mul_mat_vec_id` |
 | `ggml/src/ggml-vulkan/ggml-vulkan-types.h` | Device capability flags (`mul_mat_l`, `mul_mat_id_l`, pipeline cache state) |
 | `ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp` & `mul_mm_funcs.glsl` | Hoisted `cache_b_col`, Row-Major `buf_b_rm` (1 coalesced `vec2` `coopMatLoad`), `coopmat_stage` aliased onto `buf_a` for `f16acc` (`32.0 KiB` exact at `BK=64`), `loadc_b < BN` bounds guard, single-`uvec4` zero-`i2f` `Q4_K` and FP16 `Q8_0` `load_a_to_shmem` |
@@ -73,7 +73,7 @@ VK_DRIVER_FILES="$SANDRUNE_COOPMAT_ICD" HK_ENABLE_COOPMAT=1 \
   ./build-sandrune/bin/test-backend-ops test -b Vulkan0 -o FLASH_ATTN_EXT
 ```
 
-### Run Formal Verification Suite (`12 / 12` Checks)
+### Run Formal Verification Suite (`14 / 14` Checks)
 
 ```bash
 uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py
@@ -116,7 +116,7 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 | `SANDRUNE_MODELS_DIR` | unset | Override model directory scanned by `sandrune models` and `sandrune-tui` |
 | `GGML_VK_AGX_ROLL_CM1` | `0` | Forces `ggml_vk_roll_bk_loop` on `0x6f` `cm1` pipelines (`0` keeps unrolled `BK=64`) |
 | `GGML_VK_DISABLE_F16_B_MMV` | `0` | Disables `prefer_f16_b` FP16 B-vector staging on Honeykrisp |
-| `GGML_VK_MOE_VEC_MAX_TPE` | `8` | Avg tokens/expert threshold for `mul_mat_vec_id` vs `mul_mm_id` |
+| `GGML_VK_MOE_VEC_MAX_TPE` | `8` (AGX/non-coopmat) / `2` (discrete `KHR_coopmat`) | Avg tokens/expert threshold for `mul_mat_vec_id` vs `mul_mm_id` |
 | `LFM2_ENGRAM_ADAPTER` | unset | Alternate env alias for `KYANITE_ENGRAM_PATH` |
 | `MINICPM5_LOOP_PASSES` | unset | Loop pass count `T` for MiniCPM5 `.kloop` adapters |
 | `MINICPM5_LAYER_K_SCHEDULE` | unset | Comma-separated per-layer MoE active expert counts `k(l)` (`1..1024`) for MiniCPM5 |
@@ -142,7 +142,8 @@ ninja -C build-hk -j 4 && ninja -C build-hk install
 | `GGML_VK_DISABLE_Q1_0_SB8` | `0` | Disables 8-block Superblock SoA (`144 B`) repacking for `Q1_0` |
 | `GGML_VK_Q1_0_BITS` | `8` | Activation bit-plane count `B` (`4`, `6`, or `8`; `8` is Z3-proven bit-exact) |
 | `GGML_VK_Q1_0_LUT4` | `0` | Opt-in T-MAC 4-bit LUT TG-SRAM kernel (`2.31x` slower than Popcount on AGX) |
-| `GGML_VK_Q1_0_MM_MIN_N` | `4` | Minimum `n` threshold for `mul_mm_q1_0_pc.comp` |
+| `GGML_VK_Q1_0_MM_MIN_N` | `9` (AGX) / `7` (other) | Minimum `n` threshold for `mul_mm_q1_0_pc.comp` |
+| `GGML_VK_Q1_0_CM_MIN_N` | `128` (AGX) / `32` (`KHR_coopmat`) | Minimum `n` threshold for `Q1_0_SB8` native `mul_mm` `KHR_coopmat` path |
 | `LFM2_LOOP_ADAPTER` / `MINICPM5_LOOP_ADAPTER` | unset | Path to `.kloop` v2 recurrent loop adapter |
 | `LFM2_LOOP_PASSES` | model default | Number of recurrent loop passes `T` (`1..16`) |
 | `KYANITE_ENGRAM_PATH` | unset | Path to zero-VRAM CPU-resident `.keng` Engram v2 table |
@@ -157,7 +158,7 @@ Violating any invariant below causes silent numerical corruption, major regressi
 1. **AGX `0x6f` Register Non-Overlap (`agx_register_allocate.c`):** Destination `D` must **NEVER** overlap `A` (`src[0]`) or `B` (`src[1]`). Early-kill is legal for `C` (`src[2]`) **only** when `C` is killed and disjoint from both `A` and `B` (preserving in-place `D == C`). `simd_matrix_fmadd32` requires even-aligned contiguous 32-bit register pairs (`assert_register_is_aligned`). Proven by Z3 Theorem 1.4.
 2. **AGX `0x6f` `l_warptile` Rules on Honeykrisp:** Upstream's 4-warp (`WM=64, WN=64`) `128x128` tile spills AGX registers (`772 GFLOPS`). In `v0.5`, Honeykrisp uses a **16-warp (`512`-thread) `128x128 BK=64` (`WM=32, WN=32, PAD=0`, Row-Major `buf_b_rm`, `COOPMAT_STAGE_ALIAS_BUF_A` with `buf_a[max(BM*SHMEM_STRIDE, NUM_WARPS*(TM*TN/2))]` = `32.0 KiB` exact for `f16acc`, `l_align=64`)** `l_warptile` (`79` to `89` GPRs, `1,024` threads, `0` spills, `2.70 TFLOPS` `q4_0` / `2.62 TFLOPS` `q8_0` / `2.50 TFLOPS` `f16` / `2.48 TFLOPS` `q4_K`), a **4-warp `64x64 BK=64`** (`16.0 KiB`) `m_warptile`, and an **8-warp (`256`-thread) `128x64 BK=64`** (`24.25 KiB`) `l_warptile_id`/`l_warptile_mmqid` (`tc_mm_id[2]` & `tc_mmq_id[2]`) for MoE `MUL_MAT_ID`. `create_mm_pipelines` and `ggml_vk_matmul_shmem_support` clamp `BK=64 -> 32` for `f32acc` (`128x128`, where `coopmat_stage` adds `16 KiB` = `16*8*8*4`? Note: `8x8` = `4 KiB` on AGX `TM=8,TN=8`, `16 KiB` on `16x16`) and LUT quants (so all 11 LUT quants keep `mul_mat_l = true` at `BK=32`, hitting `2.52 TFLOPS` `mxfp4` / `2.50 TFLOPS` `iq4_xs`). **NEVER** enable `mul_mat_l` for `GGML_TYPE_BF16`, **NEVER** remove `!defined(DATA_A_BF16)` or the `max(...)` size guard from `COOPMAT_STAGE_ALIAS_BUF_A`, and keep the `loadc_b + l < BN` guard in `mul_mm.comp` (proven by Z3 Models 1.7–1.8).
 3. **Keep Per-Quant Matvec Dispatch & Portable Subgroup Invariants:** `Q4_K`/`Q5_K` use 8-lane 128-bit `uvec4` (`sg_mult=2, nr=4` for `i==0` & `id` and `LARGE`, `nr=2` for `i>0`; `Q4_K` high nibbles MUST use `0x54005400u` + `-64.0`, never `0x64006400u` + `* 0.0625`, to prevent FP16 `Inf`/`NaN` overflow on SwiGLU outliers); `Q3_K` uses zero-`i2f` (`sg_mult=2, nr=6`); `Q2_K`/`Q8_0`/`Q4_0`/`IQ4_NL` use `sg_mult=2, nr=4`; `Q6_K` stays 16-lane `pack32` (`sg_mult=4, nr=2` — 8-lane `Q6_K` regresses `-22.7%` because `210 B` blocks are not 16-byte aligned); `DATA_A_F32` uses 128-bit `data_a_packed128` inside `iter_aligned_nonquant`; `RMS_NORM*` enables `rms_subgroups` on Honeykrisp. Always use `gl_SubgroupSize`/`gl_SubgroupID`/`gl_SubgroupInvocationID`/`gl_NumSubgroups` (never hardcoded `32`) under `USE_SUBGROUP_ADD_NO_SHMEM`. Keep `IQ4_XS` and `MXFP4` LUT loads hoisted (`unhoisting` regresses `-8%` to `-68%`).
-4. **NEVER Break `VkPipelineCache` Crash-Atomicity or Swallow Errors:** Always serialize to `<path>.tmp.<pid>.<seq>`, flush/close, and `rename()` atomically under `pipeline_cache_mutex` with post-rename `pipeline_cache_dirty.store(false)`; delete `.tmp.<pid>.<seq>` on any write/rename failure. On corrupt, 0-byte, or unwritable cache files, reset cleanly and never crash. Verified across 55 reachable states / 90 interleavings in `verify_formal.py`.
+4. **NEVER Break `VkPipelineCache` Crash-Atomicity or Swallow Errors:** Always serialize to `<path>.tmp.<pid>.<seq>`, flush/close, and `rename()` atomically under `pipeline_cache_mutex` using monotonic `pipeline_cache_gen` and post-rename `pipeline_cache_saved_gen = gen` (preventing lost-update races across concurrent pipeline builds); delete `.tmp.<pid>.<seq>` on any write/rename failure. On corrupt, 0-byte, or unwritable cache files, reset cleanly and never crash. Verified across 55 reachable states / 90 interleavings in `verify_formal.py`.
 5. **NEVER Emit HTTP `429` or Mask Errors in Server / Tooling:** Surface real upstream/runtime errors cleanly; do not fabricate rate-limit responses or swallow cache/IO failures.
 6. **NEVER Break `Q1_0` SB8 Alignment or Popcount Identity:** Every 8-block superblock is `8 * 16 B (qs) + 8 * 2 B (fp16 d) = 144 B` (`144n mod 16 == 0` for `uvec4` loads). Keep two's-complement bit-plane weights `2^b` (`b=0..6`) and `-128` (`b=7`). Proven by Z3 Theorem 1.3 and SymPy 3.1.
 7. **NEVER Relax `sandrune` CLI Validation or Cgroup Bounds:** Keep `reject_control_chars`, `systemd_quote_arg` (`% -> %%`, `$ -> $$`), `validate_host`, and `1 <= MemoryHigh < MemoryMax < MemTotal` (`MemorySwapMax=256M`). Proven by Z3 Theorem 1.5 and 2,500 Hypothesis fuzz cases.
@@ -177,6 +178,7 @@ Violating any invariant below causes silent numerical corruption, major regressi
 - **FP16 sign-select for `Q1_0`:** `2.15x` slower than Popcount; deleted.
 - **70/30 CPU+GPU UMA split:** Bottlenecked by `6.70 t/s` CPU straggler math on shared UMA bus.
 - **`VK_EXT_external_memory_host` in userspace Mesa:** Blocked in `drm/asahi` kernel (no `DRM_IOCTL_ASAHI_GEM_USERPTR` / Rust `mmu_interval_notifier`); Zero-Bounce UMA `posix_fadvise` + `--load-mode dio` is the live solution.
+- **`v0.6.0` falsified experiments:** `MMID_BATCH` for `Q4_K`/`Q5_K` regressed `n=4..8` by `2.1x` on AGX; Honeykrisp `F32` `nr=4, mult=2` regressed `1,980 -> 3,760 us` (unlike `F16` which won `+3.6%`); 4-warp `128x32 BK=64` (`WM=32,WN=32`) regressed `tpe=32` by `55%` (use 8-warp `WM=16,WN=32`); clamping `Q4_K`/`Q5_K` short-K (`k < 4096`) to `SUBGROUP` regressed `Qwen3-4B` `tg64` (`29.16 -> 28.75 t/s`); compute-only `ggml_vk_sync_buffers` was flat with a cross-submit hazard; unhoisted `mul_mat_vecq` regressed RTX 2060 `q4_K`/`q5_K`.
 
 ---
 
@@ -198,6 +200,6 @@ Run every applicable gate and report exact pass counts:
 
 1. **Vulkan backend / shader change:** Run `test-backend-ops test -b Vulkan0` (both stock and `HK_ENABLE_COOPMAT=1` if touching matmul/MoE/FlashAttention) and confirm `0` failures (`25,721 / 25,721` on both backends).
 2. **Performance change:** Run `sandrune bench --coopmat --compare-stock` or `test-backend-ops perf` and report exact `us`, `GFLOPS`/`TFLOPS`, or `t/s` deltas. Check `SANDRUNE_PROF=1` for `0` register spills on AGX.
-3. **Formal invariant / CLI / cache / `0x6f` change:** Run `uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py` (`12 / 12` PASS, `0` counterexamples).
+3. **Formal invariant / CLI / cache / `0x6f` change:** Run `uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py` (`14 / 14` PASS, `0` counterexamples).
 4. **Model loader / UMA change:** Verify `0` duplicate page-cache pages with `mincore()` on a GGUF load.
 5. **Server / E2E change:** Verify `llama-server` HTTP + SSE + mid-stream cancel + `SIGTERM`, `/v1/embeddings` (`norm=1.0000`), and hostile `VkPipelineCache` recovery.
