@@ -71,6 +71,21 @@ COOPMAT_ICD_CANDIDATES = [
 
 KV_TYPES_VALID = {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"}
 SANDRUNE_DISABLE_PREFIXES = ("GGML_VK_DISABLE_", "SANDRUNE_DISABLE_")
+SANDRUNE_OVERRIDE_VARS = (
+    "SANDRUNE_PROF",
+    "SANDRUNE_PROF_FILTER",
+    "SANDRUNE_PUSH_DESCRIPTORS",
+    "GGML_VK_ENABLE_MMID_BATCH",
+    "GGML_VK_Q1_0_POPCNT",
+    "GGML_VK_Q1_0_LUT4",
+    "GGML_VK_Q1_0_BITS",
+    "GGML_VK_Q1_0_MM_MIN_N",
+    "GGML_VK_AGX_CORES",
+    "GGML_VK_AGX_SMALL_M_LARGE",
+    "GGML_VK_AGX_ROLL_CM1",
+    "GGML_VK_MOE_VEC_MAX_TPE",
+    "GGML_VK_FORCE_FA_FLIP",
+)
 
 
 def reject_control_chars(value: str, label: str) -> str:
@@ -343,7 +358,7 @@ def sandrune_env(
     env = os.environ.copy()
     if clean_sandrune_flags:
         for k in list(env.keys()):
-            if k.startswith(SANDRUNE_DISABLE_PREFIXES) or k in ("SANDRUNE_PROF", "SANDRUNE_PROF_FILTER"):
+            if k.startswith(SANDRUNE_DISABLE_PREFIXES) or k in SANDRUNE_OVERRIDE_VARS:
                 env.pop(k, None)
 
     ld_parts = [str(bin_dir)]
@@ -447,7 +462,23 @@ def cmd_models(args):
             raise SystemExit(f"ERROR: directory not found: {args.dir}")
         dirs = [p]
     else:
-        dirs = [Path(d).expanduser() for d in MODEL_DIRS_DEFAULT if Path(d).expanduser().is_dir()]
+        raw_dirs: list[str] = []
+        env_dir = os.environ.get("SANDRUNE_MODELS_DIR", "").strip()
+        if env_dir:
+            raw_dirs.extend(part for part in env_dir.split(":") if part.strip())
+        xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+        data_base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local/share")
+        raw_dirs.append(str(data_base / "sandrune/models"))
+        raw_dirs.extend(MODEL_DIRS_DEFAULT)
+        dirs = []
+        seen_dirs: set[Path] = set()
+        for d in raw_dirs:
+            dp = Path(d).expanduser()
+            if dp.is_dir():
+                rd = dp.resolve()
+                if rd not in seen_dirs:
+                    seen_dirs.add(rd)
+                    dirs.append(dp)
 
     seen_real: set[Path] = set()
     sharded: dict[tuple[Path, str, int], dict] = {}
@@ -455,7 +486,12 @@ def cmd_models(args):
     exts = {".gguf", ".kloop", ".keng"}
 
     for root in dirs:
-        for f in root.rglob("*"):
+        try:
+            entries = list(root.rglob("*"))
+        except OSError as exc:
+            print(f"WARN: skipping unreadable dir {root}: {exc}", file=sys.stderr)
+            continue
+        for f in entries:
             if f.suffix.lower() not in exts:
                 continue
             if "ggml-vocab" in f.name.lower():
@@ -584,6 +620,17 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                     if atype in scalar_fmts:
                         fh.seek(alen * scalar_fmts[atype][1], os.SEEK_CUR)
                         return None
+                    if atype == 8:
+                        # Skip large string arrays (e.g. Gemma 2/3/4 262k vocab) via seek without loading
+                        if alen > 2_000_000:
+                            raise ValueError("string array too large")
+                        for _ in range(alen):
+                            lb = fh.read(8)
+                            if len(lb) < 8:
+                                raise EOFError
+                            slen = struct.unpack("<Q", lb)[0]
+                            fh.seek(slen, os.SEEK_CUR)
+                        return None
                     if alen > 200000:
                         raise ValueError("array too large")
                     for _ in range(alen):
@@ -607,7 +654,7 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                     )
                 ):
                     meta[k] = v
-    except (OSError, EOFError, struct.error, ValueError):
+    except (OSError, EOFError, struct.error, ValueError, OverflowError):
         pass
     return meta
 
@@ -645,16 +692,18 @@ def cmd_advise(args):
         print(f"Est. Decode  : ~{est_tps:.0f} t/s roofline estimate on {vk['device']} (~{peak_bw:.0f} GB/s)")
 
     print("Recommendations:")
+    is_1bit = any(t in model_path.name.upper() for t in ("IQ1_", "Q1_0"))
     if fit == "OOM_RISK":
-        is_1bit = any(t in model_path.name.upper() for t in ("IQ1_", "Q1_0"))
         if is_1bit:
             print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe UMA budget ({safe_budget:.1f} GiB) even at 1-bit -> use a smaller parameter class (<= 27B Q1_0 / <= 15B Q4_K_M).")
         else:
             print(f"  [QUANT] Model ({model_gb:.1f} GiB) exceeds safe UMA budget ({safe_budget:.1f} GiB) -> drop to IQ2_XXS / Q2_0 / Q1_0 (5.22x default; 5.75x at B=4) or UD-IQ1_M.")
     elif fit == "TIGHT_CGROUP":
         print("  [KV]    Tight UMA fit -> use -ctk q4_0 -ctv q4_0 (or q8_0) + --load-mode dio + cgroup MemoryMax via `sandrune serve`.")
+    elif is_1bit:
+        print("  [KV]    Clean UMA fit -> use -ctk q8_0 -ctv q8_0 -fa on (Q1_0 popcount decode runs on stock Mesa; no --coopmat needed).")
     else:
-        print("  [KV]    Clean UMA fit -> use -ctk q8_0 -ctv q8_0 -fa on; enable `--coopmat` for +48%..+80% AGX 0x6f prefill.")
+        print("  [KV]    Clean UMA fit -> use -ctk q8_0 -ctv q8_0 -fa on; enable `--coopmat` for 1.32x..2.65x AGX 0x6f prefill (2.09x..2.65x dense).")
     if n_exp > 1 and k_used > 0:
         hi_k = min(n_exp, k_used + max(2, k_used // 3))
         print(f"  [WIDTH] Sparse MoE detected ({n_exp} experts, default k={k_used}) -> test `--moe-k {hi_k}` for higher coding/reasoning accuracy (zero retraining, zero extra RAM).")
@@ -690,11 +739,13 @@ def cmd_waybar(args):
     svc = active_units[0] if active_units else "idle"
     cls = "warn" if mem["available"] < 2.0 else ("active" if active_units else "idle")
     text = f"◆ {tag} {svc} {mem['available']:.1f}G{hp_s}"
+    sys_s = f"{smc['system_w']:.1f}W" if smc["system_w"] is not None else "n/a"
+    hp_tt = f"{smc['heatpipe_w']:.1f}W" if smc["heatpipe_w"] is not None else "n/a"
     tooltip = (
         f"Sandrune Apple Silicon ({tag})\n"
         f"Services : {', '.join(active_units) if active_units else 'none'}\n"
         f"UMA Free : {mem['available']:.2f} / {mem['total']:.2f} GiB\n"
-        f"Power    : sys={smc['system_w'] or 0:.1f}W | hp={smc['heatpipe_w'] or 0:.1f}W | fans={smc['fan_rpms']}"
+        f"Power    : sys={sys_s} | hp={hp_tt} | fans={smc['fan_rpms']}"
     )
     print(json.dumps({"text": text, "tooltip": tooltip, "class": cls}))
 
@@ -719,6 +770,11 @@ def cmd_bench(args):
     peak_bw = detect_peak_bw(vk["device"])
     total_b, n_shards, exp_shards = total_model_size_bytes(model_path)
     model_gb = total_b / (1024.0 ** 3)
+    meta = read_gguf_metadata(model_path)
+    arch = meta.get("general.architecture", "unknown")
+    n_exp = int(meta.get(f"{arch}.expert_count") or 0)
+    k_used = int(meta.get(f"{arch}.expert_used_count") or 0)
+    active_frac = (min(1.0, (k_used / n_exp) + 0.08) if (n_exp > 1 and k_used > 0) else 1.0)
     extra = list(args.extra or [])
     if extra and extra[0] == "--":
         extra = extra[1:]
@@ -748,11 +804,12 @@ def cmd_bench(args):
         tg_tps = _parse_tg_tps(p.stdout)
         bw_note = ""
         if tg_tps is not None and model_gb > 0:
-            est_gbs = tg_tps * (total_b / 1e9)
+            est_gbs = tg_tps * (total_b * active_frac / 1e9)
+            bw_tag = "est_active_bw~" if active_frac < 1.0 else "tg_bw~"
             if peak_bw:
-                bw_note = f" | tg_bw~{est_gbs:.1f} GB/s ({est_gbs / peak_bw * 100.0:.0f}% roofline)"
+                bw_note = f" | {bw_tag}{est_gbs:.1f} GB/s ({est_gbs / peak_bw * 100.0:.0f}% roofline)"
             else:
-                bw_note = f" | tg_bw~{est_gbs:.1f} GB/s"
+                bw_note = f" | {bw_tag}{est_gbs:.1f} GB/s"
         shard_s = f" ({n_shards}/{exp_shards} shards)" if exp_shards > 1 else ""
         print(f"\n--- {label} (wall={dt:.2f}s | peak_sys={sys_s} peak_hp={hp_s} | file={model_gb:.2f} GiB{shard_s}{bw_note}) ---")
         if p.returncode != 0:
@@ -765,8 +822,9 @@ def cmd_bench(args):
             sys.exit(p.returncode if p.returncode > 0 else 1)
         print(p.stdout.strip())
 
+    cm_active = args.coopmat or (resolve_coopmat_icd(False, allow_env=True) is not None)
     run_once(
-        "SANDRUNE ON (full Honeykrisp + push_desc + cache" + (" + AGX 0x6f coopmat)" if args.coopmat else ")"),
+        "SANDRUNE ON (full Honeykrisp + push_desc + cache" + (" + AGX 0x6f coopmat)" if cm_active else ")"),
         {},
         use_coopmat=args.coopmat,
         allow_env_cm=True,
@@ -774,6 +832,7 @@ def cmd_bench(args):
     if args.compare_stock:
         run_once("SANDRUNE KERNELS OFF (same binary: AGX tuning, Q1_0 popcnt/SB8, MMID, push_desc, UMA fadvise, coopmat disabled)", {
             "GGML_VK_DISABLE_AGX_TUNING": "1",
+            "GGML_VK_AGX_SMALL_M_LARGE": "0",
             "GGML_VK_DISABLE_Q1_0_POPCNT": "1",
             "GGML_VK_DISABLE_Q1_0_SB8": "1",
             "GGML_VK_DISABLE_MMID_BATCH": "1",
@@ -897,6 +956,8 @@ def cmd_serve(args):
     if icd is not None:
         env_lines.append(systemd_env_line("VK_DRIVER_FILES", str(icd)))
         env_lines.append(systemd_env_line("HK_ENABLE_COOPMAT", "1"))
+    if args.loop_passes is not None and loop_path is None:
+        raise SystemExit("ERROR: --loop-passes requires --loop <adapter.kloop>")
     if loop_path is not None:
         env_lines.append(systemd_env_line("LFM2_LOOP_ADAPTER", str(loop_path)))
         if args.loop_passes is not None:
@@ -952,13 +1013,23 @@ WantedBy=default.target
 
 
 def cmd_preload(args):
-    bdir = find_sandrune_bin("llama-bench")
     cmd = list(args.cmd)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd or not cmd[0]:
         raise SystemExit("Usage: sandrune preload [--coopmat] -- <command> [args...]")
+    bdir = None
+    candidates = ([os.environ["SANDRUNE_BIN_DIR"]] if os.environ.get("SANDRUNE_BIN_DIR", "").strip() else []) + SANDRUNE_BIN_FALLBACKS
+    for d in candidates:
+        dp = Path(d).expanduser()
+        if any((dp / lib).is_file() or (dp.parent / "lib" / lib).is_file() for lib in ("libsandrune.so", "libggml-vulkan.so")):
+            bdir = dp.resolve()
+            break
+    if bdir is None:
+        bdir = find_sandrune_bin("llama-bench")
     env = sandrune_env(bdir, coopmat=args.coopmat, add_preload=True)
+    if not env.get("LD_PRELOAD"):
+        print(f"WARNING: no libsandrune.so or libggml-vulkan.so found in {bdir}; running without LD_PRELOAD", file=sys.stderr)
     try:
         os.execvpe(cmd[0], cmd, env)
     except OSError as exc:

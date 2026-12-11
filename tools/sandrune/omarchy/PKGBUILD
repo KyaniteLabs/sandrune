@@ -1,6 +1,6 @@
 # Maintainer: KyaniteLabs <maintainers@kyanitelabs.org>
 pkgname=sandrune-git
-pkgver=0.4.0.r0.g0000000
+pkgver=0.5.0.r0.g0000000
 pkgrel=1
 pkgdesc='Apple Silicon Linux local AI stack (Honeykrisp Vulkan, AGX 0x6f, CLI, TUI & Omarchy integration)'
 arch=('aarch64')
@@ -40,7 +40,7 @@ pkgver() {
   if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
     git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
   else
-    printf '0.4.0.r%s.g%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    printf '0.5.0.r%s.g%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
   fi
 }
 

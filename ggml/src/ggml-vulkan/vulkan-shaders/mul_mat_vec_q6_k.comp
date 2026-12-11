@@ -33,9 +33,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ql_off
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
 
-        const uint32_t ql0_u32  = uint32_t(data_a_packed16[ib].ql[ql_offset / 2]) | (uint32_t(data_a_packed16[ib].ql[ql_offset / 2 + 1]) << 16);
-        const uint32_t ql32_u32 = uint32_t(data_a_packed16[ib].ql[ql_offset / 2 + 16]) | (uint32_t(data_a_packed16[ib].ql[ql_offset / 2 + 17]) << 16);
-        const uint32_t qh_u32   = uint32_t(data_a_packed16[ib].qh[qh_offset / 2]) | (uint32_t(data_a_packed16[ib].qh[qh_offset / 2 + 1]) << 16);
+        const uint ql_h = ql_offset >> 1u;
+        const uint qh_h = qh_offset >> 1u;
+        const uint32_t ql0_u32  = pack32(u16vec2(data_a_packed16[ib].ql[ql_h],      data_a_packed16[ib].ql[ql_h + 1u]));
+        const uint32_t ql32_u32 = pack32(u16vec2(data_a_packed16[ib].ql[ql_h + 16u], data_a_packed16[ib].ql[ql_h + 17u]));
+        const uint32_t qh_u32   = pack32(u16vec2(data_a_packed16[ib].qh[qh_h],      data_a_packed16[ib].qh[qh_h + 1u]));
 
         const uint32_t q0_u32 = (ql0_u32  & 0x0F0F0F0Fu) | ((qh_u32 & 0x03030303u) << 4u);
         const uint32_t q1_u32 = (ql32_u32 & 0x0F0F0F0Fu) | ((qh_u32 & 0x0C0C0C0Cu) << 2u);
@@ -51,11 +53,15 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ql_off
         const f16vec2 q3_e = unpackFloat2x16((q3_u32 & 0x003F003Fu) | 0x64006400u) + c1056;
         const f16vec2 q3_o = unpackFloat2x16(((q3_u32 >> 8u) & 0x003F003Fu) | 0x64006400u) + c1056;
 
-        const FLOAT_TYPE sc0 = FLOAT_TYPE(data_a[ib].scales[s_offset]);
-        const FLOAT_TYPE sc2 = FLOAT_TYPE(data_a[ib].scales[s_offset + 2]);
-        const FLOAT_TYPE sc4 = FLOAT_TYPE(data_a[ib].scales[s_offset + 4]);
-        const FLOAT_TYPE sc6 = FLOAT_TYPE(data_a[ib].scales[s_offset + 6]);
-        const FLOAT_TYPE d   = FLOAT_TYPE(data_a[ib].d);
+        const uint s_h = (s_offset >> 1u);
+        const uint s_odd = (s_offset & 1u);
+        const i8vec4 sc02 = unpack8(pack32(i16vec2(data_a_packed16[ib].scales[s_h],      data_a_packed16[ib].scales[s_h + 1u])));
+        const i8vec4 sc46 = unpack8(pack32(i16vec2(data_a_packed16[ib].scales[s_h + 2u], data_a_packed16[ib].scales[s_h + 3u])));
+        const FLOAT_TYPE sc0 = FLOAT_TYPE(s_odd == 0u ? sc02.x : sc02.y);
+        const FLOAT_TYPE sc2 = FLOAT_TYPE(s_odd == 0u ? sc02.z : sc02.w);
+        const FLOAT_TYPE sc4 = FLOAT_TYPE(s_odd == 0u ? sc46.x : sc46.y);
+        const FLOAT_TYPE sc6 = FLOAT_TYPE(s_odd == 0u ? sc46.z : sc46.w);
+        const FLOAT_TYPE d   = FLOAT_TYPE(data_a_packed16[ib].d);
 
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             const f16vec2 p0 = fma(q0_e, by0_e[j],  q0_o * by0_o[j]);
@@ -80,8 +86,8 @@ void compute_outputs(const uint first_row, const uint num_rows) {
     const uint num_blocks_per_row = p.ncols / QUANT_K;
 
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint it_size = 2u; // 32 threads per subgroup = 2 blocks in parallel
-    const uint tid = gl_LocalInvocationID.x & 31u;
+    const uint it_size = gl_SubgroupSize >> 4u; // 32 threads per subgroup = 2 blocks in parallel
+    const uint tid = gl_SubgroupInvocationID;
 #else
     const uint it_size = gl_WorkGroupSize.x/16;
     const uint tid = gl_LocalInvocationID.x;
@@ -114,8 +120,8 @@ void compute_outputs(const uint first_row, const uint num_rows) {
 
 void main() {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u;
-    const uint sg_id = gl_LocalInvocationID.x >> 5u;
+    const uint sg_per_wg = gl_NumSubgroups;
+    const uint sg_id = gl_SubgroupID;
     const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg + sg_id);
 #else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);

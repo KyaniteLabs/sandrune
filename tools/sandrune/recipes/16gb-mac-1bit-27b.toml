@@ -4,7 +4,7 @@
 #   1. Q1_0 1-bit weights (~4.7–5.8 GiB) with Sandrune AGX Zero-pcw popcount kernel (5.22x (B=8 default; 5.75x at B=4) lift)
 #   2. O_DIRECT (--load-mode dio) + Zero-Bounce UMA loader eliminates double-buffered page cache
 #   3. q8_0 KV cache + Flash Attention preserves long-range fidelity
-#   4. AGX 0x6f coopmat accelerates prompt evaluation
+#   4. Runs on stock Mesa 26.3.1 (Q1_0 popcount shaders do not need --coopmat)
 #
 # Benchmark 1-bit popcount speedup vs stock:
 #   sandrune bench ~/models/model-27b-Q1_0.gguf --compare-stock
@@ -12,7 +12,7 @@
 # Run dry-run unit generation:
 #   sandrune serve ~/models/model-27b-Q1_0.gguf \
 #     --alias dense-27b-1bit --host 127.0.0.1 --port 8080 \
-#     --ctx 16384 --kv-type q8_0 --coopmat --profile auto --dry-run
+#     --ctx 16384 --kv-type q8_0 --profile auto --dry-run
 
 schema_version = 1
 
@@ -62,7 +62,7 @@ table_path = "~/models/world-facts.keng"
 env_path = "KYANITE_ENGRAM_PATH"
 
 [vulkan]
-coopmat_0x6f = true
+coopmat_0x6f = false        # Q1_0 popcount runs on stock Mesa 26.3.1 (0x6f adds no decode/prefill gain on 1-bit Q1_0)
 push_descriptors = true
 uma_fadvise = true
 pipeline_cache_dir = "$XDG_CACHE_HOME/sandrune"

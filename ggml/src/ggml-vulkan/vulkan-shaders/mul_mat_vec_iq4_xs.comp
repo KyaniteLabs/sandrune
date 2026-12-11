@@ -82,8 +82,8 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint blocks_per_wg = 2u;
-    const uint tid = gl_LocalInvocationID.x & 31u;
+    const uint blocks_per_wg = gl_SubgroupSize >> 4u;
+    const uint tid = gl_SubgroupInvocationID;
 #else
     const uint blocks_per_wg = gl_WorkGroupSize.x / 16u;
     const uint tid = gl_LocalInvocationID.x;
@@ -111,8 +111,8 @@ void main() {
     }
     barrier();
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u;
-    const uint sg_id = gl_LocalInvocationID.x >> 5u;
+    const uint sg_per_wg = gl_NumSubgroups;
+    const uint sg_id = gl_SubgroupID;
     const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg + sg_id);
 #else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);

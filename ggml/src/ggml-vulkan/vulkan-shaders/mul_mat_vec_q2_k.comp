@@ -10,8 +10,10 @@ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint y_idx = i * QUANT_K + y_offset;
+    const f16vec2 c1024 = f16vec2(-1024.0);
+    // 0x5400 has exp=21 (64.0, ULP=1/16): fp16(0x5400 | u) - 64.0 == u / 16.0 (exact power of 2; safe up to |b| ~ 2,911).
+    const f16vec2 c64   = f16vec2(-64.0);
 
-    // Preload B once across all num_rows as packed f16vec2
     f16vec2 b0[NUM_COLS], b16[NUM_COLS], b32[NUM_COLS], b48[NUM_COLS];
     f16vec2 b64[NUM_COLS], b80[NUM_COLS], b96[NUM_COLS], b112[NUM_COLS];
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -26,53 +28,47 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         b112[j] = f16vec2(data_b_v2[base_b + 56u]);
     }
 
-    // Hoist all DRAM loads across num_rows (zero shmem, zero barrier!)
-    uint s0s[NUM_ROWS], s1s[NUM_ROWS], qss[NUM_ROWS];
-    FLOAT_TYPEV2 dms[NUM_ROWS];
     uint ib = a_offset + first_row * num_blocks_per_row + i;
     const uint q_idx = q_offset >> 1u;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        s0s[n] = data_a_packed32[ib].scales[2u * v_im];
-        s1s[n] = data_a_packed32[ib].scales[2u * v_im + 1u];
-        qss[n] = uint32_t(data_a_packed16[ib].qs[q_idx]) | (uint32_t(data_a_packed16[ib].qs[q_idx + 8u]) << 16u);
-        dms[n] = FLOAT_TYPEV2(data_a[ib].dm);
+        const uint s0 = data_a_packed32[ib].scales[2u * v_im];
+        const uint s1 = data_a_packed32[ib].scales[2u * v_im + 1u];
+        const uint qs_u32 = pack32(u16vec2(data_a_packed16[ib].qs[q_idx], data_a_packed16[ib].qs[q_idx + 8u]));
+        const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(data_a_packed32[ib].dm) * FLOAT_TYPE(16.0);
         ib += num_blocks_per_row;
-    }
 
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const uint s0 = s0s[n];
-        const uint s1 = s1s[n];
-        const f16vec4 sc0 = f16vec4(unpack8(s0 & 0x0F0F0F0Fu));
-        const f16vec4 sc1 = f16vec4(unpack8(s1 & 0x0F0F0F0Fu));
-        const f16vec4 m0  = f16vec4(unpack8((s0 >> 4u) & 0x0F0F0F0Fu));
-        const f16vec4 m1  = f16vec4(unpack8((s1 >> 4u) & 0x0F0F0F0Fu));
+        const f16vec2 sc0_e = unpackFloat2x16(( s0        & 0x000F000Fu) | 0x54005400u) + c64;
+        const f16vec2 sc0_o = unpackFloat2x16(((s0 >> 8u) & 0x000F000Fu) | 0x54005400u) + c64;
+        const f16vec2 sc1_e = unpackFloat2x16(( s1        & 0x000F000Fu) | 0x54005400u) + c64;
+        const f16vec2 sc1_o = unpackFloat2x16(((s1 >> 8u) & 0x000F000Fu) | 0x54005400u) + c64;
 
-        const uint qs_u32 = qss[n];
-        const f16vec4 q0 = f16vec4(unpack8(qs_u32 & 0x03030303u));
-        const f16vec4 q2 = f16vec4(unpack8((qs_u32 >> 2u) & 0x03030303u));
-        const f16vec4 q4 = f16vec4(unpack8((qs_u32 >> 4u) & 0x03030303u));
-        const f16vec4 q6 = f16vec4(unpack8((qs_u32 >> 6u) & 0x03030303u));
+        const f16vec2 m0_e  = unpackFloat2x16(((s0 >> 4u) & 0x000F000Fu) | 0x54005400u) + c64;
+        const f16vec2 m0_o  = unpackFloat2x16(((s0 >> 12u)& 0x000F000Fu) | 0x54005400u) + c64;
+        const f16vec2 m1_e  = unpackFloat2x16(((s1 >> 4u) & 0x000F000Fu) | 0x54005400u) + c64;
+        const f16vec2 m1_o  = unpackFloat2x16(((s1 >> 12u)& 0x000F000Fu) | 0x54005400u) + c64;
 
-        const FLOAT_TYPEV2 dm = dms[n];
+        const f16vec2 q0_e = unpackFloat2x16(( qs_u32        & 0x00030003u) | 0x64006400u) + c1024;
+        const f16vec2 q0_o = unpackFloat2x16(((qs_u32 >> 8u) & 0x00030003u) | 0x64006400u) + c1024;
+        const f16vec2 q2_e = unpackFloat2x16(((qs_u32 >> 2u) & 0x00030003u) | 0x64006400u) + c1024;
+        const f16vec2 q2_o = unpackFloat2x16(((qs_u32 >> 10u)& 0x00030003u) | 0x64006400u) + c1024;
+        const f16vec2 q4_e = unpackFloat2x16(((qs_u32 >> 4u) & 0x00030003u) | 0x64006400u) + c1024;
+        const f16vec2 q4_o = unpackFloat2x16(((qs_u32 >> 12u)& 0x00030003u) | 0x64006400u) + c1024;
+        const f16vec2 q6_e = unpackFloat2x16(((qs_u32 >> 6u) & 0x00030003u) | 0x64006400u) + c1024;
+        const f16vec2 q6_o = unpackFloat2x16(((qs_u32 >> 14u)& 0x00030003u) | 0x64006400u) + c1024;
+
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            const f16vec2 sum1 =
-                fma(b0[j],   sc0.x * q0.xy,
-                fma(b16[j],  sc0.y * q0.zw,
-                fma(b32[j],  sc0.z * q2.xy,
-                fma(b48[j],  sc0.w * q2.zw,
-                fma(b64[j],  sc1.x * q4.xy,
-                fma(b80[j],  sc1.y * q4.zw,
-                fma(b96[j],  sc1.z * q6.xy,
-                    b112[j] * (sc1.w * q6.zw))))))));
-            const f16vec2 sum2 =
-                fma(b0[j],   f16vec2(m0.x),
-                fma(b16[j],  f16vec2(m0.y),
-                fma(b32[j],  f16vec2(m0.z),
-                fma(b48[j],  f16vec2(m0.w),
-                fma(b64[j],  f16vec2(m1.x),
-                fma(b80[j],  f16vec2(m1.y),
-                fma(b96[j],  f16vec2(m1.z),
-                    b112[j] * f16vec2(m1.w))))))));
+            const f16vec2 p0 = fma(f16vec2(b0[j].x,   b16[j].x),  q0_e, f16vec2(b0[j].y,   b16[j].y)  * q0_o) * f16vec2(sc0_e.x, sc0_o.x);
+            const f16vec2 p2 = fma(f16vec2(b32[j].x,  b48[j].x),  q2_e, f16vec2(b32[j].y,  b48[j].y)  * q2_o) * f16vec2(sc0_e.y, sc0_o.y);
+            const f16vec2 p4 = fma(f16vec2(b64[j].x,  b80[j].x),  q4_e, f16vec2(b64[j].y,  b80[j].y)  * q4_o) * f16vec2(sc1_e.x, sc1_o.x);
+            const f16vec2 p6 = fma(f16vec2(b96[j].x,  b112[j].x), q6_e, f16vec2(b96[j].y,  b112[j].y) * q6_o) * f16vec2(sc1_e.y, sc1_o.y);
+            const f16vec2 sum1 = (p0 + p2) + (p4 + p6);
+
+            const f16vec2 r0 = (f16vec2(b0[j].x,  b16[j].x)  + f16vec2(b0[j].y,  b16[j].y))  * f16vec2(m0_e.x, m0_o.x);
+            const f16vec2 r2 = (f16vec2(b32[j].x, b48[j].x)  + f16vec2(b32[j].y, b48[j].y))  * f16vec2(m0_e.y, m0_o.y);
+            const f16vec2 r4 = (f16vec2(b64[j].x, b80[j].x)  + f16vec2(b64[j].y, b80[j].y))  * f16vec2(m1_e.x, m1_o.x);
+            const f16vec2 r6 = (f16vec2(b96[j].x, b112[j].x) + f16vec2(b96[j].y, b112[j].y)) * f16vec2(m1_e.y, m1_o.y);
+            const f16vec2 sum2 = (r0 + r2) + (r4 + r6);
+
             temp[j][n] = fma(dm.x, FLOAT_TYPE(sum1.x) + FLOAT_TYPE(sum1.y),
                          fma(-dm.y, FLOAT_TYPE(sum2.x) + FLOAT_TYPE(sum2.y), temp[j][n]));
         }
@@ -85,8 +81,8 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     const uint num_blocks_per_row = p.ncols / QUANT_K;
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint it_size = 2u;
-    const uint tid = gl_LocalInvocationID.x & 31u;
+    const uint it_size = gl_SubgroupSize >> 4u;
+    const uint tid = gl_SubgroupInvocationID;
 #else
     const uint it_size = gl_WorkGroupSize.x / 16u;
     const uint tid = gl_LocalInvocationID.x;
@@ -115,8 +111,8 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
 void main() {
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-    const uint sg_per_wg = gl_WorkGroupSize.x >> 5u;
-    const uint sg_id = gl_LocalInvocationID.x >> 5u;
+    const uint sg_per_wg = gl_NumSubgroups;
+    const uint sg_id = gl_SubgroupID;
     const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * sg_per_wg + sg_id);
 #else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
