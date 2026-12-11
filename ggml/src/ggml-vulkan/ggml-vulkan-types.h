@@ -288,10 +288,11 @@ struct vk_matmul_pipeline_key {
     bool mul_mat_id;
     bool f16acc;
     bool stream_k = false;
+    bool q1_0_sb8 = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, q1_0_sb8)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.q1_0_sb8);
     }
 };
 
@@ -595,6 +596,10 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_qsa_edges {
     { 6, 0, 5 }, // top_k->src[0]   == add
 };
 
+static constexpr std::initializer_list<ggml_op> rms_norm_sandwich_pattern    { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
+static constexpr std::initializer_list<ggml_op> add_rms_norm_mul_pattern     { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
@@ -689,6 +694,8 @@ enum rms_norm_mode {
     RMS_NORM_MUL,
     RMS_NORM_MUL_ADD,
     RMS_NORM_MUL_ADD_MUL,
+    RMS_NORM_PRE_ADD_MUL,
+    RMS_NORM_SANDWICH,
     RMS_NORM_MUL_ROPE,
     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
     RMS_NORM_VIEW_SET_ROWS,
@@ -872,7 +879,8 @@ struct vk_device_struct {
     vk::DescriptorSetLayout dsl;
     vk::PipelineCache pipeline_cache;
     std::string pipeline_cache_path;
-    std::atomic<bool> pipeline_cache_dirty{false};
+    std::atomic<uint64_t> pipeline_cache_gen{0};
+    uint64_t pipeline_cache_saved_gen = 0;
     std::mutex pipeline_cache_mutex;
     bool push_descriptor = false;
     PFN_vkCmdPushDescriptorSetKHR pfn_vkCmdPushDescriptorSetKHR = nullptr;
@@ -894,6 +902,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_mul_mm_q1_0_pc_32[2];
     vk_pipeline pipeline_get_rows_q1_0_sb8;
     vk_pipeline pipeline_get_rows_q1_0_sb8_f32;
+    vk_pipeline pipeline_dequant_q1_0_sb8;
+    vk_pipeline pipeline_cpy_q1_0_sb8_f32;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
@@ -968,6 +978,8 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
     // [src/dst 0=fp32,1=bf16][residual 0=fp32,1=bf16][post mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
+    std::array<vk_pipeline, 3> pipeline_rms_norm_pre_add_f32;
+    std::array<vk_pipeline, 3> pipeline_rms_norm_sandwich_f32;
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
@@ -1075,6 +1087,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_f32;
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+    vk_pipeline pipeline_ssm_conv_gate_f32;
+    vk_pipeline pipeline_ssm_conv_n1_f32;
+    vk_pipeline pipeline_ssm_conv_n1_silu_f32;
+    vk_pipeline pipeline_ssm_conv_n1_bias_silu_f32;
+    vk_pipeline pipeline_ssm_conv_n1_gate_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1433,6 +1450,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_scale_silu {};
+    bool fused_ssm_conv_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
@@ -1450,6 +1468,9 @@ struct ggml_backend_vk_buffer_context {
     vk_device_ref device;
     vk_buffer dev_buffer;
     std::string name;
+    std::atomic<bool> has_q1_0_sb8{false};
+    std::mutex q1_0_sb8_mutex;
+    std::map<size_t, size_t> q1_0_sb8_ranges; // [offset, end_offset) for tensors stored in Q1_0 SB8 SoA layout
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),

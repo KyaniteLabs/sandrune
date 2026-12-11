@@ -894,6 +894,8 @@ void process_shaders() {
         string_to_spv("rms_norm_f32" + suffix, "rms_norm.comp", rms_dict);
         string_to_spv("rms_norm_bf16" + suffix, "rms_norm.comp", rms_bf16_dict);
         string_to_spv("rms_norm_mul_add_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_ADD_FUSION", "1"}}));
+        string_to_spv("rms_norm_pre_add_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_PRE_ADD_FUSION", "1"}}));
+        string_to_spv("rms_norm_sandwich_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_SANDWICH_FUSION", "1"}}));
         string_to_spv("rms_norm_mul_add_bf16_f32" + suffix, "rms_norm.comp", merge_maps(rms_bf16_dict, {{"RMS_NORM_ADD_FUSION", "1"}}));
         string_to_spv("rms_norm_mul_add_bf16_bf16" + suffix, "rms_norm.comp", merge_maps({{"C_TYPE", "uint16_t"}, {"DATA_C_BF16", "1"}, {"RMS_NORM_ADD_FUSION", "1"}}, rms_bf16_dict));
         string_to_spv("rms_norm_set_rows_f32_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_SET_ROWS_FUSION", "1"}}));
@@ -1006,6 +1008,8 @@ void process_shaders() {
     string_to_spv("mul_mm_q1_0_pc", "mul_mm_q1_0_pc.comp", {{"DATA_A_Q1_0", "1"}});
     string_to_spv("get_rows_q1_0_sb8",     "get_rows_quant.comp", {{"DATA_A_Q1_0", "1"}, {"Q1_0_SB8", "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}});
     string_to_spv("get_rows_q1_0_sb8_f32", "get_rows_quant.comp", {{"DATA_A_Q1_0", "1"}, {"Q1_0_SB8", "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}});
+    string_to_spv("dequant_q1_0_sb8",      "dequant_q1_0.comp",   {{"DATA_A_Q1_0", "1"}, {"Q1_0_SB8", "1"}, {"D_TYPE", "float16_t"}});
+    string_to_spv("cpy_q1_0_sb8_f32",      "copy_from_quant.comp", {{"DATA_A_Q1_0", "1"}, {"Q1_0_SB8", "1"}, {"D_TYPE", "float"}});
     string_to_spv("mul_mat_vec_q1_0_pc_f32_f32_subgroup_no_shmem", "mul_mat_vec_q1_0_pc.comp",
         merge_maps(base_dict, {{"DATA_A_Q1_0", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
     string_to_spv("mul_mat_vec_q1_0_lut4_f32_f32_subgroup_no_shmem", "mul_mat_vec_q1_0_lut4.comp",

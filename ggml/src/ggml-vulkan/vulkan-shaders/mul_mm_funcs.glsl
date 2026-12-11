@@ -495,13 +495,32 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint ib = idx / 16;
         const uint iqs = idx & 0xfu;
 
-        const float d = float(a_q1_0.data[ib].d);
+        const FLOAT_TYPE d  = FLOAT_TYPE(a_q1_0.data[ib].d);
+        const FLOAT_TYPE nd = -d;
         const uint bits = uint(a_q1_0.data[ib].qs[iqs]);
 
-        store_a(col, k_pair, FLOAT_TYPEV2((bits & 0x01u) != 0u ? d : -d, (bits & 0x02u) != 0u ? d : -d));
-        store_a(col, k_pair + 1, FLOAT_TYPEV2((bits & 0x04u) != 0u ? d : -d, (bits & 0x08u) != 0u ? d : -d));
-        store_a(col, k_pair + 2, FLOAT_TYPEV2((bits & 0x10u) != 0u ? d : -d, (bits & 0x20u) != 0u ? d : -d));
-        store_a(col, k_pair + 3, FLOAT_TYPEV2((bits & 0x40u) != 0u ? d : -d, (bits & 0x80u) != 0u ? d : -d));
+        store_a(col, k_pair,     FLOAT_TYPEV2((bits & 0x01u) != 0u ? d : nd, (bits & 0x02u) != 0u ? d : nd));
+        store_a(col, k_pair + 1, FLOAT_TYPEV2((bits & 0x04u) != 0u ? d : nd, (bits & 0x08u) != 0u ? d : nd));
+        store_a(col, k_pair + 2, FLOAT_TYPEV2((bits & 0x10u) != 0u ? d : nd, (bits & 0x20u) != 0u ? d : nd));
+        store_a(col, k_pair + 3, FLOAT_TYPEV2((bits & 0x40u) != 0u ? d : nd, (bits & 0x80u) != 0u ? d : nd));
+    } else if (MmTypeA == GGML_TYPE_Q1_0_SB8) {
+        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+        const uint k_pair = row * mm_load_vec_a() / 2;
+
+        const uint ib  = idx >> 4u;
+        const uint iqs = idx & 0xfu;
+        const uint sb  = ib >> 3u;
+        const uint blk = ib & 7u;
+
+        const FLOAT_TYPE d  = FLOAT_TYPE(a_q1_0_sb8.data[sb].d[blk]);
+        const FLOAT_TYPE nd = -d;
+        const uint w    = a_q1_0_sb8.data[sb].qs[(blk << 2u) | (iqs >> 2u)];
+        const uint bits = (w >> ((iqs & 3u) << 3u)) & 0xFFu;
+
+        store_a(col, k_pair,     FLOAT_TYPEV2((bits & 0x01u) != 0u ? d : nd, (bits & 0x02u) != 0u ? d : nd));
+        store_a(col, k_pair + 1, FLOAT_TYPEV2((bits & 0x04u) != 0u ? d : nd, (bits & 0x08u) != 0u ? d : nd));
+        store_a(col, k_pair + 2, FLOAT_TYPEV2((bits & 0x10u) != 0u ? d : nd, (bits & 0x20u) != 0u ? d : nd));
+        store_a(col, k_pair + 3, FLOAT_TYPEV2((bits & 0x40u) != 0u ? d : nd, (bits & 0x80u) != 0u ? d : nd));
     } else if (MmTypeA == GGML_TYPE_Q2_0) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
         const uint k_pair = row * mm_load_vec_a() / 2;

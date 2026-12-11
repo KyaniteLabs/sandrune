@@ -2,7 +2,7 @@
 
 > Apple Silicon Linux local AI inference engine (`KyaniteLabs/sandrune`) built on `llama.cpp` + Mesa Honeykrisp Vulkan 1.4 with live Apple AGX `0x6f` hardware matrix cores (`VK_KHR_cooperative_matrix`), 1-bit `Q1_0` Zero-`pcw` Bit-Plane Popcount, MoE `MUL_MAT_ID` batching, and Zero-Bounce UMA loading.
 
-Sandrune `v0.5.0` supports 185 model architectures across all 30 GGUF data types on Asahi and Omarchy Linux ARM64, verified by full all-op `test-backend-ops` sweeps under both stock Mesa 26.3.1 and live `HK_ENABLE_COOPMAT=1` plus a 12-check verification & property-testing suite (8 Z3 SMT equation models, explicit-state BFS model checking, 2 SymPy checks, and 1,700 Hypothesis CLI fuzz cases).
+Sandrune `v0.6.0` supports 185 model architectures across all 30 GGUF data types on Asahi and Omarchy Linux ARM64 plus NVIDIA, AMD RADV, and Intel ANV Vulkan, verified by full all-op `test-backend-ops` sweeps under both stock Mesa 26.3.1 and live `HK_ENABLE_COOPMAT=1` plus a 14-check verification & property-testing suite (10 Z3 SMT equation models, explicit-state BFS model checking, 2 SymPy checks, and 2,500 Hypothesis CLI fuzz cases).
 
 ## Core Documentation
 
@@ -40,7 +40,7 @@ Sandrune `v0.5.0` supports 185 model architectures across all 30 GGUF data types
 
 ## Formal Verification & Benchmarks
 
-- [tools/sandrune/verify_formal.py](tools/sandrune/verify_formal.py): 4-method verification suite — 8 Z3 SMT equation models (`0x6f` bijection, `0x6f` 64-bit encoder, `Q1_0` popcount exactness, `agx_ra` non-overlap, cgroup bounds, `v0.5` zero-`i2f` FP16 bit-cast identities, `COOPMAT_STAGE_ALIAS_BUF_A` OOB-impossibility & 32 KiB shmem budgets, `COOPMAT_B_ROW_MAJOR` bounds), explicit-state BFS model check on `VkPipelineCache` (`55` states / `90` interleavings), 2 SymPy checks (`SB8` `144 B`, `block_q4_K`/`q5_K_packed128` 16B alignment & 8-lane bijection, Higham FP32 bound `1.53e-5`), and `1,700` Hypothesis CLI fuzz cases.
+- [tools/sandrune/verify_formal.py](tools/sandrune/verify_formal.py): 4-method verification suite — 10 Z3 SMT equation models (`0x6f` bijection, `0x6f` 64-bit encoder, `Q1_0` popcount exactness, `agx_ra` non-overlap, cgroup bounds, zero-`i2f` FP16 bit-cast identities, `COOPMAT_STAGE_ALIAS_BUF_A` OOB-impossibility & 32 KiB shmem budgets, `COOPMAT_B_ROW_MAJOR` bounds, `Q1_0_SB8` bit-unpacking & `B4`/`B6`/`B8` zero-bias, `IQ4_XS` `1/128` FP16 exactness & DP4A `Q4_K`/`Q5_K` `uvec4` `packed128` bijection), explicit-state BFS model check on `VkPipelineCache` (`55` states / `90` interleavings), 2 SymPy checks (`SB8` `144 B`, `block_q4_K`/`q5_K_packed128` 16B alignment & 8-lane bijection, Higham FP32 bound `1.53e-5`), and `2,500` Hypothesis CLI fuzz cases.
 - [tools/llama-bench/llama-bench.cpp](tools/llama-bench/llama-bench.cpp): End-to-end prefill (`pp`) and token generation (`tg`) benchmark harness.
 - [tests/test-backend-ops.cpp](tests/test-backend-ops.cpp): Operator correctness and kernel microbenchmark suite (full all-op `test-backend-ops` PASS on both stock Mesa and `HK_ENABLE_COOPMAT=1`).
 

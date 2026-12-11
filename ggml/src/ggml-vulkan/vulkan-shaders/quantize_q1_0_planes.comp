@@ -12,15 +12,18 @@ layout (push_constant) uniform parameter
 } p;
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint NUM_PLANES = 8u;
 
-// Signed 8-bit two's-complement bit-planes (zero-pcw!), transposed by 32-bit word:
+// Signed two's-complement bit-planes (zero-pcw!), transposed by 32-bit word:
 //   wplanes[word_j * 2 + 0] = uvec4(plane0, plane1, plane2, plane3) for word_j in 0..3
 //   wplanes[word_j * 2 + 1] = uvec4(plane4, plane5, plane6, plane7) for word_j in 0..3
 //   => mul_mat_vec loads all 8 planes for its word_j in TWO 128-bit uvec4 loads (instead of 8 strided loads!)
+// When NUM_PLANES is 4 or 6, quantizes symmetrically directly to [-7, 7]<<4 or [-31, 31]<<2 so
+// q' == q identically (zero truncation bias in sy_sq4) and skips unused low bit-plane ballots.
 struct q1_0_plane_block {
     uvec4 wplanes[8];
-    float sy2;       // 2.0 * (amax / 127.0)
-    float sy_sq4;    // (amax / 127.0) * float(sq) * 0.25
+    float sy2;       // 2.0 * sy
+    float sy_sq4;    // sy * float(sq) * 0.25
     float pad0;
     float pad1;
 };
@@ -41,13 +44,30 @@ void main() {
         float amax = max(max(abs(y0), abs(y1)), max(abs(y2), abs(y3)));
         amax = subgroupMax(amax);
 
-        const float sy  = amax > 0.0 ? (amax * (1.0 / 127.0)) : 0.0;
-        const float isy = amax > 0.0 ? (127.0 / amax) : 0.0;
-
-        const int q0 = clamp(int(round(y0 * isy)), -127, 127);
-        const int q1 = clamp(int(round(y1 * isy)), -127, 127);
-        const int q2 = clamp(int(round(y2 * isy)), -127, 127);
-        const int q3 = clamp(int(round(y3 * isy)), -127, 127);
+        int q0, q1, q2, q3;
+        float sy;
+        if (NUM_PLANES == 4u) {
+            sy = amax > 0.0 ? (amax * (1.0 / 112.0)) : 0.0;
+            const float isy = amax > 0.0 ? (7.0 / amax) : 0.0;
+            q0 = clamp(int(round(y0 * isy)), -7, 7) << 4;
+            q1 = clamp(int(round(y1 * isy)), -7, 7) << 4;
+            q2 = clamp(int(round(y2 * isy)), -7, 7) << 4;
+            q3 = clamp(int(round(y3 * isy)), -7, 7) << 4;
+        } else if (NUM_PLANES == 6u) {
+            sy = amax > 0.0 ? (amax * (1.0 / 124.0)) : 0.0;
+            const float isy = amax > 0.0 ? (31.0 / amax) : 0.0;
+            q0 = clamp(int(round(y0 * isy)), -31, 31) << 2;
+            q1 = clamp(int(round(y1 * isy)), -31, 31) << 2;
+            q2 = clamp(int(round(y2 * isy)), -31, 31) << 2;
+            q3 = clamp(int(round(y3 * isy)), -31, 31) << 2;
+        } else {
+            sy = amax > 0.0 ? (amax * (1.0 / 127.0)) : 0.0;
+            const float isy = amax > 0.0 ? (127.0 / amax) : 0.0;
+            q0 = clamp(int(round(y0 * isy)), -127, 127);
+            q1 = clamp(int(round(y1 * isy)), -127, 127);
+            q2 = clamp(int(round(y2 * isy)), -127, 127);
+            q3 = clamp(int(round(y3 * isy)), -127, 127);
+        }
 
         const int sq = subgroupAdd(q0 + q1 + q2 + q3);
 
@@ -58,22 +78,46 @@ void main() {
         const uint u3 = uint(q3);
 
         uint p0[8], p1[8], p2[8], p3[8];
-        [[unroll]] for (uint b = 0u; b < 8u; ++b) {
+        [[unroll]] for (uint b = 4u; b < 8u; ++b) {
             const uint mask = 1u << b;
             p0[b] = subgroupBallot((u0 & mask) != 0u).x;
             p1[b] = subgroupBallot((u1 & mask) != 0u).x;
             p2[b] = subgroupBallot((u2 & mask) != 0u).x;
             p3[b] = subgroupBallot((u3 & mask) != 0u).x;
         }
+        if (NUM_PLANES > 4u) {
+            [[unroll]] for (uint b = 2u; b < 4u; ++b) {
+                const uint mask = 1u << b;
+                p0[b] = subgroupBallot((u0 & mask) != 0u).x;
+                p1[b] = subgroupBallot((u1 & mask) != 0u).x;
+                p2[b] = subgroupBallot((u2 & mask) != 0u).x;
+                p3[b] = subgroupBallot((u3 & mask) != 0u).x;
+            }
+        } else {
+            p0[2] = p0[3] = p1[2] = p1[3] = p2[2] = p2[3] = p3[2] = p3[3] = 0u;
+        }
+        if (NUM_PLANES > 6u) {
+            [[unroll]] for (uint b = 0u; b < 2u; ++b) {
+                const uint mask = 1u << b;
+                p0[b] = subgroupBallot((u0 & mask) != 0u).x;
+                p1[b] = subgroupBallot((u1 & mask) != 0u).x;
+                p2[b] = subgroupBallot((u2 & mask) != 0u).x;
+                p3[b] = subgroupBallot((u3 & mask) != 0u).x;
+            }
+        } else {
+            p0[0] = p0[1] = p1[0] = p1[1] = p2[0] = p2[1] = p3[0] = p3[1] = 0u;
+        }
 
         if (lane == 0u) {
-            data_d[ib].wplanes[0] = uvec4(p0[0], p0[1], p0[2], p0[3]);
+            if (NUM_PLANES > 4u) {
+                data_d[ib].wplanes[0] = uvec4(p0[0], p0[1], p0[2], p0[3]);
+                data_d[ib].wplanes[2] = uvec4(p1[0], p1[1], p1[2], p1[3]);
+                data_d[ib].wplanes[4] = uvec4(p2[0], p2[1], p2[2], p2[3]);
+                data_d[ib].wplanes[6] = uvec4(p3[0], p3[1], p3[2], p3[3]);
+            }
             data_d[ib].wplanes[1] = uvec4(p0[4], p0[5], p0[6], p0[7]);
-            data_d[ib].wplanes[2] = uvec4(p1[0], p1[1], p1[2], p1[3]);
             data_d[ib].wplanes[3] = uvec4(p1[4], p1[5], p1[6], p1[7]);
-            data_d[ib].wplanes[4] = uvec4(p2[0], p2[1], p2[2], p2[3]);
             data_d[ib].wplanes[5] = uvec4(p2[4], p2[5], p2[6], p2[7]);
-            data_d[ib].wplanes[6] = uvec4(p3[0], p3[1], p3[2], p3[3]);
             data_d[ib].wplanes[7] = uvec4(p3[4], p3[5], p3[6], p3[7]);
             data_d[ib].sy2    = 2.0 * sy;
             data_d[ib].sy_sq4 = sy * float(sq) * 0.25;

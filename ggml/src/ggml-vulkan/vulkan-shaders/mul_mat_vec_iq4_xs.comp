@@ -8,11 +8,14 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
+// Pre-scale by exact power of 2 (1/16 = 0.0625) with 4-term midpoint FP32 promotion below:
+// safe from FP16 overflow up to |b| ~ 2,063 AND avoids subnormal underflow down to |b| = 2^-19;
+// compensated by * 16.0 in FP32 dscales[n] below.
 const float16_t KVALS_IQ4NL_INIT[16] = float16_t[16](
-    float16_t(-127.0), float16_t(-104.0), float16_t(-83.0), float16_t(-65.0),
-    float16_t(-49.0),  float16_t(-35.0),  float16_t(-22.0), float16_t(-10.0),
-    float16_t(1.0),    float16_t(13.0),   float16_t(25.0),  float16_t(38.0),
-    float16_t(53.0),   float16_t(69.0),   float16_t(89.0),  float16_t(113.0)
+    float16_t(-127.0 * 0.0625), float16_t(-104.0 * 0.0625), float16_t(-83.0 * 0.0625), float16_t(-65.0 * 0.0625),
+    float16_t(-49.0  * 0.0625), float16_t(-35.0  * 0.0625), float16_t(-22.0 * 0.0625), float16_t(-10.0 * 0.0625),
+    float16_t(1.0    * 0.0625), float16_t(13.0   * 0.0625), float16_t(25.0  * 0.0625), float16_t(38.0  * 0.0625),
+    float16_t(53.0   * 0.0625), float16_t(69.0   * 0.0625), float16_t(89.0  * 0.0625), float16_t(113.0 * 0.0625)
 );
 shared f16vec2 sh_kvals2[256]; // 1 KB: sh_kvals2[b] = (KVALS[b & 15], KVALS[b >> 4])
 
@@ -45,16 +48,16 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
         const float d = float(data_a[ibi].d);
         const uint sl = (data_a[ibi].scales_l[ib32 >> 1u] >> (4u * (ib32 & 1u))) & 0xFu;
         const uint sh = (data_a[ibi].scales_h >> (2u * ib32)) & 3u;
-        dscales[n] = FLOAT_TYPE(d * float(int(sl | (sh << 4u)) - 32));
+        dscales[n] = FLOAT_TYPE(d * 16.0 * float(int(sl | (sh << 4u)) - 32));
         w0s[n] = data_a_packed32[ibi].qs[4u * ib32 + l0];
         w1s[n] = data_a_packed32[ibi].qs[4u * ib32 + l0 + 1u];
         ibi += num_blocks_per_row;
     }
 
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        f16vec2 acc[NUM_COLS];
+        FLOAT_TYPE sum[NUM_COLS];
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            acc[j] = f16vec2(0.0);
+            sum[j] = FLOAT_TYPE(0.0);
         }
         [[unroll]] for (uint ll = 0; ll < 2u; ++ll) {
             const uint w = (ll == 0u) ? w0s[n] : w1s[n];
@@ -63,15 +66,16 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             const f16vec2 q2 = sh_kvals2[(w >> 16u) & 0xFFu];
             const f16vec2 q3 = sh_kvals2[w >> 24u];
             [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-                acc[j] = fma(bp0[j][ll], q0,
-                         fma(bp1[j][ll], q1,
-                         fma(bp2[j][ll], q2,
-                         fma(bp3[j][ll], q3, acc[j]))));
+                const f16vec2 acc = fma(bp0[j][ll], q0,
+                                    fma(bp1[j][ll], q1,
+                                    fma(bp2[j][ll], q2,
+                                        bp3[j][ll] * q3)));
+                sum[j] += FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y);
             }
         }
         const FLOAT_TYPE ds = dscales[n];
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            temp[j][n] = fma(ds, FLOAT_TYPE(acc[j].x) + FLOAT_TYPE(acc[j].y), temp[j][n]);
+            temp[j][n] = fma(ds, sum[j], temp[j][n]);
         }
     }
 }
