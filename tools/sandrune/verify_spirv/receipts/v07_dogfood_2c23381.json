@@ -1,0 +1,669 @@
+{
+  "ok": true,
+  "source_commit": "2c2338166acfaabe1f7f6a240439b8eeaec6dd81",
+  "shader_dir": "/tmp/m2-v07-dogfood/vulkan-shaders (cached v07 SPV replay)",
+  "shaders_compiled": 29,
+  "shader_names": [
+    "v07_dequant_iq4_xs_sb2",
+    "v07_dequant_q4_0_sb8",
+    "v07_dequant_q6_k_sb8",
+    "v07_dequant_q8_0_sb8",
+    "v07_dmmv_id_q1_0_pc_sg",
+    "v07_dmmv_iq4_xs_sb2_f16_sg",
+    "v07_dmmv_iq4_xs_sb2_f32_sg",
+    "v07_dmmv_q1_0_pc_sg",
+    "v07_dmmv_q2_k_f32_sg",
+    "v07_dmmv_q3_k_f32_sg",
+    "v07_dmmv_q4_0_sb8_f16_sg",
+    "v07_dmmv_q4_0_sb8_f32_sg",
+    "v07_dmmv_q4_0_sb8_k8_f16_sg",
+    "v07_dmmv_q4_0_sb8_k8_f32_sg",
+    "v07_dmmv_q6_k_sb8_f16_sg",
+    "v07_dmmv_q6_k_sb8_f32_sg",
+    "v07_dmmv_q8_0_sb8_f16_sg",
+    "v07_dmmv_q8_0_sb8_f32_sg",
+    "v07_dmmv_q8_0_sb8_k8_f16_sg",
+    "v07_dmmv_q8_0_sb8_k8_f32_sg",
+    "v07_fwht_f16",
+    "v07_fwht_f32",
+    "v07_fwht_mul_f16",
+    "v07_fwht_mul_f32",
+    "v07_fwht_mul_shmem_f16",
+    "v07_fwht_mul_shmem_f32",
+    "v07_fwht_shmem_f16",
+    "v07_fwht_shmem_f32",
+    "v07_quantize_q1_0_planes"
+  ],
+  "counts": {
+    "pass": 62,
+    "host_guarded": 0,
+    "fail": 0
+  },
+  "execution": {
+    "host": "x86_64-linux-cpu-worker",
+    "remote_load1": 11.98
+  },
+  "elapsed_ms": 227802.89,
+  "results": [
+    {
+      "name": "v07_decode_dequant_q8_0_sb8",
+      "category": "decode",
+      "shader": "v07_dequant_q8_0_sb8",
+      "status": "PASS",
+      "details": "Q8_0_SB8 dequant (272 B SoA): 96 elements across bi in {0,1,5,7} & il in {0,1} match raw block_q8_0",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 231.27
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q8_0_sb8_f32_sg_nc1",
+      "category": "decode",
+      "shader": "v07_dmmv_q8_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q8_0_sb8_f32_sg (nc=1, kpi=16): 256/256 SB8 weights bit-exact int8 & paired 1-to-1 across 1 cols",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2006.0
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q8_0_sb8_f16_sg_nc1",
+      "category": "decode",
+      "shader": "v07_dmmv_q8_0_sb8_f16_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q8_0_sb8_f16_sg (nc=1, kpi=16): 256/256 SB8 weights bit-exact int8 & paired 1-to-1 across 1 cols",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1437.9
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q8_0_sb8_f32_sg_nc2",
+      "category": "decode",
+      "shader": "v07_dmmv_q8_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q8_0_sb8_f32_sg (nc=2, kpi=16): 256/256 SB8 weights bit-exact int8 & paired 1-to-1 across 2 cols",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 3402.08
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q8_0_sb8_f32_sg_nc5",
+      "category": "decode",
+      "shader": "v07_dmmv_q8_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q8_0_sb8_f32_sg (nc=5, kpi=16): 256/256 SB8 weights bit-exact int8 & paired 1-to-1 across 5 cols",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 7360.25
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q8_0_sb8_k8_f32_sg_nc2",
+      "category": "decode",
+      "shader": "v07_dmmv_q8_0_sb8_k8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q8_0_sb8_k8_f32_sg (nc=2, kpi=8): 256/256 SB8 weights bit-exact int8 & paired 1-to-1 across 2 cols",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 3585.97
+    },
+    {
+      "name": "v07_decode_dequant_q4_0_sb8",
+      "category": "decode",
+      "shader": "v07_dequant_q4_0_sb8",
+      "status": "PASS",
+      "details": "Q4_0_SB8 dequant (144 B SoA): 96 nibble weights across bi in {0,1,5,7} & il in {0,1} match block_q4_0",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 409.37
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q4_0_sb8_f32_sg_nc1",
+      "category": "decode",
+      "shader": "v07_dmmv_q4_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q4_0_sb8_f32_sg (nc=1, kpi=32): 256/256 zero-i2f nibble decodes & (nibble, b) pairings exact across 1 cols",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2268.7
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q4_0_sb8_f16_sg_nc1",
+      "category": "decode",
+      "shader": "v07_dmmv_q4_0_sb8_f16_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q4_0_sb8_f16_sg (nc=1, kpi=32): 256/256 zero-i2f nibble decodes & (nibble, b) pairings exact across 1 cols",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1937.67
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q4_0_sb8_f32_sg_nc2",
+      "category": "decode",
+      "shader": "v07_dmmv_q4_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q4_0_sb8_f32_sg (nc=2, kpi=32): 256/256 zero-i2f nibble decodes & (nibble, b) pairings exact across 2 cols",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 4825.76
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q4_0_sb8_f32_sg_nc5",
+      "category": "decode",
+      "shader": "v07_dmmv_q4_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q4_0_sb8_f32_sg (nc=5, kpi=32): 256/256 zero-i2f nibble decodes & (nibble, b) pairings exact across 5 cols",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 10956.21
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q4_0_sb8_k8_f32_sg_nc2",
+      "category": "decode",
+      "shader": "v07_dmmv_q4_0_sb8_k8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q4_0_sb8_k8_f32_sg (nc=2, kpi=8): 256/256 zero-i2f nibble decodes & (nibble, b) pairings exact across 2 cols",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 5396.12
+    },
+    {
+      "name": "v07_decode_dequant_iq4_xs_sb2",
+      "category": "decode",
+      "shader": "v07_dequant_iq4_xs_sb2",
+      "status": "PASS",
+      "details": "IQ4_XS_SB2 dequant (272 B SoA): 16/16 sh_kvals + 512/512 elements across bi in {0,1} match AoS",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2645.6
+    },
+    {
+      "name": "v07_decode_v07_dmmv_iq4_xs_sb2_f32_sg_nc1",
+      "category": "decode",
+      "shader": "v07_dmmv_iq4_xs_sb2_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_iq4_xs_sb2_f32_sg (nc=1 regime): 256/256 sh_kvals2, SoA meta[0..1] 6-bit scales exact, 512/512 B x 1 cols paired cleanly",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1412.26
+    },
+    {
+      "name": "v07_decode_v07_dmmv_iq4_xs_sb2_f16_sg_nc1",
+      "category": "decode",
+      "shader": "v07_dmmv_iq4_xs_sb2_f16_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_iq4_xs_sb2_f16_sg (nc=1 regime): 256/256 sh_kvals2, SoA meta[0..1] 6-bit scales exact, 512/512 B x 1 cols paired cleanly",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1290.69
+    },
+    {
+      "name": "v07_decode_v07_dmmv_iq4_xs_sb2_f32_sg_nc3",
+      "category": "decode",
+      "shader": "v07_dmmv_iq4_xs_sb2_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_iq4_xs_sb2_f32_sg (nc=3 regime): 256/256 sh_kvals2, SoA meta[0..1] 6-bit scales exact, 512/512 B x 3 cols paired cleanly",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2494.87
+    },
+    {
+      "name": "v07_decode_v07_dmmv_iq4_xs_sb2_f32_sg_nc5",
+      "category": "decode",
+      "shader": "v07_dmmv_iq4_xs_sb2_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_iq4_xs_sb2_f32_sg (nc=5 regime): 256/256 sh_kvals2, SoA meta[0..1] 6-bit scales exact, 512/512 B x 5 cols paired cleanly",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 3662.84
+    },
+    {
+      "name": "v07_decode_dequant_q6_k_sb8",
+      "category": "decode",
+      "shader": "v07_dequant_q6_k_sb8",
+      "status": "PASS",
+      "details": "Q6_K_SB8 dequant (1680 B SoA): 32 elements (wgy=0..7 complete) match raw AoS block_q6_K",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 387.99
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q6_k_sb8_f32_sg_nc1_p0_r0",
+      "category": "decode",
+      "shader": "v07_dmmv_q6_k_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q6_k_sb8_f32_sg (nc=1, phased=0, row=0->bi=0): 128 raw ql/qh decodes exact, 256/256 B covered",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 936.45
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q6_k_sb8_f16_sg_nc1_p0_r0",
+      "category": "decode",
+      "shader": "v07_dmmv_q6_k_sb8_f16_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q6_k_sb8_f16_sg (nc=1, phased=0, row=0->bi=0): 128 raw ql/qh decodes exact, 256/256 B covered",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 922.86
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q6_k_sb8_f32_sg_nc1_p0_r1",
+      "category": "decode",
+      "shader": "v07_dmmv_q6_k_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q6_k_sb8_f32_sg (nc=1, phased=0, row=1->bi=4): 128 raw ql/qh decodes exact, 256/256 B covered",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 954.24
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q6_k_sb8_f32_sg_nc2_p0_r0",
+      "category": "decode",
+      "shader": "v07_dmmv_q6_k_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q6_k_sb8_f32_sg (nc=2, phased=0, row=0->bi=0): 96 raw ql/qh decodes exact, 256/256 B covered",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1278.71
+    },
+    {
+      "name": "v07_decode_v07_dmmv_q6_k_sb8_f32_sg_nc5_p1_r0",
+      "category": "decode",
+      "shader": "v07_dmmv_q6_k_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q6_k_sb8_f32_sg (nc=5, phased=1, row=0->bi=0): 96 raw ql/qh decodes exact, 256/256 B covered",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1922.42
+    },
+    {
+      "name": "v07_decode_phased_q2_k",
+      "category": "decode",
+      "shader": "v07_dmmv_q2_k_f32_sg",
+      "status": "PASS",
+      "details": "Phased Q2_K (nc=2): 256/256 B covered across both halves & nc=2 matches nc=1 bit-exact on unit basis",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2400.17
+    },
+    {
+      "name": "v07_decode_phased_q3_k",
+      "category": "decode",
+      "shader": "v07_dmmv_q3_k_f32_sg",
+      "status": "PASS",
+      "details": "Phased Q3_K (nc=2): 256/256 B covered across both halves & nc=2 matches nc=1 bit-exact on unit basis",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2710.2
+    },
+    {
+      "name": "v07_decode_fwht_shuffle_vs_shmem_h64",
+      "category": "decode",
+      "shader": "v07_fwht_f32,v07_fwht_shmem_f32",
+      "status": "PASS",
+      "details": "N=64 FWHT: shuffle (SG=32, 2 rows=128 outs) bit-exact IEEE-754 == shmem (0 races), exact 0.125 * H_64 on row0 & row1",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 156511.08
+    },
+    {
+      "name": "v07_decode_fwht_mul_f16_rounding_and_vec_flags",
+      "category": "decode",
+      "shader": "v07_fwht_mul_f16",
+      "status": "PASS",
+      "details": "fwht_mul_f16: packHalf2x16->unpackHalf2x16 matches fp32(fp16(av*sv)) and vec_flags=0 scalar == vec_flags=7 vec4",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 34.57
+    },
+    {
+      "name": "v07_subgroup_v07_dmmv_q1_0_pc_sg",
+      "category": "subgroup",
+      "shader": "v07_dmmv_q1_0_pc_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q1_0_pc_sg: genuine {16, 32, 64} portability proven (unique writer, full 2048-weight SB8 coverage, 0 truncations)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 12867.11
+    },
+    {
+      "name": "v07_subgroup_v07_dmmv_id_q1_0_pc_sg",
+      "category": "subgroup",
+      "shader": "v07_dmmv_id_q1_0_pc_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_id_q1_0_pc_sg: genuine {16, 32, 64} portability proven (unique writer, full 2048-weight SB8 coverage, 0 truncations)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2735.7
+    },
+    {
+      "name": "v07_subgroup_quantize_q1_0_planes",
+      "category": "subgroup",
+      "shader": "v07_quantize_q1_0_planes",
+      "status": "PASS",
+      "details": "quantize_q1_0_planes: unique lane=0 writer & 0..127 bounds proven across SG in {16, 32, 64}",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 265.55
+    },
+    {
+      "name": "v07_decode_q1_0_producer_consumer_sg16_32_64",
+      "category": "decode",
+      "shader": "v07_quantize_q1_0_planes,v07_dmmv_q1_0_pc_sg",
+      "status": "PASS",
+      "details": "End-to-end 16/32/64-lane quantize_q1_0_planes -> mul_mat_vec_q1_0_pc composition proven across ALL 9 (SG in {16,32,64} x B in {4,6,8}) cases (9/9 PASS)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 70487.21
+    },
+    {
+      "name": "v07_bounds_dequant_sb8_all4",
+      "category": "bounds",
+      "shader": "v07_dequant_q8_0_sb8,v07_dequant_q4_0_sb8,v07_dequant_iq4_xs_sb2,v07_dequant_q6_k_sb8",
+      "status": "PASS",
+      "details": "4/4 SoA dequant shaders: sh_kvals[16] + 128 active SSBO stores & inputs proven 0 OOB for all lid<64 (0 truncations)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2970.78
+    },
+    {
+      "name": "v07_bounds_iq4_xs_sb2_sh_kvals2",
+      "category": "bounds",
+      "shader": "v07_dmmv_iq4_xs_sb2_f32_sg",
+      "status": "PASS",
+      "details": "sh_kvals2[256] across nc in {1,5}: 52 WG accesses proven 0 OOB for all lid<128 (0 truncations)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 18553.82
+    },
+    {
+      "name": "v07_bounds_fwht_shmem",
+      "category": "bounds",
+      "shader": "v07_fwht_shmem_f32,v07_fwht_mul_shmem_f16",
+      "status": "PASS",
+      "details": "fwht shmem across N in {64,2048}, USE_VEC4 in {0,1} & symbolic n_rows<=4: 640 WG accesses & boundary stores 0 OOB (0 truncations)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 4148.96
+    },
+    {
+      "name": "v07_subgroup_v07_fwht_f32",
+      "category": "subgroup",
+      "shader": "v07_fwht_f32",
+      "status": "PASS",
+      "details": "v07_fwht_f32: N=64, LANES=16 portable across ALL SG in {16, 32, 64} (0 mask OOB, disjoint stores, 0 truncations)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 807.92
+    },
+    {
+      "name": "v07_subgroup_v07_fwht_mul_f16",
+      "category": "subgroup",
+      "shader": "v07_fwht_mul_f16",
+      "status": "PASS",
+      "details": "v07_fwht_mul_f16: N=64, LANES=16 portable across ALL SG in {16, 32, 64} (0 mask OOB, disjoint stores, 0 truncations)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1219.76
+    },
+    {
+      "name": "v07_subgroup_v07_dmmv_q8_0_sb8_f32_sg_nc1",
+      "category": "subgroup",
+      "shader": "v07_dmmv_q8_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q8_0_sb8_f32_sg (nc=1): portable across ALL SG in {16, 32, 64} (unique writer, 256/256 K covered)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2746.29
+    },
+    {
+      "name": "v07_subgroup_v07_dmmv_q4_0_sb8_f32_sg_nc1",
+      "category": "subgroup",
+      "shader": "v07_dmmv_q4_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q4_0_sb8_f32_sg (nc=1): portable across ALL SG in {16, 32, 64} (unique writer, 256/256 K covered)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 3213.04
+    },
+    {
+      "name": "v07_subgroup_v07_dmmv_iq4_xs_sb2_f32_sg_nc1",
+      "category": "subgroup",
+      "shader": "v07_dmmv_iq4_xs_sb2_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_iq4_xs_sb2_f32_sg (nc=1): portable across ALL SG in {16, 32, 64} (unique writer, 512/512 K covered)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 8445.08
+    },
+    {
+      "name": "v07_subgroup_v07_dmmv_q6_k_sb8_f32_sg_nc1",
+      "category": "subgroup",
+      "shader": "v07_dmmv_q6_k_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q6_k_sb8_f32_sg (nc=1): portable across ALL SG in {16, 32, 64} (unique writer, 256/256 K covered)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2651.82
+    },
+    {
+      "name": "v07_subgroup_v07_dmmv_q6_k_sb8_f32_sg_nc2",
+      "category": "subgroup",
+      "shader": "v07_dmmv_q6_k_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q6_k_sb8_f32_sg (nc=2): portable across ALL SG in {16, 32, 64} (unique writer, 256/256 K covered)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 4877.54
+    },
+    {
+      "name": "v07_subgroup_v07_dmmv_q2_k_f32_sg_nc2",
+      "category": "subgroup",
+      "shader": "v07_dmmv_q2_k_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q2_k_f32_sg (nc=2): portable across ALL SG in {16, 32, 64} (unique writer, 256/256 K covered)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 4909.19
+    },
+    {
+      "name": "v07_subgroup_v07_dmmv_q3_k_f32_sg_nc2",
+      "category": "subgroup",
+      "shader": "v07_dmmv_q3_k_f32_sg",
+      "status": "PASS",
+      "details": "v07_dmmv_q3_k_f32_sg (nc=2): portable across ALL SG in {16, 32, 64} (unique writer, 256/256 K covered)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 4359.81
+    },
+    {
+      "name": "v07_numeric_zero_nan_v2half",
+      "category": "numeric",
+      "shader": "v07_dmmv_*_v2half",
+      "status": "PASS",
+      "details": "Verified all 192 compiled v2half bitcast lanes across 8 v0.7 quant specializations produce zero NaN/Inf",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 920.98
+    },
+    {
+      "name": "v07_fp16_q4_0_sb8_nc1",
+      "category": "numeric",
+      "shader": "v07_dmmv_q4_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q4_0_sb8_nc1: compositional 1-step DAG ceiling |b|<=32752 UNSAT across 32 nodes (peak=65504, pure_w=32, next_fp16=32768 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2485.02
+    },
+    {
+      "name": "v07_fp16_q4_0_sb8_nc2",
+      "category": "numeric",
+      "shader": "v07_dmmv_q4_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q4_0_sb8_nc2: compositional 1-step DAG ceiling |b|<=32752 UNSAT across 64 nodes (peak=65504, pure_w=32, next_fp16=32768 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2240.77
+    },
+    {
+      "name": "v07_fp16_q4_0_sb8_nc5",
+      "category": "numeric",
+      "shader": "v07_dmmv_q4_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q4_0_sb8_nc5: compositional 1-step DAG ceiling |b|<=32752 UNSAT across 160 nodes (peak=65504, pure_w=32, next_fp16=32768 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 4742.48
+    },
+    {
+      "name": "v07_fp16_q4_0_sb8_k8_nc2",
+      "category": "numeric",
+      "shader": "v07_dmmv_q4_0_sb8_k8_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q4_0_sb8_k8_nc2: compositional 1-step DAG ceiling |b|<=32752 UNSAT across 16 nodes (peak=65504, pure_w=8, next_fp16=32768 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 516.02
+    },
+    {
+      "name": "v07_fp16_q8_0_sb8_nc1",
+      "category": "numeric",
+      "shader": "v07_dmmv_q8_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q8_0_sb8_nc1: compositional 1-step DAG ceiling |b|<=16376 UNSAT across 16 nodes (peak=65504, pure_w=16, next_fp16=16384 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1610.53
+    },
+    {
+      "name": "v07_fp16_q8_0_sb8_nc2",
+      "category": "numeric",
+      "shader": "v07_dmmv_q8_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q8_0_sb8_nc2: compositional 1-step DAG ceiling |b|<=16376 UNSAT across 32 nodes (peak=65504, pure_w=16, next_fp16=16384 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 953.93
+    },
+    {
+      "name": "v07_fp16_q8_0_sb8_nc5",
+      "category": "numeric",
+      "shader": "v07_dmmv_q8_0_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q8_0_sb8_nc5: compositional 1-step DAG ceiling |b|<=32752 UNSAT across 80 nodes (peak=65504, pure_w=16, next_fp16=32768 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2544.52
+    },
+    {
+      "name": "v07_fp16_q8_0_sb8_k8_nc2",
+      "category": "numeric",
+      "shader": "v07_dmmv_q8_0_sb8_k8_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q8_0_sb8_k8_nc2: compositional 1-step DAG ceiling |b|<=16376 UNSAT across 16 nodes (peak=65504, pure_w=8, next_fp16=16384 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 519.84
+    },
+    {
+      "name": "v07_fp16_iq4_xs_sb2_nc1",
+      "category": "numeric",
+      "shader": "v07_dmmv_iq4_xs_sb2_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_iq4_xs_sb2_nc1: compositional 1-step DAG ceiling |b|<=2062 UNSAT across 32 nodes (peak=65440, pure_w=0, next_fp16=2064 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2086.12
+    },
+    {
+      "name": "v07_fp16_iq4_xs_sb2_nc3",
+      "category": "numeric",
+      "shader": "v07_dmmv_iq4_xs_sb2_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_iq4_xs_sb2_nc3: compositional 1-step DAG ceiling |b|<=2062 UNSAT across 96 nodes (peak=65440, pure_w=0, next_fp16=2064 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1669.22
+    },
+    {
+      "name": "v07_fp16_iq4_xs_sb2_nc5",
+      "category": "numeric",
+      "shader": "v07_dmmv_iq4_xs_sb2_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_iq4_xs_sb2_nc5: compositional 1-step DAG ceiling |b|<=2062 UNSAT across 160 nodes (peak=65440, pure_w=0, next_fp16=2064 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2613.0
+    },
+    {
+      "name": "v07_fp16_q6_k_sb8_nc1",
+      "category": "numeric",
+      "shader": "v07_dmmv_q6_k_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q6_k_sb8_nc1: compositional 1-step DAG ceiling |b|<=1023.5 UNSAT across 32 nodes (peak=65504, pure_w=32, next_fp16=1024 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1812.06
+    },
+    {
+      "name": "v07_fp16_q6_k_sb8_nc2",
+      "category": "numeric",
+      "shader": "v07_dmmv_q6_k_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q6_k_sb8_nc2: compositional 1-step DAG ceiling |b|<=1023.5 UNSAT across 32 nodes (peak=65504, pure_w=16, next_fp16=1024 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 912.74
+    },
+    {
+      "name": "v07_fp16_q6_k_sb8_nc5",
+      "category": "numeric",
+      "shader": "v07_dmmv_q6_k_sb8_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q6_k_sb8_nc5: compositional 1-step DAG ceiling |b|<=1023.5 UNSAT across 80 nodes (peak=65504, pure_w=16, next_fp16=1024 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1889.24
+    },
+    {
+      "name": "v07_fp16_q2_k_nc1",
+      "category": "numeric",
+      "shader": "v07_dmmv_q2_k_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q2_k_nc1: compositional 1-step DAG ceiling |b|<=2910 UNSAT across 52 nodes (peak=65472, pure_w=32, next_fp16=2912 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 2019.58
+    },
+    {
+      "name": "v07_fp16_q2_k_phased_nc2",
+      "category": "numeric",
+      "shader": "v07_dmmv_q2_k_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q2_k_phased_nc2: compositional 1-step DAG ceiling |b|<=5820 UNSAT across 72 nodes (peak=65472, pure_w=48, next_fp16=5824 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 7282.94
+    },
+    {
+      "name": "v07_fp16_q3_k_nc1",
+      "category": "numeric",
+      "shader": "v07_dmmv_q3_k_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q3_k_nc1: compositional 1-step DAG ceiling |b|<=2047 UNSAT across 30 nodes (peak=65504, pure_w=24, next_fp16=2048 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 1766.02
+    },
+    {
+      "name": "v07_fp16_q3_k_phased_nc2",
+      "category": "numeric",
+      "shader": "v07_dmmv_q3_k_f32_sg",
+      "status": "PASS",
+      "details": "v07_fp16_q3_k_phased_nc2: compositional 1-step DAG ceiling |b|<=4094 UNSAT across 40 nodes (peak=65504, pure_w=40, next_fp16=4096 overflows)",
+      "counterexample": {},
+      "host_guard": "",
+      "elapsed_ms": 7000.03
+    }
+  ]
+}
