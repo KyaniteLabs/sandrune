@@ -2570,20 +2570,30 @@ struct test_get_rows : public test_case {
     test_get_rows(ggml_type type = GGML_TYPE_F32, int n = 10, int m = 5, int r = 3, int be1 = 1, int be2 = 1, bool v = false, bool vs0 = false, int offset_cols = 0)
         : type(type), n(n), m(m), r(r), be1(be1), be2(be2), v(v), vs0(vs0), offset_cols(offset_cols) {}
 
+    bool use_weight_context() override {
+        return ggml_is_quantized(type);
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_context * ctx_a = use_weight_context() ? ctx_weights : ctx;
+        GGML_ASSERT(ctx_a);
         ggml_tensor * in;
         if (vs0) {
             const int offset_rows = 3;
             const int padded_m = m + offset_rows;
             const int padded_n = n + offset_cols;
-            ggml_tensor * in_padded = ggml_new_tensor_4d(ctx, type, padded_n, padded_m, be1, be2);
+            ggml_tensor * in_padded = ggml_new_tensor_4d(ctx_a, type, padded_n, padded_m, be1, be2);
             ggml_set_name(in_padded, "in_padded");
             in = ggml_view_4d(ctx, in_padded, n, m, be1, be2,
                               in_padded->nb[1], in_padded->nb[2], in_padded->nb[3],
                             offset_cols * in_padded->nb[0] + offset_rows * in_padded->nb[1]);
             ggml_set_name(in, "in_view");
         } else {
-            in = ggml_new_tensor_4d(ctx, type, n, m, be1, be2);
+            in = ggml_new_tensor_4d(ctx_a, type, n, m, be1, be2);
             ggml_set_name(in, "in");
         }
 
@@ -2594,7 +2604,7 @@ struct test_get_rows : public test_case {
             ggml_set_name(rows, "view_of_rows");
         }
 
-        const bool grad_supported = !vs0 && ggml_is_matrix(in) && ggml_is_vector(rows);
+        const bool grad_supported = !vs0 && !ggml_is_quantized(type) && ggml_is_matrix(in) && ggml_is_vector(rows);
         if (grad_supported) {
             ggml_set_param(in);
             // rows is a constant input -> no gradients
@@ -2647,8 +2657,18 @@ struct test_get_rows_after_mul_mat : public test_case {
         return 5e-4; // same as test_mul_mat
     }
 
+    bool use_weight_context() override {
+        return ggml_is_quantized(type);
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, n, m);
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_context * ctx_a = use_weight_context() ? ctx_weights : ctx;
+        GGML_ASSERT(ctx_a);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_a, type, n, m);
         ggml_set_name(w, "w");
 
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
@@ -2705,8 +2725,18 @@ struct test_mul_mat_reorder_then_big_batch : public test_case {
         return 5e-4; // same as test_mul_mat
     }
 
+    bool use_weight_context() override {
+        return ggml_is_quantized(type);
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, 1*256, m);
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_context * ctx_a = use_weight_context() ? ctx_weights : ctx;
+        GGML_ASSERT(ctx_a);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx_a, type, 1*256, m);
         ggml_set_name(w, "w");
 
         ggml_tensor * x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1*256, 1);
@@ -6585,7 +6615,7 @@ struct test_mul_mat : public test_case {
         : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), per(per), k_v(k_v), o(o), src_overlap(src_overlap), m_v(m_v), pad(pad), offset_a(offset_a), weights(weights), scale_gran(scale_gran), scale_view(scale_view) {}
 
     bool use_weight_context() override {
-        return weights;
+        return weights || (!src_overlap && ggml_is_quantized(type_a));
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -6593,7 +6623,7 @@ struct test_mul_mat : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
-        ggml_context * ctx_a = weights ? ctx_weights : ctx;
+        ggml_context * ctx_a = use_weight_context() ? ctx_weights : ctx;
         GGML_ASSERT(ctx_a);
 
         // C^T = A * B^T: (k, m) * (k, n) => (m, n)
@@ -6756,6 +6786,89 @@ struct test_mul_mat_hadamard : public test_mul_mat {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_HADAMARD";
+    }
+};
+
+// Fused MUL(x, signs) + RESHAPE + GGML_HINT_SRC0_IS_HADAMARD
+struct test_mul_reshape_fwht : public test_case {
+    const ggml_type type_x;
+    const int64_t block_n;
+    const int64_t width_k;
+    const int64_t n_tok;
+    const bool swap_mul_operands;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_x, block_n, width_k, n_tok, swap_mul_operands);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2ULL * (uint64_t)block_n * (uint64_t)n_tok * (uint64_t)width_k;
+    }
+
+    test_mul_reshape_fwht(ggml_type type_x = GGML_TYPE_F32,
+            int64_t block_n = 64, int64_t width_k = 2048, int64_t n_tok = 1, bool swap_mul_operands = false)
+        : type_x(type_x), block_n(block_n), width_k(width_k), n_tok(n_tok), swap_mul_operands(swap_mul_operands) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, block_n, block_n);
+        ggml_tensor * x     = ggml_new_tensor_2d(ctx, type_x, width_k, n_tok);
+        ggml_tensor * signs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width_k);
+        ggml_set_name(a, "a");
+        ggml_set_name(x, "x");
+        ggml_set_name(signs, "signs");
+
+        ggml_tensor * mul = swap_mul_operands ? ggml_mul(ctx, signs, x) : ggml_mul(ctx, x, signs);
+        ggml_tensor * rsh = ggml_reshape_2d(ctx, mul, block_n, ggml_nelements(mul) / block_n);
+        ggml_tensor * out = ggml_mul_mat(ctx, a, rsh);
+        ggml_mul_mat_set_hint(out, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                const int64_t n_cols = t->ne[0];
+                const int64_t n_rows = ggml_nrows(t);
+                std::vector<float> data((size_t)n_cols * (size_t)n_rows);
+                const float scale = 1.0f / sqrtf((float)n_cols);
+                for (int64_t r = 0; r < n_rows; r++) {
+                    float * row_data = data.data() + r * n_cols;
+                    for (int64_t i = 0; i < n_cols; i++) {
+                        int pop = 0;
+                        int64_t val = r & i;
+                        while (val) {
+                            pop += (val & 1);
+                            val >>= 1;
+                        }
+                        row_data[i] = (pop % 2 == 0) ? scale : -scale;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (strcmp(t->name, "signs") == 0) {
+                const size_t n = (size_t)ggml_nelements(t);
+                std::vector<float> data(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const uint32_t h = (uint32_t)(i * 2654435761U + 0x9E3779B9U);
+                    data[i] = ((h >> 17) & 1U) ? -1.0f : 1.0f;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_RESHAPE_FWHT";
     }
 };
 
@@ -6966,13 +7079,24 @@ struct test_mul_mat_id : public test_case {
             GGML_ASSERT(m_v == 0 || m_v > m);
         }
 
+    bool use_weight_context() override {
+        return ggml_is_quantized(type_a);
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_context * ctx_a = use_weight_context() ? ctx_weights : ctx;
+        GGML_ASSERT(ctx_a);
         // C^T = A * B^T: (k, m) * (k, n) => (m, n)
-        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m_v == 0 ? m : m_v, n_mats);
+        ggml_tensor * as = ggml_new_tensor_3d(ctx_a, type_a, k, m_v == 0 ? m : m_v, n_mats);
+        ggml_set_name(as, "as");
         if (m_v != 0) {
             as = ggml_view_3d(ctx, as, k, m, n_mats, as->nb[1], as->nb[2], 0);
+            ggml_set_name(as, "as_view");
         }
-        ggml_set_name(as, "as");
 
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats + int(ids_offset), n);
         ggml_set_name(ids, "ids");
@@ -7024,10 +7148,14 @@ struct test_mul_mat_id : public test_case {
         if (scale_gran == 3) {
             // skipped slots stay zero with an infinite scale, positive inputs keep the other slots at +inf
             for (const char * name : {"as", "b"}) {
-                init_tensor_uniform(ggml_get_tensor(ctx, name), 0.1f, 1.0f);
+                if (ggml_tensor * t = ggml_get_tensor(ctx, name)) {
+                    init_tensor_uniform(t, 0.1f, 1.0f);
+                }
             }
-            const float inf = INFINITY;
-            ggml_backend_tensor_set(ggml_get_tensor(ctx, "s"), &inf, 0, sizeof(float));
+            if (ggml_tensor * s_t = ggml_get_tensor(ctx, "s")) {
+                const float inf = INFINITY;
+                ggml_backend_tensor_set(s_t, &inf, 0, sizeof(float));
+            }
         }
     }
 
@@ -7069,7 +7197,10 @@ struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
             int64_t m = 32, int64_t n = 32, int64_t k = 256)
         : test_mul_mat_id(type_a, type_b, n_mats, n_used, b, m, n, k) {}
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
+        return build_graph(ctx, ctx);
+    }
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat_id::build_graph(ctx, ctx_weights);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->op == GGML_OP_MUL_MAT_ID) {
                 ggml_prec_set_src(t, GGML_PREC_Q8, 1);
@@ -7090,7 +7221,10 @@ struct test_mul_mat_id_prec_src1_bf16 : public test_mul_mat_id {
             int64_t m = 32, int64_t n = 32, int64_t k = 256)
         : test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, b, m, n, k) {}
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
+        return build_graph(ctx, ctx);
+    }
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat_id::build_graph(ctx, ctx_weights);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->op == GGML_OP_MUL_MAT_ID) {
                 ggml_prec_set_src(t, GGML_PREC_BF16, 1);
@@ -7129,7 +7263,10 @@ struct test_mul_mat_id_prec_src1_f32 : public test_mul_mat_id {
         return test_mul_mat_id::max_nmse_err();
     }
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
+        return build_graph(ctx, ctx);
+    }
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat_id::build_graph(ctx, ctx_weights);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->op == GGML_OP_MUL_MAT_ID) {
                 ggml_prec_set_src(t, GGML_PREC_F32, 1);
@@ -12626,6 +12763,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1, }, 1, false));
+    test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_I64, { 1024, 5, 1, 1 }, { 1, 1 }, 2, false));
+    test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I64, { 1024, 5, 1, 1 }, { 1, 1 }, 2, false));
     for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type : all_types) {
             for (int b : {1, 7}) {
@@ -13823,6 +13962,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 8192, 1, 8192));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 1024, 7, 1024));  // many rows
 
+    // Fused MUL(x, signs) + RESHAPE + FWHT tests (subgroup + shmem paths, non-pow2 sign_blocks, swapped operands)
+    for (ggml_type type_x : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (int64_t b : {64, 128, 256, 512, 1024}) {
+            test_cases.emplace_back(new test_mul_reshape_fwht(type_x, b, b,    1,  false));
+            test_cases.emplace_back(new test_mul_reshape_fwht(type_x, b, 2048, 3,  false));
+        }
+        test_cases.emplace_back(new test_mul_reshape_fwht(type_x, 64, 7680, 17, false)); // LFM3 FFN-down width (120 blocks)
+    }
+    test_cases.emplace_back(new test_mul_reshape_fwht(GGML_TYPE_F32, 64,  2048, 1, true));  // swapped MUL(signs, x), ggml_can_repeat requires ne1(x)==1 when signs is [K,1]
+    test_cases.emplace_back(new test_mul_reshape_fwht(GGML_TYPE_F32, 128, 128,  1, true));
+
     // src1 precision: few-row paths, aligned tiles, partial tiles (K and output), broadcast batches
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         // Q8_0 requires K to be a multiple of its block size (32)
@@ -14602,6 +14752,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    // Q1_0_SB8 3D MoE & MUL_MAT_ID popcnt coverage (k % 1024 == 0, broadcast, skip, and fusion)
+    for (int64_t k : {1024, 2048}) {
+        for (int n : {1, 4, 8, 64}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q1_0, GGML_TYPE_F32, 8, 2, false, 256, n, k));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q1_0, GGML_TYPE_F32, 8, 2, true,  256, n, k, 0, false, true));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_Q1_0, GGML_TYPE_F32, 16, 4, false, 256, 8, 1024, 1, true));
+    test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_Q1_0, GGML_TYPE_F32, 16, 4, false, 256, 8, 1024, 2, false, true));
+    test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_Q1_0, GGML_TYPE_F32, 16, 4, false, 256, 8, 1024, 3, false, false));
 
 
     for (ggml_type type_a : base_types) {
@@ -16379,6 +16540,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 1024, 2048, 1024));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 4096, 2048, 4096));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 8192, 2048, 8192));
+    test_cases.emplace_back(new test_mul_reshape_fwht(GGML_TYPE_F32, 64, 2048, 512, false));
+    test_cases.emplace_back(new test_mul_reshape_fwht(GGML_TYPE_F32, 64, 7680, 512, false));
+    test_cases.emplace_back(new test_mul_reshape_fwht(GGML_TYPE_F16, 64, 2048, 512, false));
+    test_cases.emplace_back(new test_mul_reshape_fwht(GGML_TYPE_F16, 64, 7680, 512, false));
 
     test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, { 64, 64, 4, 4 }, { 32, 64, 4, 4 }));
     test_cases.emplace_back(new test_solve_tri(GGML_TYPE_F32, { 128, 128, 4, 2 }, { 32, 128, 4, 2 }));
@@ -16417,7 +16582,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // qwen3-30b-a3b
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
-        for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_XS}) {
+        for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q1_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_XS}) {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
                 test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 128, 8, false, 768, bs, 2048));
                 test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1));
@@ -16426,7 +16591,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
-        for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_XS}) {
+        for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q1_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_XS}) {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
                 test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 32, 4, false, 1792, bs, 2048));
                 test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 32, 4, false, 1792, bs, 2048, 1));

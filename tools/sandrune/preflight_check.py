@@ -32,6 +32,8 @@ PY_FILES = [
     REPO / "tools/sandrune/sandrune",
     REPO / "tools/sandrune/sandrune-tui",
     REPO / "tools/sandrune/verify_formal.py",
+    REPO / "tools/sandrune/verify_fwht_kq.py",
+    REPO / "tools/sandrune/verify_q4_0_sb8.py",
     REPO / "tools/sandrune/preflight_check.py",
 ]
 PUBLIC_DOCS = [
@@ -120,6 +122,25 @@ def check_formal(errors: list[str], skip_formal: bool) -> int | None:
     m = re.search(r"ALL (\d+) CHECKS PASSED", env_res.stdout)
     count = int(m.group(1)) if m else None
     ok(f"verify_formal.py ({count}/{count} PASS)" if count else "verify_formal.py PASS")
+
+    for extra_rel in ("tools/sandrune/verify_fwht_kq.py", "tools/sandrune/verify_q4_0_sb8.py"):
+        extra = REPO / extra_rel
+        if shutil.which("uv"):
+            ecmd = [
+                "uv", "run", "--no-project",
+                "--with", "z3-solver", "--with", "hypothesis", "--with", "sympy", "--with", "numpy",
+                "python3", str(extra),
+            ]
+        else:
+            ecmd = [sys.executable, str(extra)]
+        eres = subprocess.run(
+            ecmd, cwd=REPO, text=True, capture_output=True,
+            env={**__import__("os").environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        if eres.returncode != 0:
+            fail(errors, f"{extra.name} failed:\n{eres.stdout}\n{eres.stderr}".strip())
+        else:
+            ok(f"{extra.name} PASS")
     return count
 
 

@@ -18,8 +18,10 @@ import glob
 import ipaddress
 import json
 import os
+import random
 import re
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -65,6 +67,7 @@ KNOWN_GPU_BW_GBS = {
 }
 APPLE_SUSTAINED_BW_GBS = KNOWN_GPU_BW_GBS
 
+AB_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
 DEVICE_RE = re.compile(r"^(?:auto|Vulkan\d+|MTL\d+|CPU|BLAS)$")
 
 ALIAS_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -91,6 +94,8 @@ SANDRUNE_OVERRIDE_VARS = (
     "GGML_VK_AGX_CORES",
     "GGML_VK_AGX_SMALL_M_LARGE",
     "GGML_VK_AGX_ROLL_CM1",
+    "GGML_VK_AGX_ID_BK",
+    "GGML_VK_MM_WIDE_P16",
     "GGML_VK_MOE_VEC_MAX_TPE",
     "GGML_VK_FORCE_FA_FLIP",
 )
@@ -961,6 +966,17 @@ def cmd_models(args):
         print(f"  {gb:6.2f} GiB | {tag:12s} | {f}{note}")
 
 
+def _parse_bench_metrics(stdout: str) -> dict[str, float]:
+    """Extract pp* and tg* tokens/sec from llama-bench markdown table."""
+    metrics: dict[str, float] = {}
+    for line in stdout.splitlines():
+        m_test = re.search(r"\|\s*((?:pp|tg)\d+)\s*\|", line)
+        m_val = re.search(r"\|\s*([0-9]+(?:\.[0-9]+)?)\s*±", line)
+        if m_test and m_val:
+            metrics[m_test.group(1)] = float(m_val.group(1))
+    return metrics
+
+
 def _parse_tg_tps(stdout: str) -> float | None:
     """Extract tg* tokens/sec from llama-bench markdown table."""
     for line in stdout.splitlines():
@@ -1070,6 +1086,7 @@ def read_gguf_metadata(path: Path, max_kv: int = 512) -> dict:
                 if v is not None and any(
                     k.endswith(s) for s in (
                         "general.architecture", "general.name", "general.file_type",
+                        "general.parameter_count",
                         ".block_count", ".context_length", ".embedding_length",
                         ".expert_count", ".expert_used_count", ".attention.head_count",
                         ".attention.head_count_kv",
@@ -1189,11 +1206,37 @@ def _parse_int_csv(val: str, label: str) -> str:
     return ",".join(parts)
 
 
+def _validate_ablate_args(raw_list: list[str] | None) -> dict[str, str]:
+    ablate_env: dict[str, str] = {}
+    for item in raw_list or []:
+        reject_control_chars(item, "--ablate")
+        if "=" not in item:
+            raise SystemExit(f"ERROR: --ablate {item!r} must be formatted as KEY=VAL")
+        k, v = item.split("=", 1)
+        if not AB_KEY_RE.match(k):
+            raise SystemExit(f"ERROR: invalid --ablate key {k!r} (expected ^[A-Z][A-Z0-9_]*$)")
+        ablate_env[k] = v
+    return ablate_env
+
+
 def cmd_bench(args):
     dev_sel = validate_device_arg(getattr(args, "device", "auto"))
     pp_arg = _parse_int_csv(args.pp, "--pp")
     if args.tg < 0 or args.reps < 1 or args.timeout <= 0:
         raise SystemExit("ERROR: --tg >= 0, --reps >= 1, and --timeout > 0 are required")
+    ab_pairs = getattr(args, "ab_pairs", 2)
+    if ab_pairs < 1 or ab_pairs > 100:
+        raise SystemExit("ERROR: --ab-pairs must be in 1..100")
+    ablate_env = _validate_ablate_args(getattr(args, "ablate", None))
+    base_bdir: Path | None = None
+    if getattr(args, "baseline_bin", None):
+        reject_control_chars(args.baseline_bin, "--baseline-bin")
+        cand = Path(args.baseline_bin).expanduser()
+        target = cand / "llama-bench"
+        if not (target.is_file() and os.access(target, os.X_OK)):
+            raise SystemExit(f"ERROR: --baseline-bin={args.baseline_bin!r} does not contain executable llama-bench")
+        base_bdir = cand.resolve()
+
     model_path = require_model_file(args.model)
     bdir = find_sandrune_bin("llama-bench")
     vk = get_vulkan_summary(device_selector=dev_sel)
@@ -1212,6 +1255,12 @@ def cmd_bench(args):
     n_exp = int(meta.get(f"{arch}.expert_count") or 0)
     k_used = int(meta.get(f"{arch}.expert_used_count") or 0)
     active_frac = (min(1.0, (k_used / n_exp) + 0.08) if (n_exp > 1 and k_used > 0) else 1.0)
+    params_raw = meta.get("general.parameter_count")
+    b_res_note = ""
+    if isinstance(params_raw, int) and params_raw > 0:
+        b_resident = (8.0 * total_b) / params_raw
+        b_res_note = f" | b_res={b_resident:.2f} bpw"
+
     extra = list(args.extra or [])
     if extra and extra[0] == "--":
         extra = extra[1:]
@@ -1222,9 +1271,17 @@ def cmd_bench(args):
         elif len(vk.get("all_devices", [])) > 1 and vk.get("selected_id"):
             dev_flag = ["-dev", vk["selected_id"]]
 
-    def run_once(label: str, extra_env: dict, use_coopmat: bool, allow_env_cm: bool):
+    base_cache_env: dict[str, str] = {}
+    if getattr(args, "no_cache", False):
+        base_cache_env = {
+            "SANDRUNE_DISABLE_PIPELINE_CACHE": "1",
+            "MESA_SHADER_CACHE_DISABLE": "1",
+            "SANDRUNE_PROF": "0",
+        }
+
+    def run_once(run_bdir: Path, label: str, extra_env: dict, use_coopmat: bool, allow_env_cm: bool) -> dict[str, float]:
         cmd = [
-            str(bdir / "llama-bench"),
+            str(run_bdir / "llama-bench"),
             "-m", str(model_path),
             "-ngl", "99",
             "-fa", "1",
@@ -1233,8 +1290,8 @@ def cmd_bench(args):
             "-r", str(args.reps),
         ] + dev_flag + extra
         env = sandrune_env(
-            bdir,
-            extra=extra_env,
+            run_bdir,
+            extra={**base_cache_env, **extra_env},
             coopmat=use_coopmat,
             allow_env_coopmat=allow_env_cm,
             clean_sandrune_flags=True,
@@ -1254,7 +1311,7 @@ def cmd_bench(args):
             else:
                 bw_note = f" | {bw_tag}{est_gbs:.1f} GB/s"
         shard_s = f" ({n_shards}/{exp_shards} shards)" if exp_shards > 1 else ""
-        print(f"\n--- {label} (wall={dt:.2f}s | peak_sys={sys_s} peak_hp={hp_s} | file={model_gb:.2f} GiB{shard_s}{bw_note}) ---")
+        print(f"\n--- {label} (wall={dt:.2f}s | peak_sys={sys_s} peak_hp={hp_s} | file={model_gb:.2f} GiB{shard_s}{b_res_note}{bw_note}) ---")
         if p.returncode != 0:
             sig = f" (signal {-p.returncode})" if p.returncode < 0 else ""
             print(f"ERROR: llama-bench exited {p.returncode}{sig}", file=sys.stderr)
@@ -1264,30 +1321,124 @@ def cmd_bench(args):
                 print("--- stderr tail ---\n" + p.stderr[-1200:], file=sys.stderr)
             sys.exit(p.returncode if p.returncode > 0 else 1)
         print(p.stdout.strip())
+        return _parse_bench_metrics(p.stdout)
 
+    is_apple = _is_apple_device(vk["device"], vk["driver"])
     cm_active = args.coopmat or (resolve_coopmat_icd(False, allow_env=True) is not None)
-    if _is_apple_device(vk["device"], vk["driver"]):
+    if is_apple:
         on_label = "SANDRUNE ON (full Honeykrisp + push_desc + cache" + (" + AGX 0x6f coopmat)" if cm_active else ")")
     else:
         dev_lbl = vk["device"] if vk["device"] != "unknown" else "Vulkan"
-        on_label = f"SANDRUNE ON ({dev_lbl} tuned Vulkan + cache)"
-    run_once(
-        on_label,
-        {},
-        use_coopmat=args.coopmat,
-        allow_env_cm=True,
-    )
+        on_label = f"SANDRUNE ON ({dev_lbl} tuned Vulkan)"
+
+    arms: list[dict] = []
+    if base_bdir is not None:
+        arms.append({
+            "name": "BASELINE",
+            "bdir": base_bdir,
+            "label": f"BASELINE ({base_bdir})",
+            "env": {},
+            "coopmat": args.coopmat,
+            "allow_env_cm": True,
+        })
+    arms.append({
+        "name": "TUNED",
+        "bdir": bdir,
+        "label": on_label,
+        "env": {},
+        "coopmat": args.coopmat,
+        "allow_env_cm": True,
+    })
+    if ablate_env:
+        ab_desc = " ".join(f"{k}={v}" for k, v in ablate_env.items())
+        arms.append({
+            "name": "ABLATE",
+            "bdir": bdir,
+            "label": f"ABLATE ({ab_desc})",
+            "env": ablate_env,
+            "coopmat": args.coopmat,
+            "allow_env_cm": True,
+        })
     if args.compare_stock:
-        run_once("SANDRUNE KERNELS OFF (same binary: AGX tuning, Q1_0 popcnt/SB8, MMID, push_desc, UMA fadvise, coopmat disabled)", {
-            "GGML_VK_DISABLE_AGX_TUNING": "1",
-            "GGML_VK_AGX_SMALL_M_LARGE": "0",
-            "GGML_VK_DISABLE_Q1_0_POPCNT": "1",
-            "GGML_VK_DISABLE_Q1_0_SB8": "1",
-            "GGML_VK_DISABLE_MMID_BATCH": "1",
-            "GGML_VK_DISABLE_COOPMAT": "1",
-            "SANDRUNE_DISABLE_PUSH_DESCRIPTORS": "1",
-            "SANDRUNE_DISABLE_UMA_FADVISE": "1",
-        }, use_coopmat=False, allow_env_cm=False)
+        if is_apple:
+            stock_env = {
+                "GGML_VK_DISABLE_AGX_TUNING": "1",
+                "GGML_VK_AGX_SMALL_M_LARGE": "0",
+                "GGML_VK_DISABLE_Q1_0_POPCNT": "1",
+                "GGML_VK_DISABLE_Q1_0_SB8": "1",
+                "GGML_VK_DISABLE_Q8_0_SB8": "1",
+                "GGML_VK_DISABLE_MMID_BATCH": "1",
+                "GGML_VK_DISABLE_MM_NOROBUST": "1",
+                "GGML_VK_DISABLE_COOPMAT": "1",
+                "SANDRUNE_DISABLE_PUSH_DESCRIPTORS": "1",
+                "SANDRUNE_DISABLE_UMA_FADVISE": "1",
+            }
+            stock_lbl = "SANDRUNE KERNELS OFF (same binary: AGX tuning, Q1_0/Q8_0 SB8, MMID, mm_norobust, push_desc, UMA fadvise, coopmat disabled)"
+            stock_cm = False
+            stock_allow_env_cm = False
+        else:
+            stock_env = {
+                "GGML_VK_DISABLE_Q1_0_POPCNT": "1",
+                "GGML_VK_DISABLE_Q1_0_SB8": "1",
+                "GGML_VK_DISABLE_Q8_0_SB8": "1",
+                "GGML_VK_DISABLE_MMID_BATCH": "1",
+                "GGML_VK_DISABLE_MM_NOROBUST": "1",
+                "SANDRUNE_DISABLE_PUSH_DESCRIPTORS": "1",
+                "SANDRUNE_DISABLE_UMA_FADVISE": "1",
+            }
+            stock_lbl = "SANDRUNE STOCK-MODE (cross-vendor Q1_0/Q8_0 SB8/MMID/mm_norobust/push_desc/UMA disabled; native coopmat preserved)"
+            stock_cm = args.coopmat
+            stock_allow_env_cm = True
+        arms.append({
+            "name": "STOCK",
+            "bdir": bdir,
+            "label": stock_lbl,
+            "env": stock_env,
+            "coopmat": stock_cm,
+            "allow_env_cm": stock_allow_env_cm,
+        })
+
+    paired_mode = bool(ablate_env or base_bdir is not None)
+    n_rounds = ab_pairs if (paired_mode and len(arms) > 1) else 1
+    results: dict[str, dict[str, list[float]]] = {a["name"]: {} for a in arms}
+    rng = random.Random(getattr(args, "seed", 42))
+
+    for r_idx in range(n_rounds):
+        order = list(arms)
+        if paired_mode and len(order) > 1:
+            rng.shuffle(order)
+            print(f"\n=== Paired Ablation Round {r_idx + 1}/{n_rounds} (order: {' -> '.join(a['name'] for a in order)}) ===")
+        for arm in order:
+            m = run_once(arm["bdir"], arm["label"], arm["env"], arm["coopmat"], arm["allow_env_cm"])
+            for k, val in m.items():
+                results[arm["name"]].setdefault(k, []).append(val)
+
+    if len(arms) > 1:
+        ref_arm = "BASELINE" if "BASELINE" in results else "TUNED"
+        all_keys: list[str] = []
+        for a in arms:
+            for k in results[a["name"]]:
+                if k not in all_keys:
+                    all_keys.append(k)
+        if all_keys:
+            print("\n=== BENCHMARK ABLATION SUMMARY ===")
+            for k in all_keys:
+                ref_vals = results[ref_arm].get(k, [])
+                ref_med = statistics.median(ref_vals) if ref_vals else None
+                parts = []
+                for a in arms:
+                    vals = results[a["name"]].get(k, [])
+                    if not vals:
+                        continue
+                    med = statistics.median(vals)
+                    mean = statistics.mean(vals)
+                    delta_s = ""
+                    if ref_med and a["name"] != ref_arm:
+                        pct = (med - ref_med) / ref_med * 100.0
+                        delta_s = f" ({pct:+.2f}% vs {ref_arm})"
+                    parts.append(f"{a['name']}: med={med:.2f} mean={mean:.2f} t/s{delta_s}")
+                if parts:
+                    print(f"  {k:6s} | " + " | ".join(parts))
 
 
 def cmd_prof(args):
@@ -1547,6 +1698,11 @@ def main():
     pb.add_argument("--reps", type=int, default=3)
     pb.add_argument("--timeout", type=int, default=600)
     pb.add_argument("--compare-stock", action="store_true")
+    pb.add_argument("--ablate", action="append", default=None, help="Single-factor env toggle KEY=VAL for randomized paired ablation")
+    pb.add_argument("--baseline-bin", default=None, help="Baseline bin dir containing llama-bench for 3-baseline ablation")
+    pb.add_argument("--ab-pairs", type=int, default=2, help="Number of randomized paired rounds when using --ablate/--baseline-bin")
+    pb.add_argument("--seed", type=int, default=42, help="RNG seed for randomized arm ordering in paired ablation")
+    pb.add_argument("--no-cache", action="store_true", help="Disable VK/Mesa shader caches and force SANDRUNE_PROF=0")
     pb.add_argument("--coopmat", action="store_true", help="Enable Sandrune Mesa Honeykrisp AGX 0x6f matrix cores")
     pb.set_defaults(fn=cmd_bench)
 

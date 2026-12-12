@@ -4,7 +4,15 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef IQ4_XS_SB2
+struct block_iq4_xs_sb2_bytes {
+    uint8_t qs[256];
+    uvec2   meta[2];
+};
+layout (binding = 0) readonly buffer A { block_iq4_xs_sb2_bytes data_a[]; };
+#else
 layout (binding = 0) readonly buffer A {block_iq4_xs data_a[];};
+#endif
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
 void main() {
@@ -19,6 +27,18 @@ void main() {
 
     const uint ib32 = gl_LocalInvocationID.x % 8;
 
+#ifdef IQ4_XS_SB2
+    const uint sb = ib >> 1u;
+    const uint bi = ib & 1u;
+    const uvec2 m = data_a[sb].meta[bi];
+    const float d = unpackHalf2x16(m.x).x;
+    const uint scale = ((m.y >> (4u * ib32)) & 0xFu)
+                     | (((m.x >> (16u + 2u * ib32)) & 3u) << 4u);
+    const float dl = d * (int(scale) - 32);
+
+    const uint b_idx = 256u * ib + 32u * ib32;
+    const uint q_idx = (bi << 7u) + 16u * ib32;
+#else
     const float d = float(data_a[ib].d);
     // Scales are 6 bits
     const uint scale = ((data_a[ib].scales_l[ib32/2] >> (4 * (ib32 & 1))) & 0xF)
@@ -27,8 +47,21 @@ void main() {
 
     const uint b_idx = 256 * ib + 32 * ib32;
     const uint q_idx = 16 * ib32;
+#endif
     [[unroll]] for (uint l = 0; l < 16; ++l) {
-        data_b[b_idx + l +  0] = D_TYPE(dl * kvalues_iq4nl[data_a[ib].qs[q_idx + l] & 0xF]);
-        data_b[b_idx + l + 16] = D_TYPE(dl * kvalues_iq4nl[data_a[ib].qs[q_idx + l] >>  4]);
+        data_b[b_idx + l +  0] = D_TYPE(dl * kvalues_iq4nl[data_a[
+#ifdef IQ4_XS_SB2
+            sb
+#else
+            ib
+#endif
+        ].qs[q_idx + l] & 0xF]);
+        data_b[b_idx + l + 16] = D_TYPE(dl * kvalues_iq4nl[data_a[
+#ifdef IQ4_XS_SB2
+            sb
+#else
+            ib
+#endif
+        ].qs[q_idx + l] >>  4]);
     }
 }

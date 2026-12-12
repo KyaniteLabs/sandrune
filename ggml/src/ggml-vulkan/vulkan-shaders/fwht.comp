@@ -10,6 +10,8 @@
 layout(constant_id = 0) const uint BLOCK_SIZE = 32;
 layout(constant_id = 1) const uint N = 128;
 layout(constant_id = 2) const uint ROWS = 4;
+layout(constant_id = 3) const uint LANES_PER_ROW = 32;
+layout(constant_id = 4) const uint USE_VEC4 = 0;
 
 layout(local_size_x_id = 0, local_size_y_id = 2, local_size_z = 1) in;
 
@@ -19,18 +21,260 @@ layout(push_constant) uniform parameter
     uint src_offset;
     uint dst_offset;
     float scale;
+    uint sign_offset;
+    uint sign_blocks;
+    uint vec_flags;
 };
 
 layout(binding = 0, std430) readonly buffer A { A_TYPE data_a[]; };
+#ifdef A_IS_F16
+layout(binding = 0, std430) readonly buffer A4 { uvec2 data_a_v4[]; };
+#else
+layout(binding = 0, std430) readonly buffer A4 { vec4 data_a_v4[]; };
+#endif
+#ifdef FWHT_MUL
+layout(binding = 1, std430) readonly buffer S { float data_s[]; };
+layout(binding = 1, std430) readonly buffer S4 { vec4 data_s_v4[]; };
+layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 2, std430) writeonly buffer D4 { vec4 data_d_v4[]; };
+#else
 layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 1, std430) writeonly buffer D4 { vec4 data_d_v4[]; };
+#endif
 
+const uint EL_V4 = (N / 4u) / LANES_PER_ROW;
+const uint ROWS_PER_SG = BLOCK_SIZE / LANES_PER_ROW;
 const uint EL_W = N / BLOCK_SIZE;
 
 #ifdef FWHT_SHMEM
 shared float shmem[ROWS * N];
 #endif
 
+vec4 load_a_v4(const uint row_elem_off, const uint col_v4) {
+    const uint elem_base = src_offset + row_elem_off + (col_v4 << 2u);
+    if ((vec_flags & 1u) != 0u) {
+#ifdef A_IS_F16
+        const uvec2 raw = data_a_v4[elem_base >> 2u];
+        return vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+#else
+        return data_a_v4[elem_base >> 2u];
+#endif
+    }
+    return vec4(
+        float(data_a[elem_base + 0u]),
+        float(data_a[elem_base + 1u]),
+        float(data_a[elem_base + 2u]),
+        float(data_a[elem_base + 3u]));
+}
+
+#ifdef FWHT_MUL
+vec4 load_s_v4(const uint sign_row_off, const uint col_v4) {
+    const uint elem_base = sign_offset + sign_row_off + (col_v4 << 2u);
+    if ((vec_flags & 4u) != 0u) {
+        return data_s_v4[elem_base >> 2u];
+    }
+    return vec4(
+        data_s[elem_base + 0u],
+        data_s[elem_base + 1u],
+        data_s[elem_base + 2u],
+        data_s[elem_base + 3u]);
+}
+
+vec4 mul_sign_round(const vec4 av, const vec4 sv) {
+    const vec4 prod = av * sv;
+#ifdef A_IS_F16
+    // Match unfused MUL(f16) -> FWHT rounding
+    return vec4(unpackHalf2x16(packHalf2x16(prod.xy)), unpackHalf2x16(packHalf2x16(prod.zw)));
+#else
+    return prod;
+#endif
+}
+#endif
+
+void store_d_v4(const uint row_elem_off, const uint col_v4, const vec4 v) {
+    const uint elem_base = dst_offset + row_elem_off + (col_v4 << 2u);
+    if ((vec_flags & 2u) != 0u) {
+        data_d_v4[elem_base >> 2u] = v;
+    } else {
+        data_d[elem_base + 0u] = v.x;
+        data_d[elem_base + 1u] = v.y;
+        data_d[elem_base + 2u] = v.z;
+        data_d[elem_base + 3u] = v.w;
+    }
+}
+
 void main() {
+    if (USE_VEC4 != 0u) {
+#ifdef FWHT_SHMEM
+        const uint tid = gl_LocalInvocationID.x;
+        const uint row_id = gl_LocalInvocationID.y;
+        const uint shmem_base = row_id * N;
+
+        for (uint base_row = gl_WorkGroupID.x * gl_WorkGroupSize.y;
+                base_row < n_rows;
+                base_row += gl_NumWorkGroups.x * gl_WorkGroupSize.y) {
+            const uint row = base_row + row_id;
+            const uint row_offset = row * N;
+            const bool valid = row < n_rows;
+
+            vec4 reg4[EL_V4];
+            [[unroll]]
+            for (uint i = 0; i < EL_V4; ++i) {
+                const uint col_v4 = i * BLOCK_SIZE + tid;
+                if (valid) {
+                    const vec4 av = load_a_v4(row_offset, col_v4);
+#ifdef FWHT_MUL
+                    const uint sign_row = row % sign_blocks;
+                    const vec4 sv = load_s_v4(sign_row * N, col_v4);
+                    reg4[i] = mul_sign_round(av, sv) * scale;
+#else
+                    reg4[i] = av * scale;
+#endif
+                } else {
+                    reg4[i] = vec4(0.0);
+                }
+            }
+
+            // Stage 1: in-register h = 1, 2 butterflies inside each vec4
+            [[unroll]]
+            for (uint i = 0; i < EL_V4; ++i) {
+                vec4 v = reg4[i];
+                v = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+                reg4[i] = vec4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+            }
+
+            // Stage 2: shared-memory butterflies across lanes (h = 4 .. 2*BLOCK_SIZE)
+            [[unroll]]
+            for (uint s = 1u; s < BLOCK_SIZE; s <<= 1u) {
+                const bool lo = (tid & s) == 0u;
+                [[unroll]]
+                for (uint i = 0; i < EL_V4; ++i) {
+                    const uint base_s = shmem_base + i * (4u * BLOCK_SIZE);
+                    shmem[base_s + 0u * BLOCK_SIZE + tid] = reg4[i].x;
+                    shmem[base_s + 1u * BLOCK_SIZE + tid] = reg4[i].y;
+                    shmem[base_s + 2u * BLOCK_SIZE + tid] = reg4[i].z;
+                    shmem[base_s + 3u * BLOCK_SIZE + tid] = reg4[i].w;
+                }
+                barrier();
+                [[unroll]]
+                for (uint i = 0; i < EL_V4; ++i) {
+                    const uint base_s = shmem_base + i * (4u * BLOCK_SIZE) + (tid ^ s);
+                    const vec4 v = reg4[i];
+                    const vec4 v2 = vec4(
+                        shmem[base_s + 0u * BLOCK_SIZE],
+                        shmem[base_s + 1u * BLOCK_SIZE],
+                        shmem[base_s + 2u * BLOCK_SIZE],
+                        shmem[base_s + 3u * BLOCK_SIZE]);
+                    reg4[i] = lo ? (v + v2) : (v2 - v);
+                }
+                barrier();
+            }
+
+            // Stage 3: in-register butterflies across reg4 elements
+            [[unroll]]
+            for (uint step = 1u; step < EL_V4; step <<= 1u) {
+                [[unroll]]
+                for (uint j = 0; j < EL_V4; j += 2u * step) {
+                    [[unroll]]
+                    for (uint k = 0; k < step; ++k) {
+                        const vec4 x = reg4[j + k];
+                        const vec4 y = reg4[j + k + step];
+                        reg4[j + k] = x + y;
+                        reg4[j + k + step] = x - y;
+                    }
+                }
+            }
+
+            if (valid) {
+                [[unroll]]
+                for (uint i = 0; i < EL_V4; ++i) {
+                    store_d_v4(row_offset, i * BLOCK_SIZE + tid, reg4[i]);
+                }
+            }
+            barrier();
+        }
+#else
+        const uint rows_per_wg = ROWS * ROWS_PER_SG;
+        const uint lane = gl_SubgroupInvocationID & (LANES_PER_ROW - 1u);
+        const uint sub_row = gl_SubgroupInvocationID / LANES_PER_ROW;
+        const uint sg_row0_off = gl_SubgroupID * ROWS_PER_SG;
+
+        for (uint base_row = gl_WorkGroupID.x * rows_per_wg;
+                base_row < n_rows;
+                base_row += gl_NumWorkGroups.x * rows_per_wg) {
+            const uint sg_row0 = base_row + sg_row0_off;
+            // Subgroup-uniform continue guarantees all lanes execute subgroupShuffleXor together
+            if (sg_row0 >= n_rows) {
+                continue;
+            }
+            const uint row = sg_row0 + sub_row;
+            const uint row_offset = row * N;
+            const bool valid = row < n_rows;
+
+            vec4 reg4[EL_V4];
+            [[unroll]]
+            for (uint i = 0; i < EL_V4; ++i) {
+                const uint col_v4 = i * LANES_PER_ROW + lane;
+                if (valid) {
+                    const vec4 av = load_a_v4(row_offset, col_v4);
+#ifdef FWHT_MUL
+                    const uint sign_row = row % sign_blocks;
+                    const vec4 sv = load_s_v4(sign_row * N, col_v4);
+                    reg4[i] = mul_sign_round(av, sv) * scale;
+#else
+                    reg4[i] = av * scale;
+#endif
+                } else {
+                    reg4[i] = vec4(0.0);
+                }
+            }
+
+            // Stage 1: in-register h = 1, 2 butterflies inside each vec4
+            [[unroll]]
+            for (uint i = 0; i < EL_V4; ++i) {
+                vec4 v = reg4[i];
+                v = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+                reg4[i] = vec4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+            }
+
+            // Stage 2: subgroup shuffle butterflies inside each sub-row of LANES_PER_ROW lanes
+            [[unroll]]
+            for (uint s = 1u; s < LANES_PER_ROW; s <<= 1u) {
+                const bool lo = (lane & s) == 0u;
+                [[unroll]]
+                for (uint i = 0; i < EL_V4; ++i) {
+                    const vec4 v = reg4[i];
+                    const vec4 v2 = subgroupShuffleXor(v, s);
+                    reg4[i] = lo ? (v + v2) : (v2 - v);
+                }
+            }
+
+            // Stage 3: in-register butterflies across reg4 elements
+            [[unroll]]
+            for (uint step = 1u; step < EL_V4; step <<= 1u) {
+                [[unroll]]
+                for (uint j = 0; j < EL_V4; j += 2u * step) {
+                    [[unroll]]
+                    for (uint k = 0; k < step; ++k) {
+                        const vec4 x = reg4[j + k];
+                        const vec4 y = reg4[j + k + step];
+                        reg4[j + k] = x + y;
+                        reg4[j + k + step] = x - y;
+                    }
+                }
+            }
+
+            if (valid) {
+                [[unroll]]
+                for (uint i = 0; i < EL_V4; ++i) {
+                    store_d_v4(row_offset, i * LANES_PER_ROW + lane, reg4[i]);
+                }
+            }
+        }
+#endif
+        return;
+    }
+
 #ifdef FWHT_SHMEM
     const uint tid = gl_LocalInvocationID.x;
     const uint shmem_base = gl_LocalInvocationID.y * N;
@@ -54,10 +298,24 @@ void main() {
 
         float reg[EL_W];
 
+#ifdef FWHT_MUL
+        const uint sign_base = sign_offset + (row % sign_blocks) * N;
+        [[unroll]]
+        for (uint i = 0; i < EL_W; ++i) {
+            if (row < n_rows) {
+                const float a_val = float(data_a[src_offset + row_offset + i * BLOCK_SIZE + tid]);
+                const float s_val = data_s[sign_base + i * BLOCK_SIZE + tid];
+                reg[i] = float(A_TYPE(a_val * s_val)) * scale;
+            } else {
+                reg[i] = 0.0;
+            }
+        }
+#else
         [[unroll]]
         for (uint i = 0; i < EL_W; ++i) {
             reg[i] = row < n_rows ? float(data_a[src_offset + row_offset + i * BLOCK_SIZE + tid]) * scale : 0.0;
         }
+#endif
 
 #ifdef FWHT_SHMEM
         [[unroll]]

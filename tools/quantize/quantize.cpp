@@ -124,6 +124,7 @@ static void usage(const char * executable) {
     printf("usage: %s [--help] [--allow-requantize] [--leave-output-tensor] [--pure] [--imatrix] [--include-weights]\n", executable);
     printf("       [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--tensor-type] [--tensor-type-file] [--prune-layers]\n");
     printf("       [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude] [--state-file]\n");
+    printf("       [--hadamard] [--hadamard-block-size N] [--hadamard-seed S]\n");
     printf("       model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
     printf("  --allow-requantize\n");
     printf("                                      allow requantizing tensors that have already been quantized\n");
@@ -177,7 +178,13 @@ static void usage(const char * executable) {
     printf("                                      file name to use/save; if none is provided, the default name will be used\n\n");
     printf("  --target-exclude type[,type...]\n");
     printf("                                      comma-separated ggml_type (names or ordinals) that automatic quant type selection must ignore\n");
-    printf("                                      advanced option for --target-bpw/--target-size; may be specified multiple times\n\n");
+    printf("                                      advanced option for --target-bpw/--target-size; may be specified multiple times\n");
+    printf("  --hadamard\n");
+    printf("                                      fold orthogonal block-64 signed Hadamard rotations (prism.hadamard) into linear weights\n");
+    printf("  --hadamard-block-size N\n");
+    printf("                                      power-of-2 block size in [64, 8192] for prism.hadamard folding (0 disables)\n");
+    printf("  --hadamard-seed S\n");
+    printf("                                      64-bit unsigned seed for deterministic Rademacher signs (default: fixed)\n\n");
     printf("note: --include-weights and --exclude-weights cannot be used together\n");
     printf("      --target-bpw and --target-size cannot be used together\n");
     printf("      --exclude-weights excludes tensor NAMES, while --target-exclude excludes quant TYPES\n\n");
@@ -705,6 +712,31 @@ int llama_quantize(int argc, char ** argv) {
             }
         } else if (strcmp(argv[arg_idx], "--keep-split") == 0) {
             params.keep_split = true;
+        } else if (strcmp(argv[arg_idx], "--hadamard") == 0) {
+            params.hadamard_block_size = 64;
+        } else if (strcmp(argv[arg_idx], "--hadamard-block-size") == 0) {
+            if (arg_idx == argc-1) {
+                usage(argv[0]);
+            }
+            const char * arg = argv[++arg_idx];
+            char * end = nullptr;
+            const long b = std::strtol(arg, &end, 10);
+            if (end == arg || *end != '\0' || b < 0 || b > 8192 || (b != 0 && (b < 64 || (b & (b - 1)) != 0))) {
+                fprintf(stderr, "%s: invalid --hadamard-block-size '%s' (must be 0 or power of 2 in [64, 8192])\n", __func__, arg);
+                return 1;
+            }
+            params.hadamard_block_size = (uint32_t) b;
+        } else if (strcmp(argv[arg_idx], "--hadamard-seed") == 0) {
+            if (arg_idx == argc-1) {
+                usage(argv[0]);
+            }
+            char * end = nullptr;
+            const unsigned long long seed = std::strtoull(argv[++arg_idx], &end, 10);
+            if (end == argv[arg_idx] || *end != '\0') {
+                fprintf(stderr, "%s: invalid --hadamard-seed '%s'\n", __func__, argv[arg_idx]);
+                return 1;
+            }
+            params.hadamard_seed = (uint64_t) seed;
         } else if (strcmp(argv[arg_idx], "--max-buffer-size") == 0) {
             if (arg_idx == argc-1) {
                 usage(argv[0]);

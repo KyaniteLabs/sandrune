@@ -282,17 +282,31 @@ struct vk_pipeline_struct {
 
 typedef std::weak_ptr<vk_pipeline_struct> vk_pipeline_ref;
 
+enum class vk_soa_layout : uint8_t {
+    NONE       = 0,
+    Q1_0_SB8   = 1,
+    Q8_0_SB8   = 2,
+    IQ4_XS_SB2 = 3,
+    Q6_K_SB8   = 4,
+    Q4_0_SB8   = 5,
+};
+
+struct vk_soa_range {
+    size_t end_offset = 0;
+    vk_soa_layout layout = vk_soa_layout::NONE;
+};
+
 struct vk_matmul_pipeline_key {
     ggml_type type_a;
     ggml_type type_b;
     bool mul_mat_id;
     bool f16acc;
     bool stream_k = false;
-    bool q1_0_sb8 = false;
+    vk_soa_layout soa_layout = vk_soa_layout::NONE;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, q1_0_sb8)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.q1_0_sb8);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, soa_layout)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.soa_layout);
     }
 };
 
@@ -614,6 +628,13 @@ static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGM
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 static constexpr std::initializer_list<ggml_op> scale_silu_pattern { GGML_OP_SCALE, GGML_OP_UNARY };
 
+static constexpr std::initializer_list<ggml_op> mul_reshape_fwht_pattern { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static constexpr std::initializer_list<std::array<int, 3>> mul_reshape_fwht_edges {
+    { 1, 0, 0 }, // reshape->src[0] == mul
+    { 2, 1, 1 }, // fwht->src[1]    == reshape
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 1, 0, 0 }, // sigmoid->src[0] == scale
     { 2, 0, 1 }, // scale->src[0]   == sigmoid
@@ -893,10 +914,14 @@ struct vk_device_struct {
     vk_pipeline pipeline_matmul_stream_k_fixup;
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    uint32_t q1_0_plane_bits = 8u;
+    uint32_t q1_0_sg_size    = 0u;
     vk_pipeline pipeline_quantize_q1_0_planes;
     vk_pipeline pipeline_mul_mat_vec_q1_0_pc[2][mul_mat_vec_max_cols];
     vk_pipeline pipeline_mul_mat_vec_q1_0_pc_med[2][mul_mat_vec_max_cols];
     vk_pipeline pipeline_mul_mat_vec_q1_0_pc_small[2][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_mul_mat_vec_id_q1_0_pc[2];
+    vk_pipeline pipeline_mul_mat_vec_id_q1_0_pc_small[2];
     vk_pipeline pipeline_mul_mat_vec_q1_0_lut4[mul_mat_vec_max_cols];
     vk_pipeline pipeline_mul_mm_q1_0_pc_16[2];
     vk_pipeline pipeline_mul_mm_q1_0_pc_32[2];
@@ -904,6 +929,24 @@ struct vk_device_struct {
     vk_pipeline pipeline_get_rows_q1_0_sb8_f32;
     vk_pipeline pipeline_dequant_q1_0_sb8;
     vk_pipeline pipeline_cpy_q1_0_sb8_f32;
+
+    vk_pipeline pipeline_get_rows_q8_0_sb8;
+    vk_pipeline pipeline_get_rows_q8_0_sb8_f32;
+    vk_pipeline pipeline_dequant_q8_0_sb8;
+    vk_pipeline pipeline_cpy_q8_0_sb8_f32;
+
+    vk_pipeline pipeline_get_rows_iq4_xs_sb2;
+    vk_pipeline pipeline_get_rows_iq4_xs_sb2_f32;
+    vk_pipeline pipeline_dequant_iq4_xs_sb2;
+
+    vk_pipeline pipeline_get_rows_q6_k_sb8;
+    vk_pipeline pipeline_get_rows_q6_k_sb8_f32;
+    vk_pipeline pipeline_dequant_q6_k_sb8;
+
+    vk_pipeline pipeline_get_rows_q4_0_sb8;
+    vk_pipeline pipeline_get_rows_q4_0_sb8_f32;
+    vk_pipeline pipeline_dequant_q4_0_sb8;
+    vk_pipeline pipeline_cpy_q4_0_sb8_f32;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
@@ -915,6 +958,30 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+
+    vk_pipeline pipeline_dequant_mul_mat_vec_q8_0_sb8_f32_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q8_0_sb8_f16_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q8_0_sb8_id_f32[DMMV_WG_SIZE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q8_0_sb8_q8_1_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q8_0_sb8_id_q8_1_f32[DMMV_WG_SIZE_COUNT];
+
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_xs_sb2_f32_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_xs_sb2_f16_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_xs_sb2_id_f32[DMMV_WG_SIZE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_xs_sb2_q8_1_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_iq4_xs_sb2_id_q8_1_f32[DMMV_WG_SIZE_COUNT];
+
+    vk_pipeline pipeline_dequant_mul_mat_vec_q6_k_sb8_f32_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q6_k_sb8_f16_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q6_k_sb8_id_f32[DMMV_WG_SIZE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q6_k_sb8_q8_1_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q6_k_sb8_id_q8_1_f32[DMMV_WG_SIZE_COUNT];
+
+    vk_pipeline pipeline_dequant_mul_mat_vec_q4_0_sb8_f32_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q4_0_sb8_f16_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q4_0_sb8_id_f32[DMMV_WG_SIZE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q4_0_sb8_q8_1_f32[DMMV_WG_SIZE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_q4_0_sb8_id_q8_1_f32[DMMV_WG_SIZE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
@@ -1036,6 +1103,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
+    vk_pipeline pipeline_fwht_mul_f32[num_fwht_pipelines];
+    vk_pipeline pipeline_fwht_mul_f16[num_fwht_pipelines];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
@@ -1132,6 +1201,8 @@ struct vk_device_struct {
     ggml_backend_buffer_type buffer_type;
 
     bool disable_fusion;
+    bool disable_fwht_mul_fusion;
+    bool disable_fwht_vec;
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
@@ -1407,6 +1478,11 @@ struct ggml_backend_vk_context {
     // Cache most recent tensor that was converted into prealloc_y, and what pipeline it used to convert.
     vk_pipeline_struct * prealloc_y_last_pipeline_used {};
     const ggml_tensor * prealloc_y_last_tensor_used {};
+    const vk_buffer_struct * prealloc_y_last_src_buf {};
+    size_t prealloc_y_last_src_offset {};
+    size_t prealloc_y_last_src_nbytes {};
+    int64_t prealloc_y_last_src_ne0 {};
+    ggml_type prealloc_y_last_src_type { GGML_TYPE_COUNT };
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
 
@@ -1451,6 +1527,7 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     bool fused_scale_silu {};
     bool fused_ssm_conv_gate {};
+    bool fused_mul_fwht {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
@@ -1468,9 +1545,9 @@ struct ggml_backend_vk_buffer_context {
     vk_device_ref device;
     vk_buffer dev_buffer;
     std::string name;
-    std::atomic<bool> has_q1_0_sb8{false};
-    std::mutex q1_0_sb8_mutex;
-    std::map<size_t, size_t> q1_0_sb8_ranges; // [offset, end_offset) for tensors stored in Q1_0 SB8 SoA layout
+    std::atomic<bool> has_soa_ranges{false};
+    std::mutex soa_mutex;
+    std::map<size_t, vk_soa_range> soa_ranges; // [offset, end_offset) -> unified SoA layout
 
     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
         device(device),
