@@ -1,0 +1,568 @@
+"""Fleet-safe SSH evaluator, VRAM guard (<150 MiB on RTX 2060), remote Z3 runner, and ABBA oracle."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .device_profiles import get_device_profile
+from .glsl_emitter import EmittedShader, mul_mm_b_type
+from .kernel_space import QUANT_SPECS, KernelGenome
+
+REMOTE_HOST = os.environ.get("SANDRUNE_EVOLVE_HOST", "gpu-worker")
+REMOTE_BIN_DIR = "/tmp/sandrune-evolve-bin"
+REMOTE_SPV_DIR = "/tmp/sandrune-evolve-spv"
+FORBIDDEN_HOST_TOKENS = tuple(
+    t.strip().lower()
+    for t in os.environ.get("SANDRUNE_EVOLVE_FORBIDDEN_HOSTS", "localhost,127.0.0.1,blocked-host").split(",")
+    if t.strip()
+)
+MAX_RTX2060_VRAM_MIB = 150.0
+MAX_INTEL_UMA_MIB = 512.0
+MIN_INTEL_HOST_AVAIL_MIB = 2000
+
+_RUNNER_READY_HOSTS: set[str] = set()
+_UPLOADED_SPVS: set[Tuple[str, str, int]] = set()
+
+
+@dataclass(frozen=True)
+class EvalResult:
+    ok: bool
+    parity_ok: bool
+    nmse: float
+    max_abs: float
+    max_rel: float
+    nan_inf: int
+    reg_count: int
+    shmem_bytes: int
+    stack_bytes: int
+    local_mem_bytes: int
+    binary_size: int
+    median_us: float
+    gflops: float
+    vram_peak_mib: float
+    samples_us: Tuple[float, ...]
+    error: str = ""
+    spill_count: int = 0
+    fill_count: int = 0
+    dispatch_width: int = 0
+
+
+@dataclass(frozen=True)
+class AbbaResult:
+    ok: bool
+    a_parity_ok: bool
+    b_parity_ok: bool
+    ab_parity_ok: bool
+    a_nmse: float
+    b_nmse: float
+    max_ab_diff: float
+    a_reg_count: int
+    b_reg_count: int
+    a_shmem_bytes: int
+    b_shmem_bytes: int
+    a_median_us: float
+    b_median_us: float
+    a_gflops: float
+    b_gflops: float
+    speedup_pct: float
+    ci95_low_pct: float
+    ci95_high_pct: float
+    vram_peak_mib: float
+    error: str = ""
+    a_spill_count: int = 0
+    b_spill_count: int = 0
+    a_stack_bytes: int = 0
+    b_stack_bytes: int = 0
+    a_dispatch_width: int = 0
+    b_dispatch_width: int = 0
+
+
+def assert_safe_target(host: str, gpu_index: int) -> None:
+    low = host.lower().strip()
+    for tok in FORBIDDEN_HOST_TOKENS:
+        if tok == low or low.startswith(tok + "."):
+            raise RuntimeError(f"SAFETY VIOLATION: target host {host!r} is strictly off-limits!")
+    if low in ("localhost", "127.0.0.1", ""):
+        raise RuntimeError("SAFETY VIOLATION: refusing local GPU evaluation on localhost/loopback!")
+    if host != REMOTE_HOST:
+        raise RuntimeError(f"Unsupported remote GPU host {host!r}; only {REMOTE_HOST!r} is configured.")
+    if gpu_index not in (0, 1):
+        raise RuntimeError(f"Invalid GPU index {gpu_index}")
+
+
+def estimate_vram_mib(op: str, quant_type: str, m: int, n: int, k: int, b_type: str = "") -> float:
+    """Conservative upper-bound estimate of device VRAM allocated by vk_runner (MiB)."""
+    q = QUANT_SPECS[quant_type]
+    a_bytes = (m * k // q["block_k"]) * q["block_bytes"]
+    padded_n = max(n, 128) if op.startswith("mul_mm") else n
+    if op == "mul_mat_vecq":
+        b_bytes = padded_n * ((k + 127) // 128) * 144
+    else:
+        b_elem = 4 if b_type == "f32" else 2
+        b_bytes = padded_n * k * b_elem
+    d_bytes = m * n * 4
+    # Include transient upload/download staging buffer max(a, b, d)
+    staging = max(a_bytes, b_bytes, d_bytes)
+    total = a_bytes + b_bytes + d_bytes + staging + (4 * 1024 * 1024)
+    return total / (1024.0 * 1024.0)
+
+
+def _ps_conflict_filter(gpu_index: int) -> str:
+    """Return shell pipeline matching conflicting benchmarks by comm name for target gpu_index."""
+    base = "ps -eo pid=,comm=,args= | awk '$2 ~ /^(test-backend-op|llama-bench|llama-completio|vk_runner)/'"
+    if gpu_index == 1:
+        # Ignore processes explicitly pinned to Intel UHD (Vulkan0); still block Vulkan1 and unfiltered runs.
+        return f"{base} | grep -vE '(-b|-dev)[[:space:]]+Vulkan0([[:space:]]|$)' || true"
+    if gpu_index == 0:
+        # Ignore processes explicitly pinned to NVIDIA (Vulkan1); still block Vulkan0 and unfiltered runs.
+        return f"{base} | grep -vE '(-b|-dev)[[:space:]]+Vulkan1([[:space:]]|$)' || true"
+    return f"{base} || true"
+
+
+def check_remote_safety(host: str = REMOTE_HOST, gpu_index: int = 1, max_vram_mib: Optional[float] = None) -> Dict[str, Any]:
+    """Verify remote uptime, active benchmarks on target GPU, and memory bounds before running."""
+    assert_safe_target(host, gpu_index)
+    vram_cap = float(MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB) if max_vram_mib is None else float(max_vram_mib)
+    ps_pipe = _ps_conflict_filter(gpu_index)
+    if gpu_index == 1:
+        probe = (
+            "uptime && "
+            "nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader,nounits && "
+            "echo __APPS__ && "
+            "(nvidia-smi --query-compute-apps=process_name --format=csv,noheader | grep -v '/app/llama-server' || true) && "
+            "echo __PROCS__ && "
+            f"({ps_pipe})"
+        )
+    else:
+        probe = (
+            "uptime && "
+            "free -m | awk '/^Mem:/ {print $2 \",\" $7}' && "
+            "echo __APPS__ && "
+            "echo __PROCS__ && "
+            f"({ps_pipe})"
+        )
+    res = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, probe], text=True, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"SSH preflight failed on {host}: {res.stderr.strip()}")
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if len(lines) < 4 or "__APPS__" not in lines or "__PROCS__" not in lines:
+        raise RuntimeError(f"Unexpected preflight output on {host}: {res.stdout!r}")
+    uptime_line = lines[0]
+    m_mem = re.match(r"^(\d+),\s*(\d+)$", lines[1])
+    if not m_mem:
+        raise RuntimeError(f"Cannot parse memory telemetry output: {lines[1]!r}")
+    mem_a = int(m_mem.group(1))
+    mem_b = int(m_mem.group(2))
+    idx_apps = lines.index("__APPS__")
+    idx_procs = lines.index("__PROCS__")
+    extra_apps = [x for x in lines[idx_apps + 1 : idx_procs] if x]
+    active_procs = [x for x in lines[idx_procs + 1 :] if x]
+    if gpu_index == 1 and extra_apps:
+        raise RuntimeError(f"Unexpected compute apps on RTX 2060 ({host}): {extra_apps}")
+    if active_procs:
+        raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {active_procs}")
+    if gpu_index == 1 and mem_b < max(180, int(vram_cap) + 30):
+        raise RuntimeError(f"RTX 2060 free VRAM {mem_b} MiB too low (used={mem_a} MiB)")
+    if gpu_index == 0 and mem_b < MIN_INTEL_HOST_AVAIL_MIB:
+        raise RuntimeError(f"Intel UMA available host RAM {mem_b} MiB < {MIN_INTEL_HOST_AVAIL_MIB} MiB floor (total={mem_a} MiB)")
+    return {
+        "uptime": uptime_line,
+        "vram_used_mib": mem_a if gpu_index == 1 else max(0, mem_a - mem_b),
+        "vram_free_mib": mem_b,
+        "ram_total_mib": mem_a if gpu_index == 0 else 0,
+        "ram_avail_mib": mem_b if gpu_index == 0 else 0,
+        "active_procs": active_procs,
+    }
+
+
+def ensure_remote_vk_runner(host: str = REMOTE_HOST, force_rebuild: bool = False) -> str:
+    """Copy vk_runner.cpp to remote /tmp and compile with g++ -O2 -std=c++17 -ldl."""
+    assert_safe_target(host, 1)
+    remote_cpp = f"{REMOTE_BIN_DIR}/vk_runner.cpp"
+    remote_bin = f"{REMOTE_BIN_DIR}/vk_runner"
+    if not force_rebuild and host in _RUNNER_READY_HOSTS:
+        return remote_bin
+
+    if force_rebuild:
+        _RUNNER_READY_HOSTS.discard(host)
+
+    local_cpp = Path(__file__).resolve().parent / "vk_runner.cpp"
+    subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", host, f"mkdir -p {REMOTE_BIN_DIR} {REMOTE_SPV_DIR}"],
+        check=True, text=True, capture_output=True,
+    )
+    subprocess.run(
+        ["scp", "-q", str(local_cpp), f"{host}:{remote_cpp}"],
+        check=True, text=True, capture_output=True,
+    )
+    build_cmd = (
+        f"if {'true' if force_rebuild else 'false'} || [ ! -x {remote_bin} ] || [ {remote_cpp} -nt {remote_bin} ]; then "
+        f"g++ -O2 -std=c++17 {remote_cpp} -ldl -o {remote_bin}; fi"
+    )
+    res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, build_cmd], text=True, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Remote vk_runner build failed:\n{res.stderr}\n{res.stdout}")
+    _RUNNER_READY_HOSTS.add(host)
+    return remote_bin
+
+
+def _upload_spv(host: str, spv_path: Path) -> str:
+    remote_spv = f"{REMOTE_SPV_DIR}/{spv_path.name}"
+    local_sz = spv_path.stat().st_size
+    cache_key = (host, spv_path.name, local_sz)
+    if cache_key in _UPLOADED_SPVS:
+        return remote_spv
+
+    chk = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", host, f"[ -s {remote_spv} ] && stat -c %s {remote_spv} || echo 0"],
+        text=True, capture_output=True,
+    )
+    if chk.returncode != 0 or chk.stdout.strip() != str(local_sz):
+        subprocess.run(["scp", "-q", str(spv_path), f"{host}:{remote_spv}"], check=True, text=True, capture_output=True)
+    _UPLOADED_SPVS.add(cache_key)
+    return remote_spv
+
+
+def _inline_safety_prefix(gpu_index: int, max_vram_mib: float) -> str:
+    """Remote shell guard executed in the same SSH call right before vk_runner."""
+    min_free = max(180, int(max_vram_mib) + 30)
+    ps_pipe = _ps_conflict_filter(gpu_index)
+    parts = [
+        f"ACTIVE=$({ps_pipe})",
+        'if [ -n "$ACTIVE" ]; then echo "CONFLICT:$ACTIVE" >&2; exit 91; fi',
+    ]
+    if gpu_index == 1:
+        parts.extend([
+            "EXTRA_APPS=$(nvidia-smi --query-compute-apps=process_name --format=csv,noheader | grep -v '/app/llama-server' || true)",
+            'if [ -n "$EXTRA_APPS" ]; then echo "CONFLICT_APP:$EXTRA_APPS" >&2; exit 91; fi',
+            "FREE_MIB=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -n1 | tr -d ' ')",
+            f'if [ -z "$FREE_MIB" ] || [ "$FREE_MIB" -lt {min_free} ]; then echo "VRAM_LOW:$FREE_MIB" >&2; exit 92; fi',
+        ])
+    else:
+        parts.extend([
+            "AVAIL_MIB=$(free -m | awk '/^Mem:/ {print $7}')",
+            f'if [ -z "$AVAIL_MIB" ] || [ "$AVAIL_MIB" -lt {MIN_INTEL_HOST_AVAIL_MIB} ]; then echo "RAM_LOW:$AVAIL_MIB" >&2; exit 92; fi',
+        ])
+    return "; ".join(parts) + "; "
+
+
+def _runner_op_name(genome: KernelGenome) -> str:
+    return "mul_mat_vecq" if genome.op == "mul_mat_vecq" else "mul_mm"
+
+
+def _runner_flags(genome: KernelGenome, emitted: EmittedShader, prefix: str = "") -> List[str]:
+    is_mmv = genome.op in ("mul_mat_vecq", "mul_mat_vec_fp")
+    req_sg = genome.warp_size if (genome.op == "mul_mm_cm1" or (is_mmv and genome.reduction in ("subgroup_no_shmem", "hybrid"))) else 0
+    full_sg = 1 if (genome.op == "mul_mm_cm1" or (is_mmv and genome.reduction in ("subgroup_no_shmem", "hybrid"))) else 0
+    return [
+        f"--wg-denoms{prefix}", ",".join(str(x) for x in emitted.wg_denoms),
+        f"--spec{prefix}", ",".join(str(x) for x in emitted.spec_constants),
+        f"--req-sg{prefix}", str(req_sg),
+        f"--full-sg{prefix}", str(full_sg),
+    ]
+
+
+def _vk_env_and_device_args(gpu_index: int) -> Tuple[str, List[str]]:
+    """Return loader-isolated ICD env + device match args so libvulkan picks the intended GPU."""
+    if gpu_index == 1:
+        icd = "/usr/share/vulkan/icd.d/nvidia_icd.json"
+        env = f"VK_DRIVER_FILES={icd} VK_ICD_FILENAMES={icd} GGML_VK_VISIBLE_DEVICES=1"
+        return env, ["--device-match", "NVIDIA"]
+    icd = "/usr/share/vulkan/icd.d/intel_icd.json"
+    env = f"VK_DRIVER_FILES={icd} VK_ICD_FILENAMES={icd} GGML_VK_VISIBLE_DEVICES=0"
+    return env, ["--device-match", "Intel"]
+
+
+def run_remote_eval(
+    genome: KernelGenome,
+    emitted: EmittedShader,
+    m: int,
+    n: int,
+    k: int,
+    host: str = REMOTE_HOST,
+    gpu_index: int = 1,
+    max_vram_mib: Optional[float] = None,
+    warmup: int = 2,
+    iters: int = 8,
+    rounds: int = 5,
+    seed: int = 42,
+) -> EvalResult:
+    """Safely evaluate one compiled SPIR-V kernel on remote GPU via vk_runner."""
+    assert_safe_target(host, gpu_index)
+    vram_cap = float(MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB) if max_vram_mib is None else float(max_vram_mib)
+    prof = get_device_profile(genome.device_profile)
+    b_type = mul_mm_b_type(genome, prof)
+    runner_op = _runner_op_name(genome)
+    est_mib = estimate_vram_mib(genome.op, genome.quant_type, m, n, k, b_type=b_type)
+    if est_mib > vram_cap:
+        return EvalResult(False, False, 1.0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, est_mib, (), f"Estimated VRAM {est_mib:.1f} MiB > guard {vram_cap:.1f} MiB")
+
+    remote_bin = ensure_remote_vk_runner(host)
+    remote_spv = _upload_spv(host, emitted.spv_path)
+    vk_env, dev_args = _vk_env_and_device_args(gpu_index)
+
+    args = [
+        remote_bin,
+        "--mode", "eval",
+        "--op", runner_op,
+        "--quant", genome.quant_type,
+        "--b-type", b_type,
+        "--m", str(m), "--n", str(n), "--k", str(k),
+        "--max-vram-mib", f"{vram_cap:.1f}",
+        *dev_args,
+        "--warmup", str(warmup), "--iters", str(iters), "--rounds", str(rounds), "--seed", str(seed),
+        "--spv", remote_spv,
+        *_runner_flags(genome, emitted, ""),
+    ]
+    env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + f"{vk_env} " + " ".join(args)
+    res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
+    if res.returncode == 91:
+        raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
+    if res.returncode == 92:
+        raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
+    if res.returncode != 0:
+        err = res.stderr.strip() or res.stdout.strip()
+        return EvalResult(False, False, 1.0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, est_mib, (), err)
+
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+    dev_name = str(data.get("device_name", ""))
+    expected_tok = "NVIDIA" if gpu_index == 1 else "Intel"
+    if expected_tok.lower() not in dev_name.lower():
+        raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
+    return EvalResult(
+        ok=True,
+        parity_ok=bool(data["parity_ok"]),
+        nmse=float(data["nmse"]),
+        max_abs=float(data["max_abs"]),
+        max_rel=float(data["max_rel"]),
+        nan_inf=int(data["nan_inf"]),
+        reg_count=int(data["reg_count"]),
+        shmem_bytes=int(data["shmem_bytes"]),
+        stack_bytes=int(data["stack_bytes"]),
+        local_mem_bytes=int(data["local_mem_bytes"]),
+        binary_size=int(data["binary_size"]),
+        median_us=float(data["median_us"]),
+        gflops=float(data["gflops"]),
+        vram_peak_mib=float(data["vram_peak_mib"]),
+        samples_us=tuple(float(x) for x in data["samples_us"]),
+        spill_count=int(data.get("spill_count", 0)),
+        fill_count=int(data.get("fill_count", 0)),
+        dispatch_width=int(data.get("dispatch_width", 0)),
+    )
+
+
+def _bootstrap_ci_speedup(samples_a: List[float], samples_b: List[float], seed: int = 1234) -> Tuple[float, float]:
+    """Deterministic percentile CI for speedup_pct over paired ABBA round means."""
+    import random
+
+    if not samples_a or len(samples_a) != len(samples_b):
+        return (0.0, 0.0)
+    rng = random.Random(seed)
+    n = len(samples_a)
+    spds: List[float] = []
+    for _ in range(1000):
+        idxs = [rng.randrange(n) for _ in range(n)]
+        ma = sorted(samples_a[i] for i in idxs)[n // 2]
+        mb = sorted(samples_b[i] for i in idxs)[n // 2]
+        if mb > 0:
+            spds.append((ma - mb) / mb * 100.0)
+    spds.sort()
+    return (spds[25], spds[min(len(spds) - 1, 975)])
+
+
+def run_remote_abba(
+    genome_a: KernelGenome,
+    emitted_a: EmittedShader,
+    genome_b: KernelGenome,
+    emitted_b: EmittedShader,
+    m: int,
+    n: int,
+    k: int,
+    host: str = REMOTE_HOST,
+    gpu_index: int = 1,
+    max_vram_mib: Optional[float] = None,
+    warmup: int = 3,
+    iters: int = 10,
+    rounds: int = 6,
+    seed: int = 42,
+) -> AbbaResult:
+    """Run interleaved A-B-B-A verification + timing on identical GPU buffers."""
+    assert_safe_target(host, gpu_index)
+    vram_cap = float(MAX_RTX2060_VRAM_MIB if gpu_index == 1 else MAX_INTEL_UMA_MIB) if max_vram_mib is None else float(max_vram_mib)
+    prof = get_device_profile(genome_a.device_profile)
+    b_type = mul_mm_b_type(genome_a, prof)
+    est_mib = estimate_vram_mib(genome_a.op, genome_a.quant_type, m, n, k, b_type=b_type)
+    if est_mib > vram_cap:
+        return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, f"VRAM {est_mib:.1f} > {vram_cap:.1f}")
+
+    remote_bin = ensure_remote_vk_runner(host)
+    remote_spv_a = _upload_spv(host, emitted_a.spv_path)
+    remote_spv_b = _upload_spv(host, emitted_b.spv_path)
+    vk_env, dev_args = _vk_env_and_device_args(gpu_index)
+
+    args = [
+        remote_bin,
+        "--mode", "abba",
+        "--op", _runner_op_name(genome_a),
+        "--quant", genome_a.quant_type,
+        "--b-type", b_type,
+        "--m", str(m), "--n", str(n), "--k", str(k),
+        "--max-vram-mib", f"{vram_cap:.1f}",
+        *dev_args,
+        "--warmup", str(warmup), "--iters", str(iters), "--rounds", str(rounds), "--seed", str(seed),
+        "--spv", remote_spv_a,
+        *_runner_flags(genome_a, emitted_a, ""),
+        "--spv-b", remote_spv_b,
+        *_runner_flags(genome_b, emitted_b, "-b"),
+    ]
+    env_cmd = _inline_safety_prefix(gpu_index, vram_cap) + f"{vk_env} " + " ".join(args)
+    res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, env_cmd], text=True, capture_output=True)
+    if res.returncode == 91:
+        raise RuntimeError(f"Conflicting GPU benchmark active on {host}: {res.stderr.strip()}")
+    if res.returncode == 92:
+        raise RuntimeError(f"Memory safety guard failed on {host}: {res.stderr.strip()}")
+    if res.returncode != 0:
+        err = res.stderr.strip() or res.stdout.strip()
+        return AbbaResult(False, False, False, False, 1.0, 1.0, 0.0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, est_mib, err)
+
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+    dev_name = str(data.get("device_name", ""))
+    expected_tok = "NVIDIA" if gpu_index == 1 else "Intel"
+    if expected_tok.lower() not in dev_name.lower():
+        raise RuntimeError(f"Expected {expected_tok} device for gpu_index={gpu_index}, got {dev_name!r}")
+    sa = [float(x) for x in data["samples_a_us"]]
+    sb = [float(x) for x in data["samples_b_us"]]
+    ci_lo, ci_hi = _bootstrap_ci_speedup(sa, sb)
+    a, b = data["a"], data["b"]
+    return AbbaResult(
+        ok=True,
+        a_parity_ok=bool(a["parity_ok"]),
+        b_parity_ok=bool(b["parity_ok"]),
+        ab_parity_ok=bool(data.get("ab_parity_ok", False)),
+        a_nmse=float(a["nmse"]),
+        b_nmse=float(b["nmse"]),
+        max_ab_diff=float(data["max_ab_diff"]),
+        a_reg_count=int(a["reg_count"]),
+        b_reg_count=int(b["reg_count"]),
+        a_shmem_bytes=int(a["shmem_bytes"]),
+        b_shmem_bytes=int(b["shmem_bytes"]),
+        a_median_us=float(a["median_us"]),
+        b_median_us=float(b["median_us"]),
+        a_gflops=float(a["gflops"]),
+        b_gflops=float(b["gflops"]),
+        speedup_pct=float(data["speedup_pct"]),
+        ci95_low_pct=ci_lo,
+        ci95_high_pct=ci_hi,
+        vram_peak_mib=float(data["vram_peak_mib"]),
+        a_spill_count=int(a.get("spill_count", 0)),
+        b_spill_count=int(b.get("spill_count", 0)),
+        a_stack_bytes=int(a.get("stack_bytes", 0)),
+        b_stack_bytes=int(b.get("stack_bytes", 0)),
+        a_dispatch_width=int(a.get("dispatch_width", 0)),
+        b_dispatch_width=int(b.get("dispatch_width", 0)),
+    )
+
+
+def run_remote_z3_proofs(swizzle_specs: List[Dict[str, Any]], host: str = REMOTE_HOST) -> Dict[str, Any]:
+    """Execute Z3 formal proofs on the configured remote SSH host via uv z3-solver (bijection, inverse, physical bounds, fragment contiguity)."""
+    assert_safe_target(host, 1)
+    payload_json = json.dumps(swizzle_specs)
+    remote_script = f"""
+import json, z3
+specs = json.loads({payload_json!r})
+results = []
+for sp in specs:
+    n = int(sp['n_bits'])
+    rows = [int(x) for x in sp['rows']]
+    inv_rows = [int(x) for x in sp['inv_rows']]
+    s = z3.Solver()
+    x1 = z3.BitVec('x1', n)
+    x2 = z3.BitVec('x2', n)
+    def apply_mat(x, mat_rows):
+        out = z3.BitVecVal(0, n)
+        for bi, rm in enumerate(mat_rows):
+            p = z3.BitVecVal(0, n)
+            for j in range(n):
+                if (rm >> j) & 1:
+                    p = p ^ ((x >> j) & z3.BitVecVal(1, n))
+            out = out | (p << bi)
+        return out
+    y1, y2 = apply_mat(x1, rows), apply_mat(x2, rows)
+    s.push()
+    s.add(x1 != x2, y1 == y2)
+    bij = (s.check() == z3.unsat)
+    s.pop()
+
+    s.push()
+    s.add(apply_mat(y1, inv_rows) != x1)
+    inv_ok = (s.check() == z3.unsat)
+    s.pop()
+
+    bounds_ok = True
+    max_rows = sp.get('max_rows')
+    max_cols = sp.get('max_cols')
+    col_bits = sp.get('col_bits')
+    if max_rows is not None and max_cols is not None and col_bits is not None:
+        cb = int(col_bits)
+        row_mask = z3.BitVecVal((1 << (n - cb)) - 1, n)
+        col_mask = z3.BitVecVal((1 << cb) - 1, n)
+        r_in = z3.LShR(x1, cb) & row_mask
+        c_in = x1 & col_mask
+        r_out = z3.LShR(y1, cb) & row_mask
+        c_out = y1 & col_mask
+        s.push()
+        s.add(z3.ULT(r_in, int(max_rows)), z3.ULT(c_in, int(max_cols)))
+        s.add(z3.Or(z3.UGE(r_out, int(max_rows)), z3.UGE(c_out, int(max_cols))))
+        bounds_ok = (s.check() == z3.unsat)
+        s.pop()
+
+    frag_ok = True
+    frag_elems = int(sp.get('frag_elems') or 1)
+    if frag_elems > 1 and col_bits is not None:
+        cb = int(col_bits)
+        col_mask = z3.BitVecVal((1 << cb) - 1, n)
+        row_mask = z3.BitVecVal((1 << (n - cb)) - 1, n)
+        fmask = z3.BitVecVal(frag_elems - 1, n)
+        c_in = x1 & col_mask
+        c_out = y1 & col_mask
+        r_in = z3.LShR(x1, cb) & row_mask
+        r_out = z3.LShR(y1, cb) & row_mask
+        s.push()
+        # Any offset delta inside [0, frag_elems) in the same aligned fragment must preserve exact offset within output fragment and row
+        delta = z3.BitVec('delta', n)
+        x_d = x1 + delta
+        y_d = apply_mat(x_d, rows)
+        c_d_out = y_d & col_mask
+        r_d_out = z3.LShR(y_d, cb) & row_mask
+        s.add((c_in & fmask) == 0, z3.ULT(delta, frag_elems))
+        s.add(z3.Or(r_d_out != r_out, c_d_out != (c_out + delta)))
+        frag_ok = (s.check() == z3.unsat)
+        s.pop()
+
+    results.append({{
+        'name': sp['name'],
+        'n_bits': n,
+        'rows': rows,
+        'inv_rows': inv_rows,
+        'max_rows': max_rows,
+        'max_cols': max_cols,
+        'col_bits': col_bits,
+        'frag_elems': frag_elems,
+        'bijection_unsat': bij,
+        'inverse_unsat': inv_ok,
+        'bounds_unsat': bounds_ok,
+        'frag_contiguity_unsat': frag_ok,
+    }})
+print(json.dumps({{'all_passed': all(r['bijection_unsat'] and r['inverse_unsat'] and r['bounds_unsat'] and r['frag_contiguity_unsat'] for r in results), 'results': results}}))
+"""
+    cmd = ["/usr/local/bin/uv", "run", "--no-project", "--with", "z3-solver", "python3", "-"]
+    res = subprocess.run(["ssh", "-o", "BatchMode=yes", host, *cmd], input=remote_script, text=True, capture_output=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Remote Z3 proof run failed: {res.stderr.strip()}")
+    return json.loads(res.stdout.strip().splitlines()[-1])

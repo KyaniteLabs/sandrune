@@ -1,0 +1,405 @@
+"""Command-line interface for Sandrune-Evolve GF(2) & Constrained MAP-Elites engine."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+from .device_profiles import DEVICE_PROFILES, get_device_profile
+from .gf2_layout import (
+    CuTeSwizzle,
+    GeneralShearGF2,
+    GF2Matrix,
+    WarpLanePermGF2,
+    simulate_shmem_bank_conflicts,
+    verify_layout_bijection_and_bounds,
+)
+from .glsl_emitter import emit_and_compile
+from .hardware_eval import assert_safe_target, estimate_vram_mib, run_remote_z3_proofs
+from .kernel_space import KernelGenome, baseline_genome, is_falsified_on_device
+from .map_elites import (
+    DEFAULT_ARCHIVE_PATH,
+    ConstrainedMapElitesArchive,
+    run_evolution_campaign,
+    run_static_prefilter_sweep,
+)
+from .static_prefilter import static_prefilter
+
+DEFAULT_RECEIPTS_DIR = Path(__file__).resolve().parent / "receipts"
+DEFAULT_Z3_RECEIPT_PATH = DEFAULT_RECEIPTS_DIR / "z3_gf2_proofs.json"
+
+
+def _collect_archive_gf2_specs(archive: ConstrainedMapElitesArchive) -> List[Dict[str, Any]]:
+    """Collect unique physical-bounded GF(2) layouts referenced across an archive for Z3 verification."""
+    specs_by_key: Dict[str, Dict[str, Any]] = {}
+
+    def _add_mat(
+        name: str,
+        mat: GF2Matrix,
+        max_rows: Optional[int] = None,
+        max_cols: Optional[int] = None,
+        col_bits: Optional[int] = None,
+        frag_elems: int = 1,
+    ) -> None:
+        key = f"{mat.n_bits}:{','.join(str(x) for x in mat.rows)}:{max_rows}:{max_cols}:{col_bits}:{frag_elems}"
+        if key in specs_by_key:
+            return
+        inv = mat.inverse()
+        specs_by_key[key] = {
+            "name": name,
+            "n_bits": mat.n_bits,
+            "rows": list(mat.rows),
+            "inv_rows": list(inv.rows),
+            "max_rows": max_rows,
+            "max_cols": max_cols,
+            "col_bits": col_bits,
+            "frag_elems": frag_elems,
+        }
+
+    # Include canonical reference swizzles and permutations with exact physical tile bounds
+    _add_mat("cute_swizzle_3_0_1_64x32", CuTeSwizzle(3, 0, 1, 6, 4).to_matrix(), max_rows=64, max_cols=16, col_bits=4, frag_elems=1)
+    _add_mat("cute_swizzle_coopmat_a_1_3_4_128x64", CuTeSwizzle(1, 3, 4, 7, 5).to_matrix(), max_rows=128, max_cols=32, col_bits=5, frag_elems=8)
+    _add_mat("cute_swizzle_coopmat_b_1_4_4_64x128", CuTeSwizzle(1, 4, 4, 6, 7).to_matrix(), max_rows=64, max_cols=128, col_bits=7, frag_elems=16)
+    _add_mat("lane_perm_xor_0_2_w32", WarpLanePermGF2.xor_swap_groups(5, 1, 0, 2).matrix, max_rows=1, max_cols=32, col_bits=5, frag_elems=1)
+    _add_mat("lane_perm_xor_1_3_w32", WarpLanePermGF2.xor_swap_groups(5, 1, 1, 3).matrix, max_rows=1, max_cols=32, col_bits=5, frag_elems=1)
+
+    def _collect_genome(g: KernelGenome, source_tag: str = "") -> None:
+        pfx = f"{g.device_profile}_{source_tag}" if source_tag else g.device_profile
+        if g.swizzle_a is not None and (isinstance(g.swizzle_a, GeneralShearGF2) or g.swizzle_a.b_bits > 0):
+            mat_a = g.swizzle_a.to_matrix()
+            if not mat_a.is_identity():
+                frag_a = max(1, g.tk // 2) if g.op == "mul_mm_cm1" else 1
+                nm = f"{pfx}_{g.op}_swz_a_{g.swizzle_a.b_bits}_{g.swizzle_a.m_base}_{g.swizzle_a.s_shift}_{g.bm}x{g.bk}" if isinstance(g.swizzle_a, CuTeSwizzle) else f"{pfx}_shear_a_{g.bm}x{g.bk}"
+                _add_mat(nm, mat_a, max_rows=g.bm, max_cols=g.bk // 2, col_bits=g.swizzle_a.col_bits, frag_elems=frag_a)
+        if g.swizzle_b is not None and (isinstance(g.swizzle_b, GeneralShearGF2) or g.swizzle_b.b_bits > 0):
+            mat_b = g.swizzle_b.to_matrix()
+            if not mat_b.is_identity():
+                is_rm = (g.op == "mul_mm_cm1" and g.b_row_major == 1)
+                max_rb = g.bk if is_rm else g.bn
+                max_cb = g.bn if is_rm else (g.bk // 2)
+                frag_b = max(1, g.tn) if is_rm else 1
+                nm = f"{pfx}_{g.op}_swz_b_{g.swizzle_b.b_bits}_{g.swizzle_b.m_base}_{g.swizzle_b.s_shift}_{max_rb}x{max_cb}" if isinstance(g.swizzle_b, CuTeSwizzle) else f"{pfx}_shear_b_{max_rb}x{max_cb}"
+                _add_mat(nm, mat_b, max_rows=max_rb, max_cols=max_cb, col_bits=g.swizzle_b.col_bits, frag_elems=frag_b)
+        if g.lane_perm is not None and not g.lane_perm.matrix.is_identity():
+            rmask = "_".join(str(x) for x in g.lane_perm.matrix.rows)
+            _add_mat(f"{pfx}_lane_perm_w{g.warp_size}_r{rmask}", g.lane_perm.matrix, max_rows=1, max_cols=g.warp_size, col_bits=g.lane_perm.lane_bits, frag_elems=1)
+
+    for grid in archive.regimes.values():
+        for ent in grid.values():
+            _collect_genome(ent.genome)
+
+    for rcpt in archive.abba_receipts.values():
+        for lbl, gd in (
+            ("base", (rcpt.get("baseline") or {}).get("genome")),
+            ("me", (rcpt.get("map_elites_best") or {}).get("genome")),
+            ("rnd", (rcpt.get("random_search_control") or {}).get("best_genome")),
+        ):
+            if gd:
+                _collect_genome(KernelGenome.from_dict(gd), source_tag=lbl)
+
+    return list(specs_by_key.values())
+
+
+def _cmd_self_test(_args: argparse.Namespace) -> int:
+    # 1. GF(2) algebra & bank conflict simulation
+    tur = get_device_profile("nvidia_turing")
+    agx = get_device_profile("apple_agx_m1")
+
+    lin = CuTeSwizzle(0, 0, 0, 5, 5)
+    swz = CuTeSwizzle(5, 0, 0, 5, 5)
+    swz3 = CuTeSwizzle(3, 0, 1, 5, 5)
+    rep_lin = simulate_shmem_bank_conflicts(lin, tur, 32, 32, 32, 4, vec_elems=1)
+    rep_swz = simulate_shmem_bank_conflicts(swz, tur, 32, 32, 32, 4, vec_elems=1)
+    rep_swz3 = simulate_shmem_bank_conflicts(swz3, tur, 32, 32, 32, 4, vec_elems=1)
+    assert rep_lin.read_conflicts > 0, "Expected linear PAD=0 bank conflicts on NVIDIA Turing"
+    assert rep_swz.read_conflicts == 0 and rep_swz.write_conflicts == 0, "Expected CuTeSwizzle(5,0,0) to eliminate conflicts"
+    assert rep_swz3.read_conflicts < rep_lin.read_conflicts, "Expected CuTeSwizzle(3,0,1) to reduce conflicts"
+    assert verify_layout_bijection_and_bounds(swz, use_z3=False).passed
+    assert verify_layout_bijection_and_bounds(swz3, use_z3=False).passed
+
+    # Confirm AGX known-falsified SLM swizzle is rejected
+    bad_agx = baseline_genome(agx, "mul_mm_cm1", "q4_K", 4096, 512, 14336)
+    from dataclasses import replace
+
+    bad_agx_swz = replace(bad_agx, swizzle_a=CuTeSwizzle(1, 3, 4, 7, 5), origin="bad_agx_test")
+    assert is_falsified_on_device(bad_agx_swz, agx) is not None, "AGX swizzle falsification rule failed"
+
+    # 2. Target safety & <150 MiB VRAM guard
+    for bad_host in ("blocked-host", "localhost", "127.0.0.1", ""):
+        try:
+            assert_safe_target(bad_host, 1)
+            raise AssertionError(f"Expected target guard failure for {bad_host}")
+        except RuntimeError:
+            pass
+    assert estimate_vram_mib("mul_mm_cm1", "q4_K", 4096, 512, 14336) < 150.0
+    assert estimate_vram_mib("mul_mm_cm1", "f16", 4096, 512, 14336) > 150.0
+
+    # 3. Multi-vendor static prefilter + glslc/spirv-val baseline smoke across all 7 profiles
+    smoke_ok = 0
+    for name, prof in DEVICE_PROFILES.items():
+        if prof.coopmat_support:
+            pairs = [("mul_mm_cm1", "q4_K", 4096, 512, 14336), ("mul_mat_vecq", "q8_0", 4096, 1, 14336)]
+        elif prof.is_cpu:
+            pairs = [("mul_mm_scalar", "q4_K", 4096, 512, 14336), ("mul_mat_vec_fp", "f16", 4096, 1, 14336)]
+        else:
+            pairs = [("mul_mm_scalar", "q4_K", 4096, 512, 14336), ("mul_mat_vecq", "q8_0", 4096, 1, 14336)]
+        for op, qt, m, n, k in pairs:
+            g = baseline_genome(prof, op, qt, m, n, k)
+            req_zero = not (prof.is_intel and not prof.coopmat_support and op == "mul_mm_scalar")
+            v = static_prefilter(g, prof, m, n, k, compile_spirv=True, require_zero_spills=req_zero)
+            assert v.passed, f"Prefilter failed on {name}/{op}/{qt}: {v.reason}"
+            em = v.emitted if v.emitted is not None else emit_and_compile(g, prof)
+            assert em.spirv_valid, f"SPIR-V invalid on {name}/{op}/{qt}: {em.validation_msg}"
+            smoke_ok += 1
+
+    print(
+        f"SELF-TEST PASS: bank_conflicts(lin={rep_lin.read_conflicts} -> swz={rep_swz.read_conflicts}), "
+        f"agx_guard=OK, fleet_guard=OK, profiles={len(DEVICE_PROFILES)}/{len(DEVICE_PROFILES)}, "
+        f"spirv_validated={smoke_ok}"
+    )
+    return 0
+
+
+def _cmd_prefilter_sweep(args: argparse.Namespace) -> int:
+    archive_path = Path(args.archive)
+    archive = ConstrainedMapElitesArchive.load(archive_path) if archive_path.is_file() and not args.fresh else ConstrainedMapElitesArchive()
+
+    dev_names = [d.strip() for d in args.devices.split(",") if d.strip()] if args.devices else list(DEVICE_PROFILES.keys())
+    results: List[Dict[str, Any]] = []
+
+    for dev_name in dev_names:
+        prof = get_device_profile(dev_name)
+        regimes: List[tuple[str, str, int, int, int]] = []
+        if prof.coopmat_support:
+            regimes.extend([
+                ("mul_mm_cm1", "q4_K", 4096, 512, 14336),
+                ("mul_mm_cm1", "q4_K", 4096, 32, 14336),
+                ("mul_mm_cm1", "q8_0", 4096, 512, 14336),
+                ("mul_mat_vecq", "q4_K", 4096, 1, 14336),
+                ("mul_mat_vecq", "q8_0", 4096, 1, 14336),
+            ])
+        elif prof.is_cpu:
+            regimes.extend([
+                ("mul_mm_scalar", "q4_K", 4096, 512, 14336),
+                ("mul_mat_vec_fp", "q4_0", 4096, 1, 14336),
+                ("mul_mat_vec_fp", "f16", 4096, 1, 14336),
+            ])
+        else:
+            regimes.extend([
+                ("mul_mm_scalar", "q4_K", 4096, 64, 4096),
+                ("mul_mat_vecq", "q4_K", 4096, 1, 14336),
+                ("mul_mat_vecq", "q8_0", 4096, 1, 14336),
+            ])
+        if not prof.is_cpu:
+            regimes.append(("mul_mat_vec_fp", "f16", 4096, 1, 14336))
+
+        for op, qt, m, n, k in regimes:
+            res = run_static_prefilter_sweep(
+                archive, prof, op, qt, m=m, n=n, k=k, compile_spirv=(not args.no_spirv)
+            )
+            results.append(res)
+            print(
+                f"SWEEP {res['regime']}: cands={res['total_candidates']} "
+                f"passed={res['prefilter_passed']} cells={res['archive_cells']}"
+            )
+
+    archive.save(archive_path)
+
+    z3_summary: Optional[Dict[str, Any]] = None
+    if args.z3_remote:
+        specs = _collect_archive_gf2_specs(archive)
+        z3_summary = run_remote_z3_proofs(specs)
+        DEFAULT_RECEIPTS_DIR.mkdir(parents=True, exist_ok=True)
+        DEFAULT_Z3_RECEIPT_PATH.write_text(json.dumps(z3_summary, indent=2), encoding="utf-8")
+        passed_cnt = sum(
+            1 for r in z3_summary["results"]
+            if r["bijection_unsat"] and r["inverse_unsat"] and r.get("bounds_unsat", True) and r.get("frag_contiguity_unsat", True)
+        )
+        print(f"REMOTE Z3 GF(2) PROOFS: {passed_cnt}/{len(z3_summary['results'])} all_passed={z3_summary['all_passed']} -> {DEFAULT_Z3_RECEIPT_PATH}")
+        if not z3_summary["all_passed"]:
+            return 1
+
+    print(f"Saved multi-vendor archive ({len(archive.regimes)} regimes) to {archive_path}")
+    return 0
+
+
+def _cmd_evolve(args: argparse.Namespace) -> int:
+    archive_path = Path(args.archive)
+    archive = ConstrainedMapElitesArchive.load(archive_path)
+    prof = get_device_profile(args.device)
+    receipt = run_evolution_campaign(
+        archive=archive,
+        profile=prof,
+        op=args.op,
+        quant_type=args.quant,
+        m=args.m,
+        n=args.n,
+        k=args.k,
+        budget=args.budget,
+        gpu_index=args.gpu_index,
+        seed=args.seed,
+        compare_random=(not args.no_random),
+        iters=args.iters,
+        rounds=args.rounds,
+        abba_rounds=args.abba_rounds,
+        archive_path=archive_path,
+    )
+    archive.save(archive_path)
+    print(json.dumps(receipt, indent=2))
+    return 0
+
+
+def _cmd_archive_report(args: argparse.Namespace) -> int:
+    archive_path = Path(args.archive)
+    archive = ConstrainedMapElitesArchive.load(archive_path)
+    if not archive.regimes:
+        print(f"Archive empty at {archive_path}")
+        return 0
+    print(f"Sandrune-Evolve Archive: {archive_path} ({len(archive.regimes)} regimes, {len(archive.abba_receipts)} ABBA campaigns)")
+    for rkey in sorted(archive.regimes):
+        best = archive.best_entry(rkey)
+        cells = len(archive.populated_entries(rkey))
+        if best is None:
+            print(f"  {rkey}: cells={cells} no feasible elite")
+            continue
+        g = best.genome
+        geom = f"bm={g.bm} bn={g.bn} bk={g.bk} wm={g.wm} wn={g.wn} pad={g.shmem_pad} u4={g.use_uvec4_q4k_a}" if g.op.startswith("mul_mm") else f"bs={g.block_size} rows={g.num_rows} red={g.reduction} ku={g.k_unroll} hoist={g.use_hoist}"
+        print(
+            f"  {rkey}: kind={best.eval_kind} cells={cells} occ={best.occupancy:.2f} "
+            f"regs={best.reg_count} shmem={best.shmem_bytes} fit={best.fitness:.2f} ({geom})"
+        )
+        rcpt = archive.abba_receipts.get(rkey)
+        if rcpt:
+            me_abba = rcpt.get("map_elites_abba")
+            rnd = rcpt.get("random_search_control") or {}
+            rnd_abba = rnd.get("abba_vs_baseline") or {}
+            spd = me_abba["speedup_pct"] if me_abba else 0.0
+            ci = f"[{me_abba['ci95_low_pct']:.1f}%, {me_abba['ci95_high_pct']:.1f}%]" if me_abba else "N/A"
+            rnd_spd = rnd_abba.get("speedup_pct", 0.0) if rnd_abba else 0.0
+            print(f"     ABBA vs baseline: {spd:+.2f}% CI95={ci} | Random Search best: {rnd_spd:+.2f}%")
+    return 0
+
+
+def _cmd_verify_z3(args: argparse.Namespace) -> int:
+    archive_path = Path(args.archive)
+    archive = ConstrainedMapElitesArchive.load(archive_path)
+    specs = _collect_archive_gf2_specs(archive)
+    z3_summary = run_remote_z3_proofs(specs)
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(z3_summary, indent=2), encoding="utf-8")
+    passed_cnt = sum(
+        1 for r in z3_summary["results"]
+        if r["bijection_unsat"] and r["inverse_unsat"] and r.get("bounds_unsat", True) and r.get("frag_contiguity_unsat", True)
+    )
+    print(f"REMOTE Z3 GF(2) PROOFS: {passed_cnt}/{len(z3_summary['results'])} all_passed={z3_summary['all_passed']} -> {out_path}")
+    return 0 if z3_summary.get("all_passed", False) else 1
+
+
+def _cmd_export_patch(args: argparse.Namespace) -> int:
+    from .export_patch import (
+        DEFAULT_INTEL_PATCH_PATH,
+        DEFAULT_PATCH_PATH,
+        export_intel_gen9_patch,
+        export_turing_patch,
+    )
+
+    if args.device == "intel_uhd_gen9":
+        out_p = Path(args.out) if args.out else DEFAULT_INTEL_PATCH_PATH
+        out_path = export_intel_gen9_patch(archive_path=Path(args.archive), out_patch=out_p)
+    else:
+        out_p = Path(args.out) if args.out else DEFAULT_PATCH_PATH
+        out_path = export_turing_patch(archive_path=Path(args.archive), out_patch=out_p)
+    print(f"Exported localized patch to {out_path}")
+    return 0
+
+
+def _cmd_verify_kill_gate(args: argparse.Namespace) -> int:
+    from .verify_kill_gate import (
+        DEFAULT_INTEL_PATCH_PATH,
+        DEFAULT_INTEL_RECEIPT_PATH,
+        DEFAULT_PATCH_PATH,
+        DEFAULT_RECEIPT_PATH,
+        run_intel_kill_gate_verification,
+        run_kill_gate_verification,
+    )
+
+    if args.device == "intel_uhd_gen9":
+        receipt = run_intel_kill_gate_verification(
+            patch_path=Path(args.patch) if args.patch else DEFAULT_INTEL_PATCH_PATH,
+            receipt_path=Path(args.receipt) if args.receipt else DEFAULT_INTEL_RECEIPT_PATH,
+            skip_build=args.skip_build,
+        )
+    else:
+        receipt = run_kill_gate_verification(
+            patch_path=Path(args.patch) if args.patch else DEFAULT_PATCH_PATH,
+            receipt_path=Path(args.receipt) if args.receipt else DEFAULT_RECEIPT_PATH,
+            skip_build=args.skip_build,
+        )
+    print(json.dumps(receipt, indent=2))
+    return 0 if receipt.get("kill_gate_passed", False) else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="python3 -m tools.sandrune.evolve", description="Sandrune-Evolve GF(2) + Constrained MAP-Elites engine")
+    sub = p.add_subparsers(dest="subcommand", required=True)
+
+    sp_st = sub.add_parser("self-test", help="Run local GF(2), prefilter, fleet-guard, and SPIR-V validation self-tests")
+    sp_st.set_defaults(func=_cmd_self_test)
+
+    sp_sw = sub.add_parser("prefilter-sweep", help="Run multi-vendor static + GF(2) prefilter sweep across all profiles")
+    sp_sw.add_argument("--archive", default=str(DEFAULT_ARCHIVE_PATH))
+    sp_sw.add_argument("--devices", default="", help="Comma-separated device profiles (default: all)")
+    sp_sw.add_argument("--fresh", action="store_true", help="Ignore existing archive")
+    sp_sw.add_argument("--no-spirv", action="store_true", help="Skip glslc/spirv-val during sweep")
+    sp_sw.add_argument("--z3-remote", action="store_true", help="Run remote Z3 proofs over GF(2) layouts on configured SANDRUNE_EVOLVE_HOST")
+    sp_sw.set_defaults(func=_cmd_prefilter_sweep)
+
+    sp_ev = sub.add_parser("evolve", help="Run live constrained MAP-Elites + equal-budget random search campaign")
+    sp_ev.add_argument("--archive", default=str(DEFAULT_ARCHIVE_PATH))
+    sp_ev.add_argument("--device", default="nvidia_turing")
+    sp_ev.add_argument("--op", required=True)
+    sp_ev.add_argument("--quant", required=True)
+    sp_ev.add_argument("--m", type=int, default=4096)
+    sp_ev.add_argument("--n", type=int, default=512)
+    sp_ev.add_argument("--k", type=int, default=14336)
+    sp_ev.add_argument("--budget", type=int, default=16)
+    sp_ev.add_argument("--gpu-index", type=int, default=1)
+    sp_ev.add_argument("--seed", type=int, default=42)
+    sp_ev.add_argument("--iters", type=int, default=10)
+    sp_ev.add_argument("--rounds", type=int, default=5)
+    sp_ev.add_argument("--abba-rounds", type=int, default=6)
+    sp_ev.add_argument("--no-random", action="store_true")
+    sp_ev.set_defaults(func=_cmd_evolve)
+
+    sp_rep = sub.add_parser("archive-report", help="Summarize populated archive and ABBA receipts")
+    sp_rep.add_argument("--archive", default=str(DEFAULT_ARCHIVE_PATH))
+    sp_rep.set_defaults(func=_cmd_archive_report)
+
+    sp_exp = sub.add_parser("export-patch", help="Export localized C++/GLSL patch from winning archive entries")
+    sp_exp.add_argument("--device", default="nvidia_turing", choices=["nvidia_turing", "intel_uhd_gen9"])
+    sp_exp.add_argument("--archive", default=str(DEFAULT_ARCHIVE_PATH))
+    sp_exp.add_argument("--out", default="")
+    sp_exp.set_defaults(func=_cmd_export_patch)
+
+    sp_z3 = sub.add_parser("verify-z3", help="Run remote Z3 4-theorem proofs over all archive + control GF(2) layouts")
+    sp_z3.add_argument("--archive", default=str(DEFAULT_ARCHIVE_PATH))
+    sp_z3.add_argument("--out", default=str(DEFAULT_Z3_RECEIPT_PATH))
+    sp_z3.set_defaults(func=_cmd_verify_z3)
+
+    sp_kg = sub.add_parser("verify-kill-gate", help="Apply patch to remote /tmp sandbox, build test-backend-ops, and run Kill Gate verification")
+    sp_kg.add_argument("--device", default="nvidia_turing", choices=["nvidia_turing", "intel_uhd_gen9"])
+    sp_kg.add_argument("--patch", default="")
+    sp_kg.add_argument("--receipt", default="")
+    sp_kg.add_argument("--skip-build", action="store_true")
+    sp_kg.set_defaults(func=_cmd_verify_kill_gate)
+
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))

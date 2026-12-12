@@ -1,0 +1,968 @@
+"""Localized C++/GLSL patch exporter for verified Sandrune-Evolve winners."""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .device_profiles import get_device_profile
+from .kernel_space import KernelGenome, baseline_genome
+from .map_elites import (
+    DEFAULT_ARCHIVE_PATH,
+    ConstrainedMapElitesArchive,
+    regime_key,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_PATCH_PATH = Path(__file__).resolve().parent / "patches" / "rtx2060_evolved_winners.patch"
+DEFAULT_INTEL_PATCH_PATH = Path(__file__).resolve().parent / "patches" / "intel_uhd_gen9_evolved_winners.patch"
+
+
+def _ensure_ascii(text: str, label: str) -> None:
+    for idx, ch in enumerate(text):
+        if ord(ch) >= 128:
+            raise ValueError(f"Non-ASCII char {ch!r} in {label} at offset {idx}")
+
+
+def _unified_diff(rel_path: str, old_text: str, new_text: str) -> str:
+    if old_text == new_text:
+        return ""
+    lines = list(
+        difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"a/{rel_path}",
+            tofile=f"b/{rel_path}",
+            n=3,
+        )
+    )
+    return "".join(lines)
+
+
+def select_device_winner(
+    archive: ConstrainedMapElitesArchive,
+    device_name: str,
+    op: str,
+    quant: str,
+    m: int,
+    n: int,
+    k: int,
+    min_speedup_pct: float = 5.0,
+) -> Optional[Tuple[KernelGenome, float, float, str]]:
+    """
+    Strictly require an ABBA-verified receipt bound to the SAME genome ID, full differential
+    parity (a_parity_ok && b_parity_ok && ab_parity_ok), completed equal-budget random
+    search control, and speedup_pct >= min_speedup_pct beating random search.
+    Returns (winner_genome, abba_speedup_pct, rnd_speedup_pct, regime_key) or None.
+    """
+    rk = regime_key(device_name, op, quant, m, n, k)
+    rcpt = archive.abba_receipts.get(rk)
+    if not rcpt:
+        return None
+    ma = rcpt.get("map_elites_abba")
+    rnd = rcpt.get("random_search_control") or {}
+    if not ma or not rnd.get("completed", False):
+        return None
+    if not (ma.get("ok") and ma.get("a_parity_ok") and ma.get("b_parity_ok") and ma.get("ab_parity_ok")):
+        return None
+
+    me_best_dict = rcpt.get("map_elites_best") or {}
+    me_genome_dict = me_best_dict.get("genome")
+    if not me_genome_dict:
+        return None
+    winner = KernelGenome.from_dict(me_genome_dict)
+
+    prof = get_device_profile(device_name)
+    base = baseline_genome(prof, op, quant, m, n, k)
+    if winner.genome_id() == base.genome_id():
+        return None
+
+    e2e_kg = rcpt.get("e2e_kill_gate")
+    if isinstance(e2e_kg, dict) and e2e_kg.get("genome_id") == winner.genome_id() and e2e_kg.get("passed") is False:
+        return None
+
+    # Bind archive elite ID cleanly when archive regime contains matching hardware entry
+    arch_best = archive.best_entry(rk, feasible_only=True)
+    if arch_best is not None and arch_best.eval_kind == "hardware":
+        if arch_best.genome.genome_id() != winner.genome_id():
+            return None
+
+    spd = float(ma.get("speedup_pct", 0.0))
+    rnd_abba = rnd.get("abba_vs_baseline") or {}
+    rnd_spd = float(rnd_abba.get("speedup_pct", 0.0)) if rnd_abba else 0.0
+    if spd < min_speedup_pct or spd <= rnd_spd:
+        return None
+    return winner, spd, rnd_spd, rk
+
+
+def select_turing_winner(
+    archive: ConstrainedMapElitesArchive,
+    op: str,
+    quant: str,
+    m: int,
+    n: int,
+    k: int,
+    min_speedup_pct: float = 5.0,
+) -> Optional[Tuple[KernelGenome, float, float, str]]:
+    return select_device_winner(archive, "nvidia_turing", op, quant, m, n, k, min_speedup_pct=min_speedup_pct)
+
+
+def select_intel_gen9_winner(
+    archive: ConstrainedMapElitesArchive,
+    op: str,
+    quant: str,
+    m: int,
+    n: int,
+    k: int,
+    min_speedup_pct: float = 5.0,
+) -> Optional[Tuple[KernelGenome, float, float, str]]:
+    return select_device_winner(archive, "intel_uhd_gen9", op, quant, m, n, k, min_speedup_pct=min_speedup_pct)
+
+
+def get_verified_intel_gen9_winners(
+    archive: ConstrainedMapElitesArchive,
+    min_speedup_pct: float = 5.0,
+) -> Dict[str, Tuple[KernelGenome, float, float, str]]:
+    """Return all hardware-verified Intel UHD Gen9 winners across target regimes."""
+    specs = [
+        ("mm_m_q4k", "mul_mm_scalar", "q4_K", 4096, 64, 4096),
+        ("mm_s_q4k", "mul_mm_scalar", "q4_K", 4096, 32, 4096),
+        ("mm_m_f16", "mul_mm_scalar", "f16", 4096, 64, 4096),
+    ]
+    out: Dict[str, Tuple[KernelGenome, float, float, str]] = {}
+    for slot, op, qt, m, n, k in specs:
+        res = select_intel_gen9_winner(archive, op, qt, m, n, k, min_speedup_pct=min_speedup_pct)
+        if res is not None:
+            out[slot] = res
+    return out
+
+
+def get_verified_turing_winners(
+    archive: ConstrainedMapElitesArchive,
+    min_speedup_pct: float = 5.0,
+) -> Dict[str, Tuple[KernelGenome, float, float, str]]:
+    """Return all hardware-verified NVIDIA Turing winners across target regimes."""
+    specs = [
+        ("mm_l", "mul_mm_cm1", "q4_K", 4096, 512, 14336),
+        ("mm_m", "mul_mm_cm1", "q4_K", 4096, 64, 14336),
+        ("mm_n32", "mul_mm_cm1", "q4_K", 4096, 32, 14336),
+        ("mm_n16", "mul_mm_cm1", "q4_K", 4096, 16, 14336),
+        ("mv_q8", "mul_mat_vecq", "q8_0", 4096, 1, 14336),
+        ("mv_q4k_n1", "mul_mat_vecq", "q4_K", 4096, 1, 14336),
+        ("mv_q4k_n4", "mul_mat_vecq", "q4_K", 4096, 4, 14336),
+    ]
+    out: Dict[str, Tuple[KernelGenome, float, float, str]] = {}
+    for slot, op, qt, m, n, k in specs:
+        res = select_turing_winner(archive, op, qt, m, n, k, min_speedup_pct=min_speedup_pct)
+        if res is not None:
+            out[slot] = res
+    return out
+
+
+def _patch_ggml_vulkan_cpp(
+    cpp_src: str,
+    winners: Dict[str, Tuple[KernelGenome, float, float, str]],
+) -> str:
+    src = cpp_src
+
+    # 1. Inject localized NVIDIA_TURING warptile overrides before Honeykrisp section
+    turing_tile_lines: List[str] = []
+    mm_l = winners.get("mm_l")
+    mm_m = winners.get("mm_m")
+    if mm_l is not None:
+        g, spd, _, _ = mm_l
+        turing_tile_lines.extend([
+            f"        // Evolved by Sandrune-Evolve (ABBA +{spd:.2f}% on RTX 2060):",
+            f"        l_warptile_mmq   = {{ {g.block_size}, {g.bm}, {g.bn}, {g.bk}, {g.wm}, {g.wn}, {g.wmiter}, tm_l, tn_l, tk_l, {g.warp_size} }};",
+            f"        l_mmq_wg_denoms  = {{ {g.bm}, {g.bn}, 1 }};",
+            f"        l_align          = {max(g.bk, 32)};",
+        ])
+    if mm_m is not None:
+        g, spd, _, _ = mm_m
+        turing_tile_lines.extend([
+            f"        // Evolved medium tile (+{spd:.2f}% on RTX 2060):",
+            f"        m_warptile_mmq   = {{ {g.block_size}, {g.bm}, {g.bn}, {g.bk}, {g.wm}, {g.wn}, {g.wmiter}, tm_m, tn_m, tk_m, {g.warp_size} }};",
+            f"        m_mmq_wg_denoms  = {{ {g.bm}, {g.bn}, 1 }};",
+        ])
+    if turing_tile_lines:
+        anchor = "        if (ggml_vk_is_honeykrisp(device->driver_id) && !ggml_vk_agx_tuning_disabled()) {"
+        assert anchor in src, "Cannot locate honeykrisp tuning anchor in ggml-vulkan.cpp"
+        block = (
+            "        if (!ggml_vk_agx_tuning_disabled() &&\n"
+            "            device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+            "            device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
+            "            device->coopmat_support) {\n"
+            + "\n".join(turing_tile_lines)
+            + "\n        }\n\n"
+            + anchor
+        )
+        src = src.replace(anchor, block, 1)
+
+    # 2. Inject narrow-N coopmat tile overrides strictly gated to NVIDIA_TURING Q4_K
+    mm_n32 = winners.get("mm_n32")
+    mm_n16 = winners.get("mm_n16")
+    if mm_n32 is not None or mm_n16 is not None:
+        n_anchor = (
+            "        const uint32_t wm = subgroup_size > 32 ? 32 : 16;\n"
+            "        const uint32_t wn = std::min(bn, subgroup_size > 64 ? 32u : 16u);\n"
+            "        const uint32_t subgroup_count = (bm / wm) * (bn / wn);\n"
+            "        const uint32_t workgroup_size = subgroup_count * subgroup_size;"
+        )
+        assert n_anchor in src, "Cannot locate add_narrow_n_cm1_tile anchor in ggml-vulkan.cpp"
+        overrides: List[str] = []
+        for target_bn, pair in ((32, mm_n32), (16, mm_n16)):
+            if pair is None:
+                continue
+            g, spd, _, _ = pair
+            overrides.append(
+                f"        if (bn == {target_bn}u && type == GGML_TYPE_Q4_K && !ggml_vk_agx_tuning_disabled() &&\n"
+                f"            device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+                f"            device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
+                f"            subgroup_size == {g.warp_size}u && tm == {g.tm}u && tn == {g.tn}u && tk == {g.tk}u &&\n"
+                f"            ggml_vk_matmul_shmem_support(device, {{ {g.block_size}, {g.bm}, {g.bn}, {g.bk}, {g.wm}, {g.wn}, {g.wmiter}, tm, tn, tk, {g.warp_size} }}, false, type)) {{\n"
+                f"            // Evolved narrow_n{target_bn} by Sandrune-Evolve (ABBA +{spd:.2f}% on RTX 2060)\n"
+                f"            configs.push_back({{ {{ {g.block_size}, {g.bm}, {g.bn}, {g.bk}, {g.wm}, {g.wn}, {g.wmiter}, tm, tn, tk, {g.warp_size} }}, {{ {g.bm}, {g.bn}, 1 }}, {max(g.bk, 32)}u, {g.bn}u }});\n"
+                f"            return;\n"
+                f"        }}"
+            )
+        src = src.replace(n_anchor, "\n".join(overrides) + "\n" + n_anchor, 1)
+
+    # 3. Localized mul_mat_vecq rows override strictly scoped to NVIDIA_TURING
+    mv_q8 = winners.get("mv_q8")
+    mv_q4k_n1 = winners.get("mv_q4k_n1")
+    mv_q4k_n4 = winners.get("mv_q4k_n4")
+
+    q8_rows = mv_q8[0].num_rows if (mv_q8 is not None and mv_q8[0].num_rows != 1) else None
+    q4k_n1_rows = mv_q4k_n1[0].num_rows if (mv_q4k_n1 is not None and mv_q4k_n1[0].num_rows != 4) else None
+    q4k_n4_rows = mv_q4k_n4[0].num_rows if (mv_q4k_n4 is not None and mv_q4k_n4[0].num_rows != 4) else None
+
+    if q8_rows is not None or q4k_n1_rows is not None or q4k_n4_rows is not None:
+        old_rows = (
+            "                    if (nv_turing_plus_dmmv) {\n"
+            "                        // Empirically tuned on Turing (RTX 2060): amortizes Q8_1 loads across rows\n"
+            "                        // (+13%..+58% n=1, +42% K=4096, 2.16x..2.17x n=4..8 batched decode).\n"
+            "                        if (shader.type == GGML_TYPE_Q4_K || shader.type == GGML_TYPE_Q5_K ||\n"
+            "                            shader.type == GGML_TYPE_IQ4_XS || shader.type == GGML_TYPE_MXFP4) {\n"
+            "                            rows = 4u;\n"
+            "                        } else if (shader.type == GGML_TYPE_Q4_0) {\n"
+            "                            rows = 2u;\n"
+            "                        }\n"
+            "                    }"
+        )
+        assert old_rows in src, "Cannot locate nv_turing_plus_dmmv rows anchor"
+        turing_lines = [
+            old_rows,
+            "                    if (nv_turing_plus_dmmv && device->architecture == vk_device_architecture::NVIDIA_TURING) {",
+        ]
+        if q8_rows is not None:
+            turing_lines.append("                        if (shader.type == GGML_TYPE_Q8_0 && i == 0) {")
+            turing_lines.append(f"                            rows = {q8_rows}u;")
+            turing_lines.append("                        }")
+        if q4k_n1_rows is not None and q4k_n4_rows is not None and q4k_n1_rows == q4k_n4_rows:
+            turing_lines.append("                        if (shader.type == GGML_TYPE_Q4_K) {")
+            turing_lines.append(f"                            rows = {q4k_n1_rows}u;")
+            turing_lines.append("                        }")
+        else:
+            if q4k_n1_rows is not None:
+                turing_lines.append("                        if (shader.type == GGML_TYPE_Q4_K && i == 0) {")
+                turing_lines.append(f"                            rows = {q4k_n1_rows}u;")
+                turing_lines.append("                        }")
+            if q4k_n4_rows is not None:
+                turing_lines.append("                        if (shader.type == GGML_TYPE_Q4_K && i > 0) {")
+                turing_lines.append(f"                            rows = {q4k_n4_rows}u;")
+                turing_lines.append("                        }")
+        turing_lines.append("                    }")
+        src = src.replace(old_rows, "\n".join(turing_lines), 1)
+
+    # 4. Consolidated WG size & spec-constant override in pipeline_dequant_mul_mat_vec_q8_1_f32 creation
+    multisg_branches: List[str] = []
+    for enum_str, pair, cond_cols in (
+        ("GGML_TYPE_Q8_0", mv_q8, "i == 0"),
+        ("GGML_TYPE_Q4_K", mv_q4k_n1, "i == 0"),
+        ("GGML_TYPE_Q4_K", mv_q4k_n4, "i > 0"),
+    ):
+        if pair is None:
+            continue
+        g = pair[0]
+        w_macro = "DMMV_WG_SIZE_SUBGROUP" if g.reduction == "subgroup_no_shmem" else "DMMV_WG_SIZE_LARGE"
+        needs_wg = (g.reduction == "subgroup_no_shmem" and g.block_size != g.warp_size)
+        needs_spec = (g.k_unroll != 4 or (g.use_hoist == 0 and g.quant_type == "q4_K"))
+        if not needs_wg and not needs_spec:
+            continue
+        kw = "if" if not multisg_branches else "} else if"
+        branch = [
+            f"                    {kw} (nv_turing_plus_dmmv && device->architecture == vk_device_architecture::NVIDIA_TURING &&",
+            f"                        w == {w_macro} && {cond_cols} && shader.type == {enum_str}) {{",
+        ]
+        if needs_wg:
+            sg_mult = max(1, g.block_size // max(1, g.warp_size))
+            branch.append(f"                        mmvq_spec[0] = {g.block_size}u;")
+            branch.append(f"                        den_rows = rows * {sg_mult}u;")
+        if needs_spec:
+            allow_hoist = 1 if (g.use_hoist != 0 or g.quant_type == "q8_0") else 0
+            branch.append(f"                        mmvq_spec.push_back({g.k_unroll}u);")
+            branch.append(f"                        mmvq_spec.push_back({allow_hoist}u);")
+        multisg_branches.append("\n".join(branch))
+    if multisg_branches:
+        create_anchor = (
+            "                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],\n"
+            "                                            shader.name, shader.spv_size, shader.spv_data, \"main\", mul_mat_vec_num_bindings,\n"
+            "                                            sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1},\n"
+            "                                            1, true, use_subgroups, subgroup_size_int);"
+        )
+        assert create_anchor in src, "Cannot locate q8_1 pipeline create anchor"
+        replacement = (
+            "                    uint32_t den_rows = rows;\n"
+            "                    std::vector<uint32_t> mmvq_spec = { wg_size_subgroup_int, rows, i + 1 };\n"
+            + "\n".join(multisg_branches)
+            + "\n                    }\n"
+            "                    ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][shader.type][i],\n"
+            "                                            shader.name, shader.spv_size, shader.spv_data, \"main\", mul_mat_vec_num_bindings,\n"
+            "                                            sizeof(vk_mat_vec_push_constants), {den_rows, 1, 1}, mmvq_spec,\n"
+            "                                            1, true, use_subgroups, subgroup_size_int);"
+        )
+        src = src.replace(create_anchor, replacement, 1)
+
+    # 5. Subgroup no-shmem workgroup selector strictly AFTER dmmv_wg assignment (NVIDIA_TURING only)
+    sg_overrides: List[str] = []
+    if mv_q8 is not None and mv_q8[0].reduction == "subgroup_no_shmem":
+        sg_overrides.append(
+            f"    if (b_type == GGML_TYPE_Q8_1 && !ggml_vk_agx_tuning_disabled() &&\n"
+            f"        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+            f"        ctx->device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
+            f"        a_type == GGML_TYPE_Q8_0 && num_cols == 1u) {{\n"
+            f"        // Evolved by Sandrune-Evolve: DMMV_WG_SIZE_SUBGROUP avoids shmem reduction (+{mv_q8[1]:.2f}%)\n"
+            f"        dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
+            f"    }}"
+        )
+    if mv_q4k_n1 is not None and mv_q4k_n1[0].reduction == "subgroup_no_shmem":
+        sg_overrides.append(
+            f"    if (b_type == GGML_TYPE_Q8_1 && !ggml_vk_agx_tuning_disabled() &&\n"
+            f"        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+            f"        ctx->device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
+            f"        a_type == GGML_TYPE_Q4_K && num_cols == 1u) {{\n"
+            f"        // Evolved by Sandrune-Evolve: DMMV_WG_SIZE_SUBGROUP avoids reg cliff (+{mv_q4k_n1[1]:.2f}%)\n"
+            f"        dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
+            f"    }}"
+        )
+    if mv_q4k_n4 is not None and mv_q4k_n4[0].reduction == "subgroup_no_shmem":
+        sg_overrides.append(
+            f"    if (b_type == GGML_TYPE_Q8_1 && !ggml_vk_agx_tuning_disabled() &&\n"
+            f"        ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&\n"
+            f"        ctx->device->architecture == vk_device_architecture::NVIDIA_TURING &&\n"
+            f"        a_type == GGML_TYPE_Q4_K && num_cols > 1u) {{\n"
+            f"        // Evolved by Sandrune-Evolve: DMMV_WG_SIZE_SUBGROUP for batched MMVQ (+{mv_q4k_n4[1]:.2f}%)\n"
+            f"        dmmv_wg = DMMV_WG_SIZE_SUBGROUP;\n"
+            f"    }}"
+        )
+    if sg_overrides:
+        wg_anchor = (
+            "        } else {\n"
+            "            if (m <= 8192 && k >= 1024) {\n"
+            "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    if (b_type == GGML_TYPE_Q8_1) {"
+        )
+        assert wg_anchor in src, "Cannot locate post-declaration dmmv_wg Q8_1 anchor"
+        wg_replacement = (
+            "        } else {\n"
+            "            if (m <= 8192 && k >= 1024) {\n"
+            "                dmmv_wg = DMMV_WG_SIZE_LARGE;\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            + "\n".join(sg_overrides)
+            + "\n\n    if (b_type == GGML_TYPE_Q8_1) {"
+        )
+        src = src.replace(wg_anchor, wg_replacement, 1)
+
+    return src
+
+
+def _patch_mul_mat_vecq_comp(
+    mv_src: str,
+    winners: Dict[str, Tuple[KernelGenome, float, float, str]],
+) -> str:
+    """
+    Safely update mul_mat_vecq.comp with:
+      1) Multi-subgroup USE_SUBGROUP_ADD_NO_SHMEM support (identical when 1 subgroup/WG).
+      2) Optional Vulkan SPIR-V specialization constants MMVQ_K_UNROLL (default 4u) and
+         MMVQ_ALLOW_HOIST (default 1u) so non-Turing GPUs retain identical 3-constant defaults.
+    """
+    mv_winners = [winners.get(s) for s in ("mv_q8", "mv_q4k_n1", "mv_q4k_n4") if winners.get(s) is not None]
+    needs_multisg = any(
+        w[0].reduction == "subgroup_no_shmem" and w[0].block_size > w[0].warp_size
+        for w in mv_winners  # type: ignore[union-attr]
+    )
+    needs_spec = any(
+        w[0].k_unroll != 4 or (w[0].use_hoist == 0 and w[0].quant_type == "q4_K")
+        for w in mv_winners  # type: ignore[union-attr]
+    )
+    if not needs_multisg and not needs_spec:
+        return mv_src
+
+    src = mv_src
+    if needs_multisg:
+        old_tid = "    const uint tid = gl_LocalInvocationID.x;"
+        new_tid = (
+            "#ifdef USE_SUBGROUP_ADD_NO_SHMEM\n"
+            "    const uint tid = gl_SubgroupInvocationID;\n"
+            "    const uint eff_bs = gl_SubgroupSize;\n"
+            "#else\n"
+            "    const uint tid = gl_LocalInvocationID.x;\n"
+            "    const uint eff_bs = BLOCK_SIZE;\n"
+            "#endif"
+        )
+        assert old_tid in src, "Cannot locate tid in mul_mat_vecq.comp"
+        src = src.replace(old_tid, new_tid, 1)
+
+        old_stride = "    const uint col_stride = K_PER_ITER * BLOCK_SIZE;"
+        new_stride = "    const uint col_stride = K_PER_ITER * eff_bs;"
+        assert old_stride in src, "Cannot locate col_stride in mul_mat_vecq.comp"
+        src = src.replace(old_stride, new_stride, 1)
+
+        old_first_row = "    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);"
+        new_first_row = (
+            "#ifdef USE_SUBGROUP_ADD_NO_SHMEM\n"
+            "    const uint first_row = NUM_ROWS * ((gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) * gl_NumSubgroups + gl_SubgroupID);\n"
+            "#else\n"
+            "    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);\n"
+            "#endif"
+        )
+        assert old_first_row in src, "Cannot locate first_row in mul_mat_vecq.comp"
+        src = src.replace(old_first_row, new_first_row, 1)
+
+    if needs_spec:
+        old_ls = "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;"
+        new_ls = (
+            "layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;\n"
+            "layout(constant_id = 3) const uint MMVQ_K_UNROLL = 4u;\n"
+            "layout(constant_id = 4) const uint MMVQ_ALLOW_HOIST = 1u;"
+        )
+        assert old_ls in src, "Cannot locate local_size_x_id in mul_mat_vecq.comp"
+        src = src.replace(old_ls, new_ls, 1)
+
+        old_iter_hoist = (
+            "#if MMVQ_USE_HOIST\n"
+            "    // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+            "    a_tile a_tiles[NUM_ROWS];\n"
+            "    uint ibi = first_row*p.ncols;\n"
+            "    [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "        const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+            "        ibi += p.ncols;\n"
+            "        a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
+            "    }\n"
+            "#endif"
+        )
+        new_iter_hoist = (
+            "#if MMVQ_USE_HOIST\n"
+            "    a_tile a_tiles[NUM_ROWS];\n"
+            "    if (MMVQ_ALLOW_HOIST != 0u) {\n"
+            "        // Load and unpack the weight block once per row, then reuse it for all columns.\n"
+            "        uint ibi = first_row*p.ncols;\n"
+            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+            "            ibi += p.ncols;\n"
+            "            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);\n"
+            "        }\n"
+            "    }\n"
+            "#endif"
+        )
+        assert old_iter_hoist in src, "Cannot locate iter hoist block in mul_mat_vecq.comp"
+        src = src.replace(old_iter_hoist, new_iter_hoist, 1)
+
+        old_iter_dot = (
+            "#if MMVQ_USE_HOIST\n"
+            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "            temp[j][n] += dot_a_tile(a_tiles[n]);\n"
+            "        }\n"
+            "#else\n"
+            "        uint ibi = first_row*p.ncols;\n"
+            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+            "            ibi += p.ncols;\n"
+            "            temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);\n"
+            "        }\n"
+            "#endif"
+        )
+        new_iter_dot = (
+            "#if MMVQ_USE_HOIST\n"
+            "        if (MMVQ_ALLOW_HOIST != 0u) {\n"
+            "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "                temp[j][n] += dot_a_tile(a_tiles[n]);\n"
+            "            }\n"
+            "        } else {\n"
+            "            uint ibi = first_row*p.ncols;\n"
+            "            [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "                const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+            "                ibi += p.ncols;\n"
+            "                temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);\n"
+            "            }\n"
+            "        }\n"
+            "#else\n"
+            "        uint ibi = first_row*p.ncols;\n"
+            "        [[unroll]] for (uint n = 0; n < num_rows; ++n) {\n"
+            "            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;\n"
+            "            ibi += p.ncols;\n"
+            "            temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);\n"
+            "        }\n"
+            "#endif"
+        )
+        assert old_iter_dot in src, "Cannot locate iter dot block in mul_mat_vecq.comp"
+        src = src.replace(old_iter_dot, new_iter_dot, 1)
+
+        old_loop = (
+            "    while (num_iters >= 4) {\n"
+            "        // Manually partially unroll the loop\n"
+            "        [[unroll]] for (uint k = 0; k < 4; ++k) {\n"
+            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "            col += col_stride;\n"
+            "        }\n"
+            "\n"
+            "        num_iters -= 4;\n"
+            "    }\n"
+            "\n"
+            "    if (num_iters >= 2) {\n"
+            "        // Manually partially unroll the loop\n"
+            "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "        col += col_stride;\n"
+            "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "        col += col_stride;\n"
+            "        num_iters -= 2;\n"
+            "    }\n"
+            "\n"
+            "    if (num_iters > 0) {\n"
+            "        iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "    }"
+        )
+        new_loop = (
+            "    if (MMVQ_K_UNROLL == 1u) {\n"
+            "        while (num_iters > 0u) {\n"
+            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "            col += col_stride;\n"
+            "            num_iters--;\n"
+            "        }\n"
+            "    } else if (MMVQ_K_UNROLL == 2u) {\n"
+            "        while (num_iters >= 2u) {\n"
+            "            [[unroll]] for (uint k = 0; k < 2; ++k) {\n"
+            "                iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "                col += col_stride;\n"
+            "            }\n"
+            "            num_iters -= 2u;\n"
+            "        }\n"
+            "        if (num_iters > 0u) {\n"
+            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "        }\n"
+            "    } else {\n"
+            "        while (num_iters >= 4) {\n"
+            "            // Manually partially unroll the loop\n"
+            "            [[unroll]] for (uint k = 0; k < 4; ++k) {\n"
+            "                iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "                col += col_stride;\n"
+            "            }\n"
+            "\n"
+            "            num_iters -= 4;\n"
+            "        }\n"
+            "\n"
+            "        if (num_iters >= 2) {\n"
+            "            // Manually partially unroll the loop\n"
+            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "            col += col_stride;\n"
+            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "            col += col_stride;\n"
+            "            num_iters -= 2;\n"
+            "        }\n"
+            "\n"
+            "        if (num_iters > 0) {\n"
+            "            iter(temp, first_row, num_rows, col, b_qs_idx);\n"
+            "        }\n"
+            "    }"
+        )
+        assert old_loop in src, "Cannot locate K loop in mul_mat_vecq.comp"
+        src = src.replace(old_loop, new_loop, 1)
+
+        old_tail = (
+            "#if MMVQ_USE_HOIST\n"
+            "        // Pass the known tail size to allow unrolling.\n"
+            "        if (NUM_ROWS == 2u) {"
+        )
+        new_tail = (
+            "#if MMVQ_USE_HOIST\n"
+            "        // Pass the known tail size to allow unrolling.\n"
+            "        if (MMVQ_ALLOW_HOIST != 0u && NUM_ROWS == 2u) {"
+        )
+        assert old_tail in src, "Cannot locate tail guard in mul_mat_vecq.comp"
+        src = src.replace(old_tail, new_tail, 1)
+
+    return src
+
+
+def export_turing_patch(
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    out_patch: Path = DEFAULT_PATCH_PATH,
+    min_speedup_pct: float = 5.0,
+) -> Path:
+    """Inspect hardware-verified archive entries and emit a per-device localized unified diff."""
+    archive = ConstrainedMapElitesArchive.load(archive_path)
+    winners = get_verified_turing_winners(archive, min_speedup_pct=min_speedup_pct)
+    if not winners:
+        raise RuntimeError(f"No verified NVIDIA Turing winners (>= {min_speedup_pct}% ABBA speedup & parity OK & > Random Search) in {archive_path}")
+
+    diffs: List[str] = []
+
+    cpp_rel = "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+    cpp_path = REPO_ROOT / cpp_rel
+    old_cpp = cpp_path.read_text(encoding="utf-8")
+    new_cpp = _patch_ggml_vulkan_cpp(old_cpp, winners)
+    cpp_diff = _unified_diff(cpp_rel, old_cpp, new_cpp)
+    if cpp_diff:
+        diffs.append(cpp_diff)
+
+    mv_rel = "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp"
+    mv_path = REPO_ROOT / mv_rel
+    old_mv = mv_path.read_text(encoding="utf-8")
+    new_mv = _patch_mul_mat_vecq_comp(old_mv, winners)
+    mv_diff = _unified_diff(mv_rel, old_mv, new_mv)
+    if mv_diff:
+        diffs.append(mv_diff)
+
+    full_patch = "".join(diffs)
+    if not full_patch.strip():
+        raise RuntimeError("Exported patch is unexpectedly empty despite verified winners")
+    _ensure_ascii(full_patch, "exported patch")
+    out_patch.parent.mkdir(parents=True, exist_ok=True)
+    out_patch.write_text(full_patch, encoding="utf-8")
+    return out_patch
+
+
+def patch_sha256(patch_path: Path) -> str:
+    return hashlib.sha256(patch_path.read_bytes()).hexdigest()
+
+
+def exported_production_genome(genome: KernelGenome) -> KernelGenome:
+    """Project an archive genome onto the exact specialization parameters lowered by mul_mm.comp / ggml-vulkan.cpp."""
+    if genome.op == "mul_mm_cm1":
+        return replace(
+            genome,
+            shmem_pad=4,
+            k_loop_unroll=1,
+            load_unroll=1,
+            b_row_major=1,
+            stage_alias_buf_a=1 if (genome.f16acc == 1 and genome.quant_type != "bf16") else 0,
+            swizzle_a=None,
+            swizzle_b=None,
+        )
+    if genome.op == "mul_mm_scalar":
+        return replace(
+            genome,
+            shmem_pad=1,
+            load_unroll=1,
+            b_row_major=0,
+            stage_alias_buf_a=0,
+            swizzle_a=None,
+            swizzle_b=None,
+        )
+    if genome.op == "mul_mat_vecq":
+        return replace(genome, lane_perm=None)
+    return genome
+
+
+def _patch_intel_ggml_vulkan_cpp(
+    cpp_src: str,
+    winners: Dict[str, Tuple[KernelGenome, float, float, str]],
+) -> str:
+    src = cpp_src
+    mm_m_q4k = winners.get("mm_m_q4k")
+    mm_s_q4k = winners.get("mm_s_q4k")
+    mm_m_f16 = winners.get("mm_m_f16")
+
+    lines: List[str] = [
+        "        if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled()) {",
+        "            // Evolved by Sandrune-Evolve: eliminate Gen9 >128-GRF spills -> SIMD16",
+    ]
+    needs_roll = False
+    if mm_s_q4k is not None:
+        g, spd, _, _ = mm_s_q4k
+        needs_roll = needs_roll or (g.k_loop_unroll == 0)
+        lines.extend([
+            f"            // Small tile (ABBA +{spd:.2f}% on Intel UHD 630):",
+            f"            s_warptile       = {{ {g.block_size}, {g.bm}, {g.bn}, 32, {g.wm}, {g.wn}, {g.wmiter}, {g.tm}, {g.tn}, 1, {g.warp_size} }};",
+            f"            s_warptile_mmq   = {{ {g.block_size}, {g.bm}, {g.bn}, {g.bk}, {g.wm}, {g.wn}, {g.wmiter}, {g.tm}, {g.tn}, 1, {g.warp_size} }};",
+            f"            s_warptile_id    = {{ {g.block_size}, {g.bm}, {g.bn}, 32, {g.wm}, {g.wn}, {g.wmiter}, {g.tm}, {g.tn}, 1, {g.warp_size} }};",
+            f"            s_warptile_mmqid = {{ {g.block_size}, {g.bm}, {g.bn}, 32, {g.wm}, {g.wn}, {g.wmiter}, {g.tm}, {g.tn}, 1, {g.warp_size} }};",
+            f"            s_mmq_wg_denoms  = s_wg_denoms = {{ {g.bm}, {g.bn}, 1 }};",
+            "            s_align          = 32;",
+        ])
+    if mm_m_f16 is not None:
+        g, spd, _, _ = mm_m_f16
+        needs_roll = needs_roll or (g.k_loop_unroll == 0)
+        lines.extend([
+            f"            // Medium F16 tile (ABBA +{spd:.2f}% on Intel UHD 630):",
+            f"            m_warptile       = {{ {g.block_size}, {g.bm}, {g.bn}, 32, {g.wm}, {g.wn}, {g.wmiter}, {g.tm}, {g.tn}, 1, {g.warp_size} }};",
+            f"            m_warptile_id    = {{ {g.block_size}, {g.bm}, {g.bn}, 32, {g.wm}, {g.wn}, {g.wmiter}, {g.tm}, {g.tn}, 1, {g.warp_size} }};",
+            f"            m_wg_denoms      = {{ {g.bm}, {g.bn}, 1 }};",
+        ])
+    if mm_m_q4k is not None:
+        g, spd, _, _ = mm_m_q4k
+        needs_roll = needs_roll or (g.k_loop_unroll == 0)
+        lines.extend([
+            f"            // Medium quant tile (ABBA +{spd:.2f}% on Intel UHD 630):",
+            f"            m_warptile_mmq   = {{ {g.block_size}, {g.bm}, {g.bn}, {g.bk}, {g.wm}, {g.wn}, {g.wmiter}, {g.tm}, {g.tn}, 1, {g.warp_size} }};",
+            f"            m_warptile_mmqid = {{ {g.block_size}, {g.bm}, {g.bn}, 32, {g.wm}, {g.wn}, {g.wmiter}, {g.tm}, {g.tn}, 1, {g.warp_size} }};",
+            f"            m_mmq_wg_denoms  = {{ {g.bm}, {g.bn}, 1 }};",
+            "            m_align          = 32;",
+        ])
+    lines.append("        }")
+
+    anchor = "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {"
+    assert anchor in src, "Cannot locate Intel coopmat tuning anchor in ggml-vulkan.cpp"
+    src = src.replace(anchor, "\n".join(lines) + "\n\n" + anchor, 1)
+
+    if (mm_m_q4k is not None and mm_m_q4k[0].bk == 64) or (mm_s_q4k is not None and mm_s_q4k[0].bk == 64):
+        # Clamp BK=64 -> 32 for non-bk64-safe LUT quants (block_k constraints) and keep align=64 for BK=64 quants.
+        old_hk_clamp = (
+            "            if (device->coopmat_support && ggml_vk_is_honeykrisp(device->driver_id) &&\n"
+            "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {"
+        )
+        new_hk_clamp = (
+            "            if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled() &&\n"
+            "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {\n"
+            "                if (!ggml_vk_agx_bk64_safe(key.type_a)) {\n"
+            "                    tc.warptile[3] = 32;\n"
+            "                    tc.align = 32;\n"
+            "                } else {\n"
+            "                    tc.align = 64;\n"
+            "                }\n"
+            "            }\n"
+            "            if (device->coopmat_support && ggml_vk_is_honeykrisp(device->driver_id) &&\n"
+            "                tc.warptile.size() > 3 && tc.warptile[3] == 64) {"
+        )
+        assert old_hk_clamp in src, "Cannot locate create_mm_pipelines BK=64 clamp anchor in ggml-vulkan.cpp"
+        src = src.replace(old_hk_clamp, new_hk_clamp, 1)
+
+    if needs_roll:
+        old_spec = (
+            "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned) {\n"
+            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+            "            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0\n"
+            "            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true\n"
+            "        } else if (agx_pad0_sp) {\n"
+            "            spec.push_back(0u);\n"
+            "            spec.push_back(0u);\n"
+            "        }\n"
+            "        return spec;\n"
+            "    };\n"
+            "\n"
+            "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp](std::vector<uint32_t> spec, bool aligned, uint32_t type) {\n"
+            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+            "        spec.push_back(type);               // constantID=12: MmTypeA\n"
+            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+            "            spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0\n"
+            "            spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true\n"
+            "        } else if (agx_pad0_sp) {\n"
+            "            spec.push_back(0u);\n"
+            "            spec.push_back(0u);\n"
+            "        }\n"
+            "        return spec;\n"
+            "    };"
+        )
+        new_spec = (
+            "    const bool intel_roll_scalar_k = device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->integer_dot_product && !ggml_vk_agx_tuning_disabled();\n"
+            "\n"
+            "    auto const &ggml_vk_mul_mm_spec = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned) {\n"
+            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+            "            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0\n"
+            "            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true\n"
+            "        } else if (agx_pad0_sp) {\n"
+            "            spec.push_back(0u);\n"
+            "            spec.push_back(0u);\n"
+            "        } else if (intel_roll_scalar_k) {\n"
+            "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
+            "            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true\n"
+            "        }\n"
+            "        return spec;\n"
+            "    };\n"
+            "\n"
+            "    auto const &ggml_vk_mul_mm_spec_quant = [&device, agx_pad0_sp, intel_roll_scalar_k](std::vector<uint32_t> spec, bool aligned, uint32_t type) {\n"
+            "        spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED\n"
+            "        spec.push_back(type);               // constantID=12: MmTypeA\n"
+            "        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&\n"
+            "            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {\n"
+            "            spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0\n"
+            "            spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true\n"
+            "        } else if (agx_pad0_sp) {\n"
+            "            spec.push_back(0u);\n"
+            "            spec.push_back(0u);\n"
+            "        } else if (intel_roll_scalar_k) {\n"
+            "            if (spec.size() <= 14) spec.resize(15, 0u);\n"
+            "            spec[14] = 1u;  // constantID=14: ROLL_SCALAR_K = true\n"
+            "        }\n"
+            "        return spec;\n"
+            "    };"
+        )
+        assert old_spec in src, "Cannot locate ggml_vk_mul_mm_spec anchors in ggml-vulkan.cpp"
+        src = src.replace(old_spec, new_spec, 1)
+
+    return src
+
+
+def _patch_mul_mm_comp_intel(
+    mm_src: str,
+    winners: Dict[str, Tuple[KernelGenome, float, float, str]],
+) -> str:
+    needs_roll = any(w[0].k_loop_unroll == 0 for w in winners.values())
+    if not needs_roll:
+        return mm_src
+
+    src = mm_src
+    old_decls = (
+        "#else\n"
+        "const uint SHMEM_STRIDE_PAD = 1;\n"
+        "const bool APPLY_SLM_A_RESHAPE = false;\n"
+        "#endif"
+    )
+    new_decls = (
+        "#else\n"
+        "const uint SHMEM_STRIDE_PAD = 1;\n"
+        "const bool APPLY_SLM_A_RESHAPE = false;\n"
+        "layout(constant_id = 14) const bool ROLL_SCALAR_K = false;\n"
+        "#endif"
+    )
+    assert old_decls in src, "Cannot locate scalar decls in mul_mm.comp"
+    src = src.replace(old_decls, new_decls, 1)
+
+    old_loop = (
+        "        [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {\n"
+        "            // Load from shared into cache\n"
+        "            [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {\n"
+        "                [[unroll]] for (uint j = 0; j < TM; j++) {\n"
+        "                #if defined(DATA_A_F32) || defined(DATA_A_F16)\n"
+        "                    cache_a[wsir * TM + j].xy = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i    ];\n"
+        "                    cache_a[wsir * TM + j].zw = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + 2 * i + 1];\n"
+        "                #else\n"
+        "                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];\n"
+        "                #endif\n"
+        "                }\n"
+        "            }\n"
+        "\n"
+        "            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {\n"
+        "                [[unroll]] for (uint cc = 0; cc < TN; cc++) {\n"
+        "                #if defined(DATA_A_F32) || defined(DATA_A_F16)\n"
+        "                    cache_b.xy = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i    ];\n"
+        "                    cache_b.zw = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + 2 * i + 1];\n"
+        "                #else\n"
+        "                    cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];\n"
+        "                #endif\n"
+        "\n"
+        "                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {\n"
+        "                        [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {\n"
+        "                            // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]\n"
+        "                            const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;\n"
+        "                            sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);\n"
+        "                        }\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "\n"
+        "        }"
+    )
+    body_lines = "\n".join(old_loop.splitlines()[1:-1])
+    new_loop = (
+        "        if (ROLL_SCALAR_K) {\n"
+        "            [[dont_unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {\n"
+        f"{body_lines}\n"
+        "            }\n"
+        "        } else {\n"
+        "            [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {\n"
+        f"{body_lines}\n"
+        "            }\n"
+        "        }"
+    )
+    assert old_loop in src, "Cannot locate scalar inner K loop in mul_mm.comp"
+    src = src.replace(old_loop, new_loop, 1)
+    return src
+
+
+def export_intel_gen9_patch(
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    out_patch: Path = DEFAULT_INTEL_PATCH_PATH,
+    min_speedup_pct: float = 5.0,
+) -> Path:
+    """Inspect hardware-verified Intel UHD Gen9 archive entries and emit a localized unified diff."""
+    archive = ConstrainedMapElitesArchive.load(archive_path)
+    winners = get_verified_intel_gen9_winners(archive, min_speedup_pct=min_speedup_pct)
+    if not winners:
+        raise RuntimeError(f"No verified Intel UHD Gen9 winners (>= {min_speedup_pct}% ABBA & > Random Search) in {archive_path}")
+
+    diffs: List[str] = []
+
+    cpp_rel = "ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+    cpp_path = REPO_ROOT / cpp_rel
+    old_cpp = cpp_path.read_text(encoding="utf-8")
+    new_cpp = _patch_intel_ggml_vulkan_cpp(old_cpp, winners)
+    cpp_diff = _unified_diff(cpp_rel, old_cpp, new_cpp)
+    if cpp_diff:
+        diffs.append(cpp_diff)
+
+    mm_rel = "ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp"
+    mm_path = REPO_ROOT / mm_rel
+    old_mm = mm_path.read_text(encoding="utf-8")
+    new_mm = _patch_mul_mm_comp_intel(old_mm, winners)
+    mm_diff = _unified_diff(mm_rel, old_mm, new_mm)
+    if mm_diff:
+        diffs.append(mm_diff)
+
+    full_patch = "".join(diffs)
+    if not full_patch.strip():
+        raise RuntimeError("Exported Intel Gen9 patch is unexpectedly empty")
+    _ensure_ascii(full_patch, "exported Intel Gen9 patch")
+    out_patch.parent.mkdir(parents=True, exist_ok=True)
+    out_patch.write_text(full_patch, encoding="utf-8")
+    return out_patch
+
+
+def record_e2e_kill_gate_feedback(
+    archive: ConstrainedMapElitesArchive,
+    e2e_entries: Sequence[Dict[str, Any]],
+) -> int:
+    """Record real test-backend-ops E2E Kill-Gate verdicts on archive.abba_receipts."""
+    updated = 0
+    for ent in e2e_entries:
+        rk = str(ent.get("regime", ""))
+        gid = str(ent.get("archive_winner_genome_id", ent.get("genome_id", "")))
+        exp_gid = str(ent.get("exported_genome_id", ""))
+        if not rk or not gid or rk not in archive.abba_receipts:
+            continue
+        passed = bool(ent.get("passed", ent.get("all_gates_passed", False)))
+        spd = float(ent.get("e2e_abba_speedup_pct", 0.0))
+        stock_us = float(ent.get("stock_us", 0.0))
+        patched_us = float(ent.get("patched_us", 0.0))
+        reason = str(ent.get("reason", ""))
+        if not reason:
+            status = "PASS" if passed else "FAIL"
+            reason = f"E2E test-backend-ops KHR_coopmat speedup {spd:+.2f}% ({status})"
+        rec: Dict[str, Any] = {
+            "genome_id": gid,
+            "passed": passed,
+            "e2e_abba_speedup_pct": round(spd, 2),
+            "stock_us": round(stock_us, 2),
+            "patched_us": round(patched_us, 2),
+            "reason": reason,
+        }
+        if exp_gid:
+            rec["exported_genome_id"] = exp_gid
+        archive.abba_receipts[rk]["e2e_kill_gate"] = rec
+        updated += 1
+    return updated
