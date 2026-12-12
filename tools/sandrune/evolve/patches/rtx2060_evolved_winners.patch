@@ -1,0 +1,18 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3078,6 +3078,15 @@
+         const uint32_t base_subgroup_size = rdna && device->subgroup_size_control ? device->subgroup_min_size : mul_mat_subgroup_size;
+         const uint32_t subgroup_size = std::max(base_subgroup_size, tm);
+ 
++        if (bn == 32u && type == GGML_TYPE_Q4_K && !ggml_vk_agx_tuning_disabled() &&
++            device->vendor_id == VK_VENDOR_ID_NVIDIA &&
++            device->architecture == vk_device_architecture::NVIDIA_TURING &&
++            subgroup_size == 32u && tm == 16u && tn == 16u && tk == 16u &&
++            ggml_vk_matmul_shmem_support(device, { 512, 128, 32, 64, 16, 16, 2, tm, tn, tk, 32 }, false, type)) {
++            // Evolved narrow_n32 by Sandrune-Evolve (ABBA +27.00% on RTX 2060)
++            configs.push_back({ { 512, 128, 32, 64, 16, 16, 2, tm, tn, tk, 32 }, { 128, 32, 1 }, 64u, 32u });
++            return;
++        }
+         const uint32_t wm = subgroup_size > 32 ? 32 : 16;
+         const uint32_t wn = std::min(bn, subgroup_size > 64 ? 32u : 16u);
+         const uint32_t subgroup_count = (bm / wm) * (bn / wn);

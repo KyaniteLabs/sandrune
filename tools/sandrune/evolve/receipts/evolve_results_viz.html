@@ -1,0 +1,532 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sandrune-Evolve: Phase 1 RTX 2060 &amp; Phase 2 Intel UHD Gen9 Kill-Gate Evidence</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --ink: var(--foreground, #e6edf3);
+    --ink-muted: var(--muted-foreground, #9da7b3);
+    --rule: var(--border, rgba(130, 145, 165, 0.28));
+    --c-evolved: var(--chart-1, #2f81f7);
+    --c-stock: var(--chart-2, #8b949e);
+    --c-rnd: var(--chart-3, #d29922);
+    --c-cm2: var(--chart-4, #a371f7);
+    --c-rej: var(--destructive, #f85149);
+    --c-pass: var(--success, #3fb950);
+    --mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+    --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --ink: var(--foreground, #1f2328);
+      --ink-muted: var(--muted-foreground, #57606a);
+      --rule: var(--border, rgba(31, 35, 40, 0.18));
+      --c-evolved: var(--chart-1, #0969da);
+      --c-stock: var(--chart-2, #6e7781);
+      --c-rnd: var(--chart-3, #9a6700);
+      --c-cm2: var(--chart-4, #8250df);
+      --c-rej: var(--destructive, #cf222e);
+      --c-pass: var(--success, #1a7f37);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--sans);
+    color: var(--ink);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  main {
+    width: 100%;
+    max-width: 720px;
+    margin: 0;
+    padding: 4px 0;
+  }
+  .kpi-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 20px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--rule);
+    margin-bottom: 14px;
+  }
+  .kpi { flex: 0 1 auto; min-width: 104px; }
+  .kpi-num {
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .kpi-lbl {
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+  section {
+    margin-bottom: 18px;
+  }
+  h2 {
+    margin: 0 0 2px 0;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .sub {
+    margin: 0 0 8px 0;
+    font-size: 11.5px;
+    color: var(--ink-muted);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 11px;
+    color: var(--ink-muted);
+    margin: 2px 0 6px 0;
+  }
+  .swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    vertical-align: -1px;
+    margin-right: 4px;
+    border-radius: 1px;
+  }
+  svg.chart {
+    display: block;
+    width: 100%;
+    overflow: visible;
+  }
+  @media (max-width: 600px) {
+    svg.chart {
+      height: auto;
+    }
+  }
+  svg text {
+    font-family: var(--sans);
+    fill: var(--ink);
+  }
+  svg text.muted {
+    fill: var(--ink-muted);
+  }
+  svg text.mono {
+    font-family: var(--mono);
+  }
+  details {
+    margin-top: 8px;
+    border-top: 1px solid var(--rule);
+    padding-top: 8px;
+  }
+  summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 8px;
+    font-size: 11px;
+  }
+  th, td {
+    text-align: left;
+    padding: 5px 5px;
+    border-bottom: 1px solid var(--rule);
+    vertical-align: top;
+  }
+  th {
+    font-weight: 600;
+    color: var(--ink-muted);
+  }
+  td.num, th.num {
+    text-align: right;
+    font-family: var(--mono);
+  }
+  .prov {
+    margin-top: 10px;
+    font-size: 11px;
+    color: var(--ink-muted);
+  }
+</style>
+</head>
+<body>
+<main>
+  <div class="kpi-strip" role="region" aria-label="Sandrune-Evolve verification headline metrics">
+    <div class="kpi">
+      <div class="kpi-num">+86.9% to +106.6%</div>
+      <div class="kpi-lbl">Intel Gen9 E2E primary (siblings +16.9% to +118.4%)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-num">10/10 zero spills</div>
+      <div class="kpi-lbl">9/10 SIMD16 (f32 SIMD8); 0 B scratch vs 75-77 stock</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-num">+45.84%</div>
+      <div class="kpi-lbl">RTX 2060 E2E cm1 (siblings +39.0% to +44.9%)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-num">3,203 / 3,203</div>
+      <div class="kpi-lbl">1,922 Gen9 + 1,281 RTX test-backend-ops PASS</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-num">27 / 27</div>
+      <div class="kpi-lbl">Z3 4-theorem GF(2) proofs (108/108 flags)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-num">376 cells</div>
+      <div class="kpi-lbl">39 regimes, 9 ABBA campaigns, 7 profiles</div>
+    </div>
+  </div>
+
+  <!-- PANEL 1: Intel UHD Gen9 Real test-backend-ops E2E Throughput & Spill Elimination -->
+  <section aria-labelledby="p1-title">
+    <h2 id="p1-title">1. Phase 2: Intel UHD Gen9 Real test-backend-ops E2E Spill Elimination &amp; Throughput (GFLOPS, zero baseline)</h2>
+    <p class="sub">Intel UHD Graphics (CML GT2, Vulkan0) with per-device + !integer_dot_product guard. Rolled K-loop (ROLL_SCALAR_K=1) + 2D subgroup SLM arithmetic intensity removes 100% of spills (10/10 zero spills, 0 B scratch) and unlocks SIMD16 on 9/10 shapes (f32 sibling uses SIMD8 at 74 GRFs). Primary 3/3 match standalone vk_runner profiles identically.</p>
+    <div class="legend" aria-hidden="true">
+      <span><span class="swatch" style="background: var(--c-evolved);"></span>Evolved Gen9 (74-104 GRFs, 0 spills, 0 B scratch)</span>
+      <span><span class="swatch" style="background: var(--c-stock);"></span>Stock ANV (170-179 GRFs, 49-76 spills, SIMD8)</span>
+    </div>
+    <svg class="chart" viewBox="0 0 640 436" height="436" role="img" aria-label="Horizontal bar chart comparing Stock ANV and Evolved Intel UHD Gen9 GFLOPS across 3 primary regimes and 7 sibling shapes">
+      <!-- Scale 0 to 300 GFLOPS over x=156..426 (width 270 -> 0.90 px/GFLOPS). Right labels sit at bar_end+6 .. 636 -->
+      <line x1="156" y1="408" x2="426" y2="408" stroke="var(--rule)" stroke-width="1"/>
+      <g class="muted" font-size="10">
+        <line x1="156" y1="6" x2="156" y2="412" stroke="var(--rule)"/>
+        <text x="156" y="426" text-anchor="middle">0</text>
+        <line x1="246" y1="6" x2="246" y2="412" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="246" y="426" text-anchor="middle">100</text>
+        <line x1="336" y1="6" x2="336" y2="412" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="336" y="426" text-anchor="middle">200</text>
+        <line x1="426" y1="6" x2="426" y2="412" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="426" y="426" text-anchor="middle">300 GFLOPS</text>
+      </g>
+
+      <!-- Row 1: mm_m_q4k 4096x512x14336 (y=12) Stock=118.9 (107.0), Evo=222.3 (200.1) -->
+      <text x="4" y="21" font-size="11" font-weight="700">q4_K 4096x512x14336</text>
+      <text x="4" y="33" class="muted" font-size="9.5">Primary (mm_m_q4k)</text>
+      <rect x="156" y="11" width="200.1" height="12" fill="var(--c-evolved)" rx="1.5"/>
+      <rect x="156" y="25" width="107.0" height="9" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="362" y="21" font-size="10.5" font-weight="700" class="mono">222.3 (+86.87%) | 100r 0s S16</text>
+      <text x="269" y="33" font-size="9.5" class="muted mono">118.9 (179r 75s S8)</text>
+
+      <!-- Row 2: mm_s_q4k 4096x32x14336 (y=48) Stock=90.0 (81.0), Evo=182.0 (163.8) -->
+      <text x="4" y="57" font-size="11" font-weight="700">q4_K 4096x32x14336</text>
+      <text x="4" y="69" class="muted" font-size="9.5">Primary (mm_s_q4k)</text>
+      <rect x="156" y="47" width="163.8" height="12" fill="var(--c-evolved)" rx="1.5"/>
+      <rect x="156" y="61" width="81.0" height="9" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="326" y="57" font-size="10.5" font-weight="700" class="mono">182.0 (+102.11%) | 100r 0s S16</text>
+      <text x="243" y="69" font-size="9.5" class="muted mono">90.0 (170r 76s S8)</text>
+
+      <!-- Row 3: mm_m_f16 4096x512x14336 (y=84) Stock=113.0 (101.7), Evo=233.4 (210.1) -->
+      <text x="4" y="93" font-size="11" font-weight="700">f16 4096x512x14336</text>
+      <text x="4" y="105" class="muted" font-size="9.5">Primary (mm_m_f16)</text>
+      <rect x="156" y="83" width="210.1" height="12" fill="var(--c-evolved)" rx="1.5"/>
+      <rect x="156" y="97" width="101.7" height="9" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="372" y="93" font-size="10.5" font-weight="700" class="mono">233.4 (+106.62%) | 88r 0s S16</text>
+      <text x="264" y="105" font-size="9.5" class="muted mono">113.0 (173r 75s S8)</text>
+
+      <line x1="4" y1="115" x2="636" y2="115" stroke="var(--rule)" stroke-dasharray="2,3"/>
+
+      <!-- Row 4: sibling q8_0 4096x512x14336 (y=124) Stock=117.3 (105.6), Evo=227.7 (204.9) -->
+      <text x="4" y="134" font-size="11">q8_0 4096x512x14336</text>
+      <text x="4" y="146" class="muted" font-size="9.5">Sibling (E2E + PROF)</text>
+      <rect x="156" y="124" width="204.9" height="12" fill="var(--c-evolved)" fill-opacity="0.86" rx="1.5"/>
+      <rect x="156" y="138" width="105.6" height="9" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="367" y="134" font-size="10.5" font-weight="600" class="mono">227.7 (+94.14%) | 94r 0s S16</text>
+      <text x="268" y="146" font-size="9.5" class="muted mono">117.3 (179r 75s S8)</text>
+
+      <!-- Row 5: sibling q4_0 4096x512x14336 (y=162) Stock=115.1 (103.6), Evo=251.3 (226.2) -->
+      <text x="4" y="172" font-size="11">q4_0 4096x512x14336</text>
+      <text x="4" y="184" class="muted" font-size="9.5">Sibling (E2E + PROF)</text>
+      <rect x="156" y="162" width="226.2" height="12" fill="var(--c-evolved)" fill-opacity="0.86" rx="1.5"/>
+      <rect x="156" y="176" width="103.6" height="9" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="388" y="172" font-size="10.5" font-weight="600" class="mono">251.3 (+118.35%) | 92r 0s S16</text>
+      <text x="266" y="184" font-size="9.5" class="muted mono">115.1 (179r 75s S8)</text>
+
+      <!-- Row 6: sibling q5_K 4096x512x14336 (y=200) Stock=117.1 (105.4), Evo=218.4 (196.6) -->
+      <text x="4" y="210" font-size="11">q5_K 4096x512x14336</text>
+      <text x="4" y="222" class="muted" font-size="9.5">Sibling (E2E + PROF)</text>
+      <rect x="156" y="200" width="196.6" height="12" fill="var(--c-evolved)" fill-opacity="0.86" rx="1.5"/>
+      <rect x="156" y="214" width="105.4" height="9" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="359" y="210" font-size="10.5" font-weight="600" class="mono">218.4 (+86.61%) | 104r 0s S16</text>
+      <text x="267" y="222" font-size="9.5" class="muted mono">117.1 (179r 75s S8)</text>
+
+      <!-- Row 7: sibling iq4_xs 4096x512x14336 (y=238) Stock=117.4 (105.7), Evo=217.2 (195.5) -->
+      <text x="4" y="248" font-size="11">iq4_xs 4096x512x14336</text>
+      <text x="4" y="260" class="muted" font-size="9.5">Sibling (BK=32 LUT)</text>
+      <rect x="156" y="238" width="195.5" height="12" fill="var(--c-evolved)" fill-opacity="0.86" rx="1.5"/>
+      <rect x="156" y="252" width="105.7" height="9" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="357" y="248" font-size="10.5" font-weight="600" class="mono">217.2 (+85.08%) | 88r 0s S16</text>
+      <text x="268" y="260" font-size="9.5" class="muted mono">117.4 (179r 75s S8)</text>
+
+      <!-- Row 8: sibling f32 4096x512x14336 (y=276) Stock=128.2 (115.4), Evo=149.9 (134.9) -->
+      <text x="4" y="286" font-size="11">f32 4096x512x14336</text>
+      <text x="4" y="298" class="muted" font-size="9.5">Sibling (SIMD8)</text>
+      <rect x="156" y="276" width="134.9" height="12" fill="var(--c-evolved)" fill-opacity="0.76" rx="1.5"/>
+      <rect x="156" y="290" width="115.4" height="9" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="297" y="286" font-size="10.5" font-weight="600" class="mono">149.9 (+16.91%) | 74r 0s S8</text>
+      <text x="277" y="298" font-size="9.5" class="muted mono">128.2 (170r 49s S8)</text>
+
+      <!-- Row 9: sibling q4_K 14336x32x4096 (y=314) Stock=91.7 (82.5), Evo=190.6 (171.5) -->
+      <text x="4" y="324" font-size="11">q4_K 14336x32x4096</text>
+      <text x="4" y="336" class="muted" font-size="9.5">Sibling (gate/up)</text>
+      <rect x="156" y="314" width="171.5" height="12" fill="var(--c-evolved)" fill-opacity="0.86" rx="1.5"/>
+      <rect x="156" y="328" width="82.5" height="9" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="334" y="324" font-size="10.5" font-weight="600" class="mono">190.6 (+107.89%) | 100r 0s S16</text>
+      <text x="245" y="336" font-size="9.5" class="muted mono">91.7 (170r 76s S8)</text>
+
+      <!-- Row 10: sibling q4_K 4096x33x14336 (y=352) Stock=60.7 (54.6), Evo=112.1 (100.9) -->
+      <text x="4" y="362" font-size="11">q4_K 4096x33x14336</text>
+      <text x="4" y="374" class="muted" font-size="9.5">Sibling (unaligned n)</text>
+      <rect x="156" y="352" width="100.9" height="12" fill="var(--c-evolved)" fill-opacity="0.86" rx="1.5"/>
+      <rect x="156" y="366" width="54.6" height="9" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="263" y="362" font-size="10.5" font-weight="600" class="mono">112.1 (+84.71%) | 100r 0s S16</text>
+      <text x="217" y="374" font-size="9.5" class="muted mono">60.7 (179r 75s S8)</text>
+    </svg>
+  </section>
+
+  <!-- PANEL 2: Intel UHD Gen9 Equal-Budget vk_runner Controls -->
+  <section aria-labelledby="p2-title">
+    <h2 id="p2-title">2. Phase 2: Intel UHD Gen9 Equal-Budget (B=16) vk_runner Controls (% speedup vs stock, zero baseline)</h2>
+    <p class="sub">Exported Gen9 winners match archive winners 3/3 (zero lowering drift, max_ab_diff=0.0). Bars show paired vk_runner ABBA speedup over stock with 95% bootstrap CI whiskers alongside equal-budget Random Search Raw best; line below each pair reports head-to-head ABBA vs Raw and Repaired Random controls.</p>
+    <div class="legend" aria-hidden="true">
+      <span><span class="swatch" style="background: var(--c-evolved);"></span>MAP-Elites Winner vs Stock (95% CI)</span>
+      <span><span class="swatch" style="background: var(--c-rnd);"></span>Random Search Raw Best vs Stock</span>
+    </div>
+    <svg class="chart" viewBox="0 0 640 194" height="194" role="img" aria-label="Grouped bar chart comparing MAP-Elites and equal-budget Random Search speedup over Stock across 3 Intel Gen9 primary regimes">
+      <!-- Scale 0 to 160% over x=144..384 (width 240 -> 1.50 px/pct). Labels extend cleanly to ~510 inside 640 -->
+      <line x1="144" y1="170" x2="384" y2="170" stroke="var(--rule)"/>
+      <g class="muted" font-size="10">
+        <line x1="144" y1="6" x2="144" y2="174" stroke="var(--rule)"/>
+        <text x="144" y="187" text-anchor="middle">0%</text>
+        <line x1="219" y1="6" x2="219" y2="174" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="219" y="187" text-anchor="middle">+50%</text>
+        <line x1="294" y1="6" x2="294" y2="174" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="294" y="187" text-anchor="middle">+100%</text>
+        <line x1="369" y1="6" x2="369" y2="174" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="369" y="187" text-anchor="middle">+150%</text>
+      </g>
+
+      <!-- Row 1: mm_m_q4k -->
+      <text x="4" y="19" font-size="11" font-weight="700">mm_m_q4k (4096x64)</text>
+      <text x="4" y="31" class="muted" font-size="9.5">44a95f70 (seeded)</text>
+      <rect x="144" y="9" width="137.5" height="11" fill="var(--c-evolved)" rx="1.5"/>
+      <line x1="277.6" y1="14.5" x2="282.4" y2="14.5" stroke="var(--ink)" stroke-width="1.6"/>
+      <rect x="144" y="23" width="93.1" height="8.5" fill="var(--c-rnd)" rx="1.5"/>
+      <text x="288" y="18.5" font-size="10" font-weight="700" class="mono">+91.68% [89.06, 92.26]</text>
+      <text x="243" y="30.5" font-size="9.5" class="muted mono">+62.04% Rnd Raw</text>
+      <text x="144" y="45" font-size="9.5" class="muted mono">vs rnd_raw +19.21% [18.1, 20.5] | vs rnd_prod +0.27% [-0.1, 1.1] (id)</text>
+
+      <!-- Row 2: mm_s_q4k -->
+      <text x="4" y="75" font-size="11" font-weight="700">mm_s_q4k (4096x32)</text>
+      <text x="4" y="87" class="muted" font-size="9.5">343fb510 (mutated)</text>
+      <rect x="144" y="65" width="199.3" height="11" fill="var(--c-evolved)" rx="1.5"/>
+      <line x1="342.9" y1="70.5" x2="347.0" y2="70.5" stroke="var(--ink)" stroke-width="1.6"/>
+      <rect x="144" y="79" width="183.9" height="8.5" fill="var(--c-rnd)" rx="1.5"/>
+      <text x="353" y="74.5" font-size="10" font-weight="700" class="mono">+132.85% [132.59, 135.32]</text>
+      <text x="334" y="86.5" font-size="9.5" class="muted mono">+122.58% Rnd Raw</text>
+      <text x="144" y="101" font-size="9.5" class="muted mono">vs rnd_raw +5.45% [4.3, 7.8] | vs rnd_prod -0.59% [-1.0, 1.6] (tie)</text>
+
+      <!-- Row 3: mm_m_f16 -->
+      <text x="4" y="131" font-size="11" font-weight="700">mm_m_f16 (4096x64)</text>
+      <text x="4" y="143" class="muted" font-size="9.5">262c8a77 (seeded)</text>
+      <rect x="144" y="121" width="124.9" height="11" fill="var(--c-evolved)" rx="1.5"/>
+      <line x1="266.1" y1="126.5" x2="272.2" y2="126.5" stroke="var(--ink)" stroke-width="1.6"/>
+      <line x1="266.1" y1="123.5" x2="266.1" y2="129.5" stroke="var(--ink)" stroke-width="1.3"/>
+      <line x1="272.2" y1="123.5" x2="272.2" y2="129.5" stroke="var(--ink)" stroke-width="1.3"/>
+      <rect x="144" y="135" width="7.1" height="8.5" fill="var(--c-rnd)" rx="1.5"/>
+      <text x="278" y="130.5" font-size="10" font-weight="700" class="mono">+83.25% [81.37, 85.48]</text>
+      <text x="157" y="142.5" font-size="9.5" class="muted mono">+4.73% Rnd Raw</text>
+      <text x="144" y="157" font-size="9.5" class="muted mono">vs rnd_raw +75.37% [72.5, 76.0] | vs rnd_prod +26.41% [25.4, 27.9]</text>
+    </svg>
+  </section>
+
+  <!-- PANEL 3: Phase 1 NVIDIA RTX 2060 Max-Q KHR_coopmat E2E Kill Gate -->
+  <section aria-labelledby="p3-title">
+    <h2 id="p3-title">3. Phase 1: NVIDIA RTX 2060 Max-Q E2E KHR_coopmat Kill Gate (GFLOPS, zero baseline)</h2>
+    <p class="sub">RTX 2060 Max-Q (GGML_VK_DISABLE_COOPMAT2=1, q4_K x f32, &lt; 150 MiB VRAM). Evolved 876062c2f8f6e689 (128x32x64, 59 regs, 0 spills) vs Stock cm1 (32x32x32, 43 regs), beating NV_coopmat2 ref (4,121.8 GFLOPS, 168 regs). Three surrogate-mismatch candidates (+1.67%, -3.42%, -46.35% E2E) were rejected by e2e_kill_gate (Table 3).</p>
+    <div class="legend" aria-hidden="true">
+      <span><span class="swatch" style="background: var(--c-evolved);"></span>Evolved cm1 (128x32x64, 59 regs, 0 spills)</span>
+      <span><span class="swatch" style="background: var(--c-stock);"></span>Stock cm1 (32x32x32, 43 regs, 0 spills)</span>
+      <span><span class="swatch" style="background: var(--c-cm2);"></span>NV_coopmat2 reference (168 regs, 911.77 us)</span>
+    </div>
+    <svg class="chart" viewBox="0 0 640 248" height="248" role="img" aria-label="Horizontal bar chart comparing Stock cm1 and Evolved cm1 GFLOPS across 5 q4_K narrow-N shapes from +38.97% to +45.84%">
+      <line x1="150" y1="220" x2="500" y2="220" stroke="var(--rule)" stroke-width="1"/>
+      <g class="muted" font-size="10.5">
+        <line x1="150" y1="8" x2="150" y2="224" stroke="var(--rule)" stroke-width="1"/>
+        <text x="150" y="238" text-anchor="middle">0</text>
+        <line x1="237.5" y1="8" x2="237.5" y2="224" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="237.5" y="238" text-anchor="middle">1,500</text>
+        <line x1="325" y1="8" x2="325" y2="224" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="325" y="238" text-anchor="middle">3,000</text>
+        <line x1="412.5" y1="8" x2="412.5" y2="224" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="412.5" y="238" text-anchor="middle">4,500</text>
+        <line x1="500" y1="8" x2="500" y2="224" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="500" y="238" text-anchor="middle">6,000 GFLOPS</text>
+      </g>
+
+      <text x="6" y="24" font-size="11.5" font-weight="700">4096x32x14336</text>
+      <text x="6" y="38" class="muted" font-size="10">Primary (mm_n32)</text>
+      <rect x="150" y="13" width="282.55" height="13" fill="var(--c-evolved)" rx="1.5"/>
+      <rect x="150" y="28" width="193.74" height="10" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <line x1="390.4" y1="10" x2="390.4" y2="27" stroke="var(--c-cm2)" stroke-width="2" stroke-dasharray="3,2"/>
+      <text x="394" y="8.5" font-size="9.5" fill="var(--c-cm2)" class="mono">cm2 ref 4,121.8</text>
+      <text x="438" y="24" font-size="11" font-weight="700" class="mono">4,843.8 (+45.84%)</text>
+      <text x="349" y="37" font-size="10" class="muted mono">3,321.3</text>
+
+      <text x="6" y="66" font-size="11.5">4096x17x14336</text>
+      <text x="6" y="80" class="muted" font-size="10">Sibling (unaligned n)</text>
+      <rect x="150" y="55" width="146.35" height="13" fill="var(--c-evolved)" rx="1.5"/>
+      <rect x="150" y="70" width="100.99" height="10" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="302" y="66" font-size="11" font-weight="600" class="mono">2,508.8 (+44.91%)</text>
+      <text x="256" y="79" font-size="10" class="muted mono">1,731.3</text>
+
+      <text x="6" y="108" font-size="11.5">4096x24x14336</text>
+      <text x="6" y="122" class="muted" font-size="10">Sibling (down proj)</text>
+      <rect x="150" y="97" width="212.53" height="13" fill="var(--c-evolved)" rx="1.5"/>
+      <rect x="150" y="112" width="150.68" height="10" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="368" y="108" font-size="11" font-weight="600" class="mono">3,643.4 (+41.06%)</text>
+      <text x="306" y="121" font-size="10" class="muted mono">2,583.0</text>
+
+      <text x="6" y="150" font-size="11.5">14336x24x4096</text>
+      <text x="6" y="164" class="muted" font-size="10">Sibling (gate/up)</text>
+      <rect x="150" y="139" width="221.80" height="13" fill="var(--c-evolved)" rx="1.5"/>
+      <rect x="150" y="154" width="158.43" height="10" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="377" y="150" font-size="11" font-weight="600" class="mono">3,802.2 (+40.00%)</text>
+      <text x="314" y="163" font-size="10" class="muted mono">2,715.9</text>
+
+      <text x="6" y="192" font-size="11.5">14336x32x4096</text>
+      <text x="6" y="206" class="muted" font-size="10">Sibling (gate/up)</text>
+      <rect x="150" y="181" width="286.91" height="13" fill="var(--c-evolved)" rx="1.5"/>
+      <rect x="150" y="196" width="206.45" height="10" fill="var(--c-stock)" fill-opacity="0.72" rx="1.5"/>
+      <text x="442" y="192" font-size="11" font-weight="600" class="mono">4,918.5 (+38.97%)</text>
+      <text x="362" y="205" font-size="10" class="muted mono">3,539.2</text>
+    </svg>
+  </section>
+
+  <!-- PANEL 4: Multi-Vendor Constrained MAP-Elites Archive -->
+  <section aria-labelledby="p4-title">
+    <h2 id="p4-title">4. Multi-Vendor Constrained MAP-Elites Coverage (376 cells across 39 regimes, 9 ABBA campaigns &amp; 7 profiles)</h2>
+    <p class="sub">Populated feasible behavioral niches across vendor constraints (all 27/27 unique GF(2) swizzles, shears, and lane permutations verified across all 4 Z3 SMT theorems; 108/108 theorem flags).</p>
+    <svg class="chart" viewBox="0 0 640 156" height="156" role="img" aria-label="Horizontal bar chart of populated Constrained MAP-Elites archive cells across 7 hardware profiles">
+      <line x1="130" y1="132" x2="430" y2="132" stroke="var(--rule)"/>
+      <g class="muted" font-size="10">
+        <line x1="130" y1="4" x2="130" y2="136" stroke="var(--rule)"/>
+        <text x="130" y="148" text-anchor="middle">0</text>
+        <line x1="230" y1="4" x2="230" y2="136" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="230" y="148" text-anchor="middle">40</text>
+        <line x1="330" y1="4" x2="330" y2="136" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="330" y="148" text-anchor="middle">80</text>
+        <line x1="430" y1="4" x2="430" y2="136" stroke="var(--rule)" stroke-dasharray="2,3"/>
+        <text x="430" y="148" text-anchor="middle">120 cells</text>
+      </g>
+
+      <text x="4" y="17" font-size="11" class="mono">nvidia_turing</text>
+      <rect x="130" y="7" width="245.0" height="12" fill="var(--c-evolved)" rx="1.5"/>
+      <text x="382" y="17" font-size="10" class="mono">98 cells (8 reg; 6 ABBA live)</text>
+
+      <text x="4" y="35" font-size="11" class="mono">amd_rdna3</text>
+      <rect x="130" y="25" width="167.5" height="12" fill="var(--c-evolved)" fill-opacity="0.80" rx="1.5"/>
+      <text x="304" y="35" font-size="10" class="mono">67 cells (6 reg; static+SPIR-V)</text>
+
+      <text x="4" y="53" font-size="11" class="mono">apple_agx_m1</text>
+      <rect x="130" y="43" width="152.5" height="12" fill="var(--c-evolved)" fill-opacity="0.72" rx="1.5"/>
+      <text x="289" y="53" font-size="10" class="mono">61 cells (6 reg; 0x6f guarded)</text>
+
+      <text x="4" y="71" font-size="11" class="mono">intel_xe1</text>
+      <rect x="130" y="61" width="147.5" height="12" fill="var(--c-evolved)" fill-opacity="0.66" rx="1.5"/>
+      <text x="284" y="71" font-size="10" class="mono">59 cells (6 reg; static+SPIR-V)</text>
+
+      <text x="4" y="89" font-size="11" class="mono">intel_uhd_gen9</text>
+      <rect x="130" y="79" width="145.0" height="12" fill="var(--c-pass)" rx="1.5"/>
+      <text x="282" y="89" font-size="10" class="mono">58 cells (6 reg; 3 ABBA live)</text>
+
+      <text x="4" y="107" font-size="11" class="mono">amd_rdna2</text>
+      <rect x="130" y="97" width="65.0" height="12" fill="var(--c-evolved)" fill-opacity="0.56" rx="1.5"/>
+      <text x="202" y="107" font-size="10" class="mono">26 cells (4 reg; static+SPIR-V)</text>
+
+      <text x="4" y="125" font-size="11" class="mono">cpu_avx2_neon</text>
+      <rect x="130" y="115" width="17.5" height="12" fill="var(--c-evolved)" fill-opacity="0.48" rx="1.5"/>
+      <text x="154" y="125" font-size="10" class="mono">7 cells (3 reg; static+SPIR-V)</text>
+    </svg>
+  </section>
+
+  <!-- Accessible Data Table Parity -->
+  <details>
+    <summary>Accessible Data Tables &amp; Complete Receipt Parity (Phase 1 + Phase 2)</summary>
+    <table>
+      <caption>Table 1: Phase 2 Intel UHD Gen9 test-backend-ops E2E &amp; Sibling Generalization (10/10 zero spills &amp; 0 B scratch; 9/10 SIMD16, f32 SIMD8)</caption>
+      <thead>
+        <tr>
+          <th scope="col">Shape / Role</th>
+          <th scope="col" class="num">Stock us</th>
+          <th scope="col" class="num">Evolved us</th>
+          <th scope="col" class="num">Stock GF</th>
+          <th scope="col" class="num">Evolved GF</th>
+          <th scope="col" class="num">E2E Gain</th>
+          <th scope="col" class="num">GRF (S->E)</th>
+          <th scope="col" class="num">SIMD</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>q4_K 4096x512x14336 (mm_m_q4k)</td><td class="num">505,541.38</td><td class="num">270,529.88</td><td class="num">118.9</td><td class="num">222.3</td><td class="num">+86.87%</td><td class="num">179->100 (75->0sp)</td><td class="num">S8->S16</td></tr>
+        <tr><td>q4_K 4096x32x14336 (mm_s_q4k)</td><td class="num">41,740.76</td><td class="num">20,652.65</td><td class="num">90.0</td><td class="num">182.0</td><td class="num">+102.11%</td><td class="num">170->100 (76->0sp)</td><td class="num">S8->S16</td></tr>
+        <tr><td>f16 4096x512x14336 (mm_m_f16)</td><td class="num">532,216.75</td><td class="num">257,577.62</td><td class="num">113.0</td><td class="num">233.4</td><td class="num">+106.62%</td><td class="num">173->88 (75->0sp)</td><td class="num">S8->S16</td></tr>
+        <tr><td>q8_0 4096x512x14336 (sibling)</td><td class="num">512,750.25</td><td class="num">264,117.12</td><td class="num">117.3</td><td class="num">227.7</td><td class="num">+94.14%</td><td class="num">179->94 (75->0sp)</td><td class="num">S8->S16</td></tr>
+        <tr><td>q4_0 4096x512x14336 (sibling)</td><td class="num">522,548.00</td><td class="num">239,314.59</td><td class="num">115.1</td><td class="num">251.3</td><td class="num">+118.35%</td><td class="num">179->92 (75->0sp)</td><td class="num">S8->S16</td></tr>
+        <tr><td>q5_K 4096x512x14336 (sibling)</td><td class="num">513,665.50</td><td class="num">275,268.88</td><td class="num">117.1</td><td class="num">218.4</td><td class="num">+86.61%</td><td class="num">179->104 (75->0sp)</td><td class="num">S8->S16</td></tr>
+        <tr><td>iq4_xs 4096x512x14336 (sibling)</td><td class="num">512,339.75</td><td class="num">276,822.75</td><td class="num">117.4</td><td class="num">217.2</td><td class="num">+85.08%</td><td class="num">179->88 (75->0sp)</td><td class="num">S8->S16</td></tr>
+        <tr><td>f32 4096x512x14336 (sibling)</td><td class="num">469,017.62</td><td class="num">401,170.50</td><td class="num">128.2</td><td class="num">149.9</td><td class="num">+16.91%</td><td class="num">170->74 (49->0sp)</td><td class="num">S8->S8</td></tr>
+        <tr><td>q4_K 14336x32x4096 (sibling)</td><td class="num">40,982.50</td><td class="num">19,713.79</td><td class="num">91.7</td><td class="num">190.6</td><td class="num">+107.89%</td><td class="num">170->100 (76->0sp)</td><td class="num">S8->S16</td></tr>
+        <tr><td>q4_K 4096x33x14336 (sibling)</td><td class="num">63,872.61</td><td class="num">34,580.07</td><td class="num">60.7</td><td class="num">112.1</td><td class="num">+84.71%</td><td class="num">179->100 (75->0sp)</td><td class="num">S8->S16</td></tr>
+      </tbody>
+    </table>
+    <table>
+      <caption>Table 2: Phase 2 Intel UHD Gen9 Equal-Budget (B=16) vk_runner Controls (3/3 exported_prof_matches_runner=true, max_ab_diff=0.0)</caption>
+      <thead>
+        <tr>
+          <th scope="col">Slot / Evo Shape (Winner == Exported)</th>
+          <th scope="col" class="num">vs Stock (CI95)</th>
+          <th scope="col" class="num">Campaign Rnd</th>
+          <th scope="col" class="num">vs Rnd Raw (CI95)</th>
+          <th scope="col" class="num">vs Rnd Prod (CI95)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>mm_m_q4k q4_K 4096x64x4096 (44a95f70)</td><td class="num">+91.68% [89.06, 92.26]</td><td class="num">+62.04%</td><td class="num">+19.21% [18.11, 20.52]</td><td class="num">+0.27% [-0.08, 1.05] (id)</td></tr>
+        <tr><td>mm_s_q4k q4_K 4096x32x4096 (343fb510)</td><td class="num">+132.85% [132.59, 135.32]</td><td class="num">+122.58%</td><td class="num">+5.45% [4.29, 7.76]</td><td class="num">-0.59% [-0.99, 1.57] (tie)</td></tr>
+        <tr><td>mm_m_f16 f16 4096x64x4096 (262c8a77)</td><td class="num">+83.25% [81.37, 85.48]</td><td class="num">+4.73%</td><td class="num">+75.37% [72.46, 76.02]</td><td class="num">+26.41% [25.36, 27.90]</td></tr>
+      </tbody>
+    </table>
+    <table>
+      <caption>Table 3: Phase 1 RTX 2060 Max-Q E2E Kill Gate, Sibling Shapes, Controls &amp; Rejections (&lt;150 MiB VRAM)</caption>
+      <thead>
+        <tr>
+          <th scope="col">Shape / Campaign</th>
+          <th scope="col" class="num">vk_runner ME</th>
+          <th scope="col" class="num">vk_runner Rnd</th>
+          <th scope="col" class="num">Real E2E</th>
+          <th scope="col">Verdict</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>mm_n32 q4_K 4096x32x14336 (876062c2 vs Stock)</td><td class="num">+50.46% [44.1, 61.8]</td><td class="num">+15.39%</td><td class="num">+45.84% (4,843.8 GF)</td><td>PROMOTED</td></tr>
+        <tr><td>Exported 876062c2 vs Rnd Raw (9e2a366d)</td><td class="num">+34.51% [33.9, 34.6]</td><td class="num">-</td><td class="num">-</td><td>PASS</td></tr>
+        <tr><td>Exported 876062c2 vs Rnd Prod (20cbb85f)</td><td class="num">+19.25% [4.0, 19.4]</td><td class="num">-</td><td class="num">-</td><td>PASS</td></tr>
+        <tr><td>Sibling narrow-N: 4096x17 / 4096x24 / 14336x24 / 14336x32</td><td class="num">-</td><td class="num">-</td><td class="num">+44.91 / +41.06 / +40.00 / +38.97%</td><td>PASS</td></tr>
+        <tr><td>mul_mm_cm1 q4_K 4096x16x14336</td><td class="num">+35.68% [35.1, 36.4]</td><td class="num">+9.08%</td><td class="num">+1.67%</td><td>REJECTED (&lt;5%)</td></tr>
+        <tr><td>mul_mat_vecq q8_0 4096x1x14336</td><td class="num">+17.98% [17.9, 18.0]</td><td class="num">+10.95%</td><td class="num">-3.42%</td><td>REJECTED (&lt;5%)</td></tr>
+        <tr><td>mul_mat_vecq q4_K 4096x4x14336</td><td class="num">+67.14% [65.9, 68.6]</td><td class="num">+48.17%</td><td class="num">-46.35%</td><td>REJECTED (&lt;5%)</td></tr>
+      </tbody>
+    </table>
+  </details>
+
+  <p class="prov">Provenance: tools/sandrune/evolve/receipts/kill_gate_receipt_intel_uhd_gen9.json (patch SHA 19d3e850..., provenance SHA 559592ba..., 1,922/1,922 correctness, RAM &gt;= 7,386 MiB), kill_gate_receipt.json (patch SHA 60931ac9..., 1,281/1,281 correctness, peak +92/+37/+74 MiB above 5,427 MiB baseline), z3_gf2_proofs.json (27/27, 108/108 flags), map_elites_archive.json (39 regimes, 376 cells).</p>
+</main>
+</body>
+</html>
