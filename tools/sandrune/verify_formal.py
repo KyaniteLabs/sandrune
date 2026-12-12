@@ -23,18 +23,24 @@ equation/protocol models from direct CLI property fuzzing):
                   AGX TG-SRAM budget across all warptiles (AGX & Intel Xe)
      - Model 1.8: COOPMAT_B_ROW_MAJOR linear indexing bounds (0 <= k*stride + n
                   < BK*stride) & loadc_b + l < BN guard across all warptiles
+     - Model 1.9: Q1_0_SB8 native mul_mm bit-unpacking bijection & B4/B6/B8
+                  symmetric two's-complement bit-plane zero-bias exactness
+     - Model 1.10: IQ4_XS 1/16 FP16 pre-scaling + 4-term midpoint promote (safe to
+                   |b|=2,063, exact at 2^-19) & DP4A Q4_K/Q5_K uvec4 packed128 indexing bijection
   2. Explicit-State Protocol Model Checking (abstract in-memory BFS):
      - Model 2.1: Mutex-serialized 2-writer + concurrent-reader model of
                   ggml_vk_save_pipeline_cache() (.tmp.<pid>.<seq> + rename() +
-                  post-rename dirty=false; excludes SIGKILL and OS fsync)
+                  generation-tracked dirty clear; excludes SIGKILL and OS fsync)
   3. Symbolic & Floating-Point Analytical Checks (SymPy):
      - Check 3.1: Q1_0 SB8 144-byte stride (144n mod 16 == 0) & textbook
                   IEEE-754 FP32 Higham bound gamma_256 = 1.53e-5 (K=256 F32-acc)
      - Check 3.2: block_q4_K_packed128 (144 B) & block_q5_K_packed128 (176 B)
                   16-byte alignment + 8-lane itid8 bijection over 256/256 weights
   4. Property-Based CLI Input-Hygiene Fuzzing (Hypothesis on real tools/sandrune/sandrune):
-     - Fuzz 4.1: 1,700 inputs against systemd_quote_arg, systemd_env_line,
-                 control-char rejection, validate_host, and ALIAS_RE
+     - Fuzz 4.1: 2,500 inputs against systemd_quote_arg, systemd_env_line,
+                 control-char rejection, validate_host, validate_device_arg,
+                 _validate_layer_k_schedule, _validate_repulsion_beta,
+                 _parse_vulkan_api_version, and ALIAS_RE
 
 Run with:
   uv run --no-project --with z3-solver --with hypothesis --with sympy python3 tools/sandrune/verify_formal.py
@@ -702,6 +708,7 @@ def z3_prove_coopmat_stage_alias_and_shmem():
     agx_configs = [
         ("AGX 128x128 BK=64 f16acc", 128, 128, 64, 16, 8, 8, 0, 0, 32768),
         ("AGX 64x64 BK=64 f16acc",    64,  64, 64,  4, 8, 8, 0, 0, 16384),
+        ("AGX 128x32 BK=64 MoE",     128,  32, 64,  8, 8, 8, 0, 128, 20608),
         ("AGX 128x64 BK=64 MoE",     128,  64, 64,  8, 8, 8, 0, 256, 24832),
         ("AGX 128x128 BK=32 IQ2_S",  128, 128, 32, 16, 8, 8, 0, 8192 + 4096, 28672),
     ]
@@ -766,6 +773,99 @@ def sympy_verify_v05_packed128_and_8lane_bijection():
     print("[PASS] SymPy Check 3.2: block_q4_K_packed128 (144B) & block_q5_K_packed128 (176B) 16B-aligned; 8-lane itid8 covers 256/256 weights bijectively")
 
 
+def z3_prove_v06_q1_0_sb8_and_b4_b6_zero_bias():
+    """
+    Model 1.9: Prove v0.6 Q1_0_SB8 native mul_mm bit-unpacking bijection & zero-bias
+    symmetric bit-plane quantization for B=4 ([-7,7]<<4), B=6 ([-31,31]<<2), and B=8 ([-127,127]).
+    """
+    # 1) Q1_0_SB8 bit-unpacking bijection: (sb, blk, word, shift) -> exact block_q1_0 byte/bit
+    s = Solver()
+    ib = BitVec("ib", 16)
+    iqs = BitVec("iqs", 16)
+    s.add(ib >= 0, ib < 4096, iqs >= 0, iqs < 16)
+    sb = ib >> 3
+    blk = ib & 7
+    w_idx = (blk << 2) | (iqs >> 2)
+    byte_in_w = iqs & 3
+    sb8_byte_in_sb = (w_idx << 2) + byte_in_w
+    expected_byte_in_sb = (blk << 4) + iqs
+    s.add(Or(sb * 8 + blk != ib, sb8_byte_in_sb != expected_byte_in_sb))
+    assert s.check() == unsat, f"Q1_0_SB8 bijection counterexample: {s.model()}"
+
+    # 2) Zero-bias two's-complement bit-plane identity for B4, B6, B8
+    for bits, lo, hi, shift in ((4, -7, 7, 4), (6, -31, 31, 2), (8, -127, 127, 0)):
+        sb_s = Solver()
+        q_raw = BitVec("q_raw", 16)
+        w = BitVec("w", 16)
+        sb_s.add(q_raw >= lo, q_raw <= hi, Or(w == 0, w == 1))
+        q = q_raw << shift
+        # Two's complement 8-bit bit-planes: only top `bits` planes (8-bits..7) are active
+        plane_sum = BitVecVal(0, 16)
+        for b in range(8 - bits, 8):
+            bit_q = (q >> b) & 1
+            wt = -128 if b == 7 else (1 << b)
+            plane_sum = plane_sum + If(And(w == 1, bit_q == 1), BitVecVal(wt, 16), BitVecVal(0, 16))
+        # Direct identity: 2 * sum_planes(w & q) - q == (2*w - 1) * q with ZERO truncation bias
+        lhs = 2 * plane_sum - q
+        rhs = (2 * w - 1) * q
+        sb_s.add(lhs != rhs)
+        assert sb_s.check() == unsat, f"Q1_0 B={bits} zero-bias counterexample: {sb_s.model()}"
+
+    print("[PASS] Z3 Model 1.9: Q1_0_SB8 native mul_mm bit-unpacking bijection & B4/B6/B8 symmetric bit-plane zero-bias exact ∀(ib,iqs,q,w)")
+
+
+def z3_prove_v06_iq4xs_and_dp4a_packed128():
+    """
+    Model 1.10: Prove v0.6 IQ4_XS 1/16 power-of-2 FP16 pre-scaling + 4-term midpoint FP32 promotion
+    (overflow-safe up to |b| = 2,063 AND zero subnormal underflow down to |b| = 2^-19),
+    and DP4A mul_mat_vecq Q4_K/Q5_K uvec4 packed128 indexing bijection vs packed32.
+    """
+    import struct
+
+    def f16_from_f32(x: float) -> float:
+        return struct.unpack("<e", struct.pack("<e", x))[0]
+
+    kvals_iq4nl = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+    for kv in kvals_iq4nl:
+        scaled = f16_from_f32(kv * 0.0625)
+        assert scaled * 16.0 == float(kv), f"IQ4_XS 1/16 scaling mismatch on {kv}: {scaled * 16.0}"
+    # Worst-case 4-term FP16 lane sum (midpoint promote after ll=0 and ll=1) of |kv|/16 * |b| <= 4 * (127/16) * |b| < 65504 => safe up to |b| = 2063
+    assert 4.0 * (127.0 / 16.0) * 2063.0 < 65504.0
+    # Subnormal preservation: 8 activations of 2^-19 with kv=1 -> 1/16 * 2^-19 = 2^-23 (exact FP16 subnormal), 0% error
+    b_tiny = f16_from_f32(2.0 ** -19)
+    term_tiny = f16_from_f32(b_tiny * f16_from_f32(1.0 * 0.0625))
+    assert term_tiny * 8.0 * 16.0 == 8.0 * (2.0 ** -19), f"IQ4_XS tiny-input underflow: {term_tiny * 128.0}"
+    b_small = f16_from_f32(17.0 * (2.0 ** -18))
+    term_small = f16_from_f32(b_small * f16_from_f32(1.0 * 0.0625))
+    assert term_small * 16.0 == b_small, f"IQ4_XS small-input precision loss: {term_small * 16.0} vs {b_small}"
+
+    # Z3 proof: Q4_K (144 B = 9 uvec4s) & Q5_K (176 B = 11 uvec4s) packed128 uvec4 indexing == packed32 byte offsets
+    s = Solver()
+    ib = BitVec("ib", 32)
+    s.add(ib >= 0, ib < 100000)
+    # Q4_K: 36 u32s/block == 9 uvec4s/block; qs starts at u32 offset 4 (uvec4 index 1)
+    qs_u32_q4 = BitVec("qs_u32_q4", 32)
+    s.add(qs_u32_q4 >= 0, qs_u32_q4 < 32, (qs_u32_q4 & 3) == 0)
+    s.push()
+    s.add((ib * 9 + 1 + (qs_u32_q4 >> 2)) * 4 != ib * 36 + 4 + qs_u32_q4)
+    assert s.check() == unsat, f"Q4_K packed128 counterexample: {s.model()}"
+    s.pop()
+
+    # Q5_K: 44 u32s/block == 11 uvec4s/block; qh starts at u32 offset 4 (uvec4 index 1), qs at u32 offset 12 (uvec4 index 3)
+    qh_u32_q5 = BitVec("qh_u32_q5", 32)
+    qs_u32_q5 = BitVec("qs_u32_q5", 32)
+    s.add(qh_u32_q5 >= 0, qh_u32_q5 < 8, (qh_u32_q5 & 3) == 0)
+    s.add(qs_u32_q5 >= 0, qs_u32_q5 < 32, (qs_u32_q5 & 3) == 0)
+    s.push()
+    s.add(Or(
+        (ib * 11 + 1 + (qh_u32_q5 >> 2)) * 4 != ib * 44 + 4 + qh_u32_q5,
+        (ib * 11 + 3 + (qs_u32_q5 >> 2)) * 4 != ib * 44 + 12 + qs_u32_q5,
+    ))
+    assert s.check() == unsat, f"Q5_K packed128 counterexample: {s.model()}"
+    s.pop()
+    print("[PASS] Z3 Model 1.10: IQ4_XS 1/16 FP16 exactness (safe to |b|=2,063, exact at 2^-19) & DP4A Q4_K/Q5_K uvec4 packed128 bijection exact ∀(ib,qs,qh)")
+
+
 def main():
     print("=== SANDRUNE & MESA HONEYKRISP 0x6f VERIFICATION & PROPERTY-TESTING SUITE ===")
     z3_prove_agx_lane_bijection()
@@ -776,11 +876,13 @@ def main():
     z3_prove_v05_zero_i2f_identities()
     z3_prove_coopmat_stage_alias_and_shmem()
     z3_prove_coopmat_b_row_major_bounds()
+    z3_prove_v06_q1_0_sb8_and_b4_b6_zero_bias()
+    z3_prove_v06_iq4xs_and_dp4a_packed128()
     model_check_pipeline_cache_protocol()
     sympy_verify_sb8_and_fp_bounds()
     sympy_verify_v05_packed128_and_8lane_bijection()
     run_hypothesis_fuzz()
-    print("=== ALL 12 CHECKS PASSED (8 Z3 equation models, 1 abstract BFS model, 2 SymPy checks, 1 Hypothesis CLI fuzzer) ===")
+    print("=== ALL 14 CHECKS PASSED (10 Z3 equation models, 1 abstract BFS model, 2 SymPy checks, 1 Hypothesis CLI fuzzer) ===")
 
 
 if __name__ == "__main__":

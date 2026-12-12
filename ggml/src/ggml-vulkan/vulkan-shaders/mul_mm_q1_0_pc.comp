@@ -136,6 +136,9 @@ void main() {
         for (uint idx = tid; idx < total_b_vecs; idx += 128u) {
             const uint c  = idx >> 3u;
             const uint wv = idx & 7u;
+            if (NUM_PLANES == 4u && (wv & 1u) == 0u) {
+                continue;
+            }
             const uint g_col = wg_n + c;
             sh_p[c][wv] = (g_col < p.N) ? data_b[b_batch + g_col * nb + ib].wplanes[wv] : uvec4(0u);
         }

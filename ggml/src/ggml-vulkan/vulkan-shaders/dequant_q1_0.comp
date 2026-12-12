@@ -4,7 +4,15 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#if defined(Q1_0_SB8)
+struct block_q1_0_sb8_bytes {
+    uint8_t   qs[128];
+    float16_t d[8];
+};
+layout (binding = 0) readonly buffer A {block_q1_0_sb8_bytes data_a[];};
+#else
 layout (binding = 0) readonly buffer A {block_q1_0 data_a[];};
+#endif
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
 void main() {
@@ -20,8 +28,15 @@ void main() {
 
     const uint b_idx = 512*i + 128*ir + 8*il;
 
+#if defined(Q1_0_SB8)
+    const uint sb   = ib >> 3u;
+    const uint bi   = ib & 7u;
+    const float d   = float(data_a[sb].d[bi]);
+    const uint bits = uint(data_a[sb].qs[bi * 16u + il]);
+#else
     const float d = float(data_a[ib].d);
     const uint bits = uint(data_a[ib].qs[il]);
+#endif
 
     [[unroll]] for (uint l = 0; l < 8; ++l) {
         data_b[b_idx + l] = D_TYPE((bits & (1u << l)) != 0u ? d : -d);
