@@ -13,9 +13,16 @@ struct block_a_prefetch {
 
 block_a_prefetch block_a_load(uint ib, uint loadr) {
     block_a_prefetch blk;
-    blk.qs = pack32(u16vec2(data_a_packed16[ib].qs[loadr * 2],
-                             data_a_packed16[ib].qs[loadr * 2 + 1]));
-    blk.d = data_a_packed16[ib].d;
+    if (Q4_0_SB8 != 0u) {
+        const uint sb = ib >> 3u;
+        const uint bi = ib & 7u;
+        blk.qs = data_a_q4_sb8_u32[sb].qs[(bi << 2u) | loadr];
+        blk.d = data_a_q4_sb8_u32[sb].d[bi];
+    } else {
+        blk.qs = pack32(u16vec2(data_a_packed16[ib].qs[loadr * 2],
+                                 data_a_packed16[ib].qs[loadr * 2 + 1]));
+        blk.d = data_a_packed16[ib].d;
+    }
     return blk;
 }
 
@@ -184,12 +191,24 @@ block_a_prefetch block_a_load(uint ib, uint loadr) {
     block_a_prefetch blk;
     const uint ib_k = ib / 8;
     const uint ib32 = ib % 8;
-    blk.qs = data_a_packed32[ib_k].qs[4 * ib32 + loadr];
     blk.d = 0.0;
-    if (loadr == 0) {
-        const uint sl = (data_a_packed32[ib_k].scales_l >> (4 * ib32)) & 0xF;
-        const uint sh = (data_a_packed32[ib_k].scales_h >> (2 * ib32)) & 3;
-        blk.d = float(data_a_packed32[ib_k].d) * float(int(sl | (sh << 4)) - 32);
+    if (IQ4_XS_SB2 != 0u) {
+        const uint sb = ib_k >> 1u;
+        const uint bi = ib_k & 1u;
+        blk.qs = data_a_iq4_sb2_v1[sb].qs[(bi << 5u) | (4u * ib32 + loadr)];
+        if (loadr == 0) {
+            const uvec2 m = data_a_iq4_sb2_v1[sb].meta[bi];
+            const uint sl = (m.y >> (4u * ib32)) & 0xFu;
+            const uint sh = (m.x >> (16u + 2u * ib32)) & 3u;
+            blk.d = unpackHalf2x16(m.x).x * float(int(sl | (sh << 4u)) - 32);
+        }
+    } else {
+        blk.qs = data_a_packed32[ib_k].qs[4 * ib32 + loadr];
+        if (loadr == 0) {
+            const uint sl = (data_a_packed32[ib_k].scales_l >> (4 * ib32)) & 0xF;
+            const uint sh = (data_a_packed32[ib_k].scales_h >> (2 * ib32)) & 3;
+            blk.d = float(data_a_packed32[ib_k].d) * float(int(sl | (sh << 4)) - 32);
+        }
     }
     return blk;
 }
@@ -360,14 +379,30 @@ block_a_prefetch block_a_load(uint ib, uint loadr) {
     const uint g = sub / 4;
     const uint j = sub % 4;
 
-    const uint ql_u16 = g * 32 + (j & 1) * 16 + loadr * 4;
-    const uint qh_u16 = g * 16 + loadr * 4;
     const uint qh_shift = j * 2;
+    uint32_t ql0, ql1, qh0, qh1;
+    if (Q6_K_SB8 != 0u) {
+        const uint sb = ib_k >> 3u;
+        const uint bi = ib_k & 7u;
+        const uvec2 ql_v = data_a_q6_sb8_u64[sb].b[bi].ql[(g << 3u) | ((j & 1u) << 2u) | loadr];
+        const uvec2 qh_v = data_a_q6_sb8_u64[sb].b[bi].qh[(g << 2u) | loadr];
+        ql0 = ql_v.x;
+        ql1 = ql_v.y;
+        qh0 = qh_v.x;
+        qh1 = qh_v.y;
+    } else {
+        const uint ql_u16 = g * 32 + (j & 1) * 16 + loadr * 4;
+        const uint qh_u16 = g * 16 + loadr * 4;
 
-    uint32_t ql0 = pack32(u16vec2(data_a_packed16[ib_k].ql[ql_u16    ],
-                                   data_a_packed16[ib_k].ql[ql_u16 + 1]));
-    uint32_t ql1 = pack32(u16vec2(data_a_packed16[ib_k].ql[ql_u16 + 2],
-                                   data_a_packed16[ib_k].ql[ql_u16 + 3]));
+        ql0 = pack32(u16vec2(data_a_packed16[ib_k].ql[ql_u16    ],
+                             data_a_packed16[ib_k].ql[ql_u16 + 1]));
+        ql1 = pack32(u16vec2(data_a_packed16[ib_k].ql[ql_u16 + 2],
+                             data_a_packed16[ib_k].ql[ql_u16 + 3]));
+        qh0 = pack32(u16vec2(data_a_packed16[ib_k].qh[qh_u16    ],
+                             data_a_packed16[ib_k].qh[qh_u16 + 1]));
+        qh1 = pack32(u16vec2(data_a_packed16[ib_k].qh[qh_u16 + 2],
+                             data_a_packed16[ib_k].qh[qh_u16 + 3]));
+    }
     if (j >= 2) {
         ql0 = (ql0 >> 4) & 0x0F0F0F0F;
         ql1 = (ql1 >> 4) & 0x0F0F0F0F;
@@ -375,11 +410,6 @@ block_a_prefetch block_a_load(uint ib, uint loadr) {
         ql0 = ql0 & 0x0F0F0F0F;
         ql1 = ql1 & 0x0F0F0F0F;
     }
-
-    uint32_t qh0 = pack32(u16vec2(data_a_packed16[ib_k].qh[qh_u16    ],
-                                   data_a_packed16[ib_k].qh[qh_u16 + 1]));
-    uint32_t qh1 = pack32(u16vec2(data_a_packed16[ib_k].qh[qh_u16 + 2],
-                                   data_a_packed16[ib_k].qh[qh_u16 + 3]));
 
     blk.qs0 = ql0 | (((qh0 >> qh_shift) & 0x03030303) << 4);
     blk.qs1 = ql1 | (((qh1 >> qh_shift) & 0x03030303) << 4);
@@ -397,9 +427,20 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     if (loadr == 0) {
         const uint ib_k = blk.ib / 8;
         const uint sub = blk.ib % 8;
-        i8vec2 sc = unpack8(int32_t(int16_t(data_a_packed16[ib_k].scales[sub]))).xy;
-        buf_a_d[(ks * KSCALES    ) * BM + buf_ib] = in_bounds ? float(data_a_packed16[ib_k].d) * float(sc.x) : 0.0f;
-        buf_a_d[(ks * KSCALES + 1) * BM + buf_ib] = in_bounds ? float(data_a_packed16[ib_k].d) * float(sc.y) : 0.0f;
+        i8vec2 sc;
+        float d_f;
+        if (Q6_K_SB8 != 0u) {
+            const uint sb = ib_k >> 3u;
+            const uint bi = ib_k & 7u;
+            const uint32_t sc_u32 = data_a_q6_sb8_u64[sb].b[bi].scales[sub >> 1u];
+            sc = unpack8(int32_t(sc_u32 >> ((sub & 1u) << 4u))).xy;
+            d_f = float(data_a_q6_sb8_u64[sb].d[bi]);
+        } else {
+            sc = unpack8(int32_t(int16_t(data_a_packed16[ib_k].scales[sub]))).xy;
+            d_f = float(data_a_packed16[ib_k].d);
+        }
+        buf_a_d[(ks * KSCALES    ) * BM + buf_ib] = in_bounds ? d_f * float(sc.x) : 0.0f;
+        buf_a_d[(ks * KSCALES + 1) * BM + buf_ib] = in_bounds ? d_f * float(sc.y) : 0.0f;
     }
 }
 

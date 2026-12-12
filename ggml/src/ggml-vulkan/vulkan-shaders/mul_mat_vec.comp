@@ -13,7 +13,11 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 #define AGX_EFF_BS BLOCK_SIZE
 #endif
 
-#if !defined(DATA_A_F32) && !defined(DATA_A_F16) && !defined(DATA_A_BF16) && !defined(DATA_A_F8_E4M3)
+#if defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)
+#define K_PER_ITER 32
+#elif defined(DATA_A_Q8_0) && defined(Q8_0_SB8) && !defined(Q8_0_SB8_K8)
+#define K_PER_ITER 16
+#elif !defined(DATA_A_F32) && !defined(DATA_A_F16) && !defined(DATA_A_BF16) && !defined(DATA_A_F8_E4M3)
 #define K_PER_ITER 8
 #else
 #define K_PER_ITER 4
@@ -22,7 +26,66 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 uint a_offset, b_offset, d_offset, y_offset;
 
-#if (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || defined(DATA_A_Q4_0) || defined(DATA_A_IQ4_NL)
+#if defined(DATA_A_Q8_0) && defined(Q8_0_SB8)
+struct block_q8_0_sb8_v4 {
+    uvec4     qs[16];
+    float16_t d[8];
+};
+struct block_q8_0_sb8_v2 {
+    uvec2     qs[32];
+    float16_t d[8];
+};
+struct block_q8_0_sb8_v1 {
+    uint      qs[64];
+    float16_t d[8];
+};
+layout (binding = 0) readonly buffer ASb8Q8V4 { block_q8_0_sb8_v4 data_a_q8_sb8[]; };
+layout (binding = 0) readonly buffer ASb8Q8V2 { block_q8_0_sb8_v2 data_a_q8_sb8_v2[]; };
+layout (binding = 0) readonly buffer ASb8Q8V1 { block_q8_0_sb8_v1 data_a_q8_sb8_v1[]; };
+
+void unpack_q8_uint(const uint qw, const f16vec2 c9, out f16vec2 v0, out f16vec2 v1) {
+    const uint w = qw ^ 0x80808080u;
+    const uint h0 = w;
+    const uint h1 = w >> 16u;
+    v0 = unpackFloat2x16(((h0 & 0x00FFu) | ((h0 & 0xFF00u) << 8u)) | 0x48004800u) + c9;
+    v1 = unpackFloat2x16(((h1 & 0x00FFu) | ((h1 & 0xFF00u) << 8u)) | 0x48004800u) + c9;
+}
+
+void unpack_q8_uvec2(const uvec2 qv, const f16vec2 c9, out f16vec2 v0, out f16vec2 v1, out f16vec2 v2, out f16vec2 v3) {
+    unpack_q8_uint(qv.x, c9, v0, v1);
+    unpack_q8_uint(qv.y, c9, v2, v3);
+}
+#endif
+
+#if defined(DATA_A_Q4_0) && defined(Q4_0_SB8)
+struct block_q4_0_sb8_v4 {
+    uvec4     qs[8];
+    float16_t d[8];
+};
+struct block_q4_0_sb8_v2 {
+    uvec2     qs[16];
+    float16_t d[8];
+};
+struct block_q4_0_sb8_v1 {
+    uint      qs[32];
+    float16_t d[8];
+};
+layout (binding = 0) readonly buffer ASb8Q4V4 { block_q4_0_sb8_v4 data_a_q4_sb8[]; };
+layout (binding = 0) readonly buffer ASb8Q4V2 { block_q4_0_sb8_v2 data_a_q4_sb8_v2[]; };
+layout (binding = 0) readonly buffer ASb8Q4V1 { block_q4_0_sb8_v1 data_a_q4_sb8_v1[]; };
+
+void unpack_q4_uint(const uint qw, const f16vec2 c645, const f16vec2 c45,
+                    out f16vec2 vlo0, out f16vec2 vlo1, out f16vec2 vhi0, out f16vec2 vhi1) {
+    const uint h0 = qw;
+    const uint h1 = qw >> 16u;
+    vlo0 = unpackFloat2x16(((h0 & 0x000Fu) | ((h0 & 0x0F00u) << 8u)) | 0x54005400u) + c645;
+    vlo1 = unpackFloat2x16(((h1 & 0x000Fu) | ((h1 & 0x0F00u) << 8u)) | 0x54005400u) + c645;
+    vhi0 = unpackFloat2x16(((h0 & 0x00F0u) | ((h0 & 0xF000u) << 8u)) | 0x44004400u) + c45;
+    vhi1 = unpackFloat2x16(((h1 & 0x00F0u) | ((h1 & 0xF000u) << 8u)) | 0x44004400u) + c45;
+}
+#endif
+
+#if (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || (defined(DATA_A_Q4_0) && !defined(Q4_0_SB8)) || defined(DATA_A_IQ4_NL)
 shared f16vec2 sh_agx_pair[256]; // 1 KB: sh_agx_pair[byte] = (val(lo), val(hi))
 void init_agx_pair_lut() {
     const uint lid = gl_LocalInvocationID.x;
@@ -79,7 +142,219 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     const uint iqs = (col%QUANT_K)/QUANT_R; // quant index
     const uint iybs = col - col%QUANT_K; // y block start index
 
-#if K_PER_ITER == 8
+#if K_PER_ITER == 32
+    // fp16(0x5400 | lo) - 64.5 == (lo - 8)/16; fp16(0x4400 | (hi << 4)) - 4.5 == (hi - 8)/16.
+    // Max 4-term f16vec2 FMA partial <= 2*|b|, overflow-free up to |b| <= 32752.
+    const f16vec2 c645 = f16vec2(-64.5);
+    const f16vec2 c45  = f16vec2(-4.5);
+    const uint col_blk = col >> 5u;
+    const uint bi = col_blk & 7u;
+    const uint row_sb_stride = p.ncols >> 8u;
+    const uint sb_base = (a_offset >> 3u) + first_row * row_sb_stride + (col_blk >> 3u);
+
+    if (NUM_COLS == 1u) {
+        const uint bidx = (b_offset + iybs) >> 2u;
+        const B_TYPEV4 bv0 = data_b_v4[bidx     ];
+        const B_TYPEV4 bv1 = data_b_v4[bidx + 1u];
+        const B_TYPEV4 bv2 = data_b_v4[bidx + 2u];
+        const B_TYPEV4 bv3 = data_b_v4[bidx + 3u];
+        const B_TYPEV4 bv4 = data_b_v4[bidx + 4u];
+        const B_TYPEV4 bv5 = data_b_v4[bidx + 5u];
+        const B_TYPEV4 bv6 = data_b_v4[bidx + 6u];
+        const B_TYPEV4 bv7 = data_b_v4[bidx + 7u];
+        const f16vec2 blo0 = f16vec2(bv0.xy), blo1 = f16vec2(bv0.zw);
+        const f16vec2 blo2 = f16vec2(bv1.xy), blo3 = f16vec2(bv1.zw);
+        const f16vec2 blo4 = f16vec2(bv2.xy), blo5 = f16vec2(bv2.zw);
+        const f16vec2 blo6 = f16vec2(bv3.xy), blo7 = f16vec2(bv3.zw);
+        const f16vec2 bhi0 = f16vec2(bv4.xy), bhi1 = f16vec2(bv4.zw);
+        const f16vec2 bhi2 = f16vec2(bv5.xy), bhi3 = f16vec2(bv5.zw);
+        const f16vec2 bhi4 = f16vec2(bv6.xy), bhi5 = f16vec2(bv6.zw);
+        const f16vec2 bhi6 = f16vec2(bv7.xy), bhi7 = f16vec2(bv7.zw);
+        uint sb = sb_base;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uvec4 qv = data_a_q4_sb8[sb].qs[bi];
+            const FLOAT_TYPE d = FLOAT_TYPE(data_a_q4_sb8[sb].d[bi]) * FLOAT_TYPE(16.0);
+            sb += row_sb_stride;
+            f16vec2 vlo0, vlo1, vhi0, vhi1;
+            unpack_q4_uint(qv.x, c645, c45, vlo0, vlo1, vhi0, vhi1);
+            const f16vec2 acc0 = fma(blo0, vlo0, fma(blo1, vlo1, fma(bhi0, vhi0, bhi1 * vhi1)));
+            unpack_q4_uint(qv.y, c645, c45, vlo0, vlo1, vhi0, vhi1);
+            const f16vec2 acc1 = fma(blo2, vlo0, fma(blo3, vlo1, fma(bhi2, vhi0, bhi3 * vhi1)));
+            unpack_q4_uint(qv.z, c645, c45, vlo0, vlo1, vhi0, vhi1);
+            const f16vec2 acc2 = fma(blo4, vlo0, fma(blo5, vlo1, fma(bhi4, vhi0, bhi5 * vhi1)));
+            unpack_q4_uint(qv.w, c645, c45, vlo0, vlo1, vhi0, vhi1);
+            const f16vec2 acc3 = fma(blo6, vlo0, fma(blo7, vlo1, fma(bhi6, vhi0, bhi7 * vhi1)));
+            const FLOAT_TYPE s01 = (FLOAT_TYPE(acc0.x) + FLOAT_TYPE(acc0.y)) + (FLOAT_TYPE(acc1.x) + FLOAT_TYPE(acc1.y));
+            const FLOAT_TYPE s23 = (FLOAT_TYPE(acc2.x) + FLOAT_TYPE(acc2.y)) + (FLOAT_TYPE(acc3.x) + FLOAT_TYPE(acc3.y));
+            temp[0][n] = fma(d, s01 + s23, temp[0][n]);
+        }
+    } else if (NUM_COLS <= 4u) {
+        const uint qidx2_base = bi << 1u;
+        [[dont_unroll]] for (uint phase = 0u; phase < 2u; ++phase) {
+            const uint b_lo_off = b_offset + iybs + (phase << 3u);
+            const uint b_hi_off = b_lo_off + 16u;
+            f16vec2 blo0[NUM_COLS], blo1[NUM_COLS], blo2[NUM_COLS], blo3[NUM_COLS];
+            f16vec2 bhi0[NUM_COLS], bhi1[NUM_COLS], bhi2[NUM_COLS], bhi3[NUM_COLS];
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint j_base = j * p.batch_stride_b;
+                const uint bidx_lo = (j_base + b_lo_off) >> 2u;
+                const uint bidx_hi = (j_base + b_hi_off) >> 2u;
+                const B_TYPEV4 bv0 = data_b_v4[bidx_lo     ];
+                const B_TYPEV4 bv1 = data_b_v4[bidx_lo + 1u];
+                const B_TYPEV4 bv2 = data_b_v4[bidx_hi     ];
+                const B_TYPEV4 bv3 = data_b_v4[bidx_hi + 1u];
+                blo0[j] = f16vec2(bv0.xy);
+                blo1[j] = f16vec2(bv0.zw);
+                blo2[j] = f16vec2(bv1.xy);
+                blo3[j] = f16vec2(bv1.zw);
+                bhi0[j] = f16vec2(bv2.xy);
+                bhi1[j] = f16vec2(bv2.zw);
+                bhi2[j] = f16vec2(bv3.xy);
+                bhi3[j] = f16vec2(bv3.zw);
+            }
+            const uint qidx2 = qidx2_base + phase;
+            uint sb = sb_base;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uvec2 qv = data_a_q4_sb8_v2[sb].qs[qidx2];
+                const FLOAT_TYPE d = FLOAT_TYPE(data_a_q4_sb8_v2[sb].d[bi]) * FLOAT_TYPE(16.0);
+                sb += row_sb_stride;
+                f16vec2 vlo0, vlo1, vhi0, vhi1;
+                unpack_q4_uint(qv.x, c645, c45, vlo0, vlo1, vhi0, vhi1);
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const f16vec2 acc0 = fma(blo0[j], vlo0, fma(blo1[j], vlo1, fma(bhi0[j], vhi0, bhi1[j] * vhi1)));
+                    temp[j][n] = fma(d, FLOAT_TYPE(acc0.x) + FLOAT_TYPE(acc0.y), temp[j][n]);
+                }
+                unpack_q4_uint(qv.y, c645, c45, vlo0, vlo1, vhi0, vhi1);
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const f16vec2 acc1 = fma(blo2[j], vlo0, fma(blo3[j], vlo1, fma(bhi2[j], vhi0, bhi3[j] * vhi1)));
+                    temp[j][n] = fma(d, FLOAT_TYPE(acc1.x) + FLOAT_TYPE(acc1.y), temp[j][n]);
+                }
+            }
+        }
+    } else {
+        const uint qidx1_base = bi << 2u;
+        [[dont_unroll]] for (uint phase = 0u; phase < 4u; ++phase) {
+            const uint b_lo_off = b_offset + iybs + (phase << 2u);
+            const uint b_hi_off = b_lo_off + 16u;
+            f16vec2 blo0[NUM_COLS], blo1[NUM_COLS], bhi0[NUM_COLS], bhi1[NUM_COLS];
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint j_base = j * p.batch_stride_b;
+                const B_TYPEV4 bv0 = data_b_v4[(j_base + b_lo_off) >> 2u];
+                const B_TYPEV4 bv1 = data_b_v4[(j_base + b_hi_off) >> 2u];
+                blo0[j] = f16vec2(bv0.xy);
+                blo1[j] = f16vec2(bv0.zw);
+                bhi0[j] = f16vec2(bv1.xy);
+                bhi1[j] = f16vec2(bv1.zw);
+            }
+            const uint qidx1 = qidx1_base + phase;
+            uint sb = sb_base;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uint qw = data_a_q4_sb8_v1[sb].qs[qidx1];
+                const FLOAT_TYPE d = FLOAT_TYPE(data_a_q4_sb8_v1[sb].d[bi]) * FLOAT_TYPE(16.0);
+                sb += row_sb_stride;
+                f16vec2 vlo0, vlo1, vhi0, vhi1;
+                unpack_q4_uint(qw, c645, c45, vlo0, vlo1, vhi0, vhi1);
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const f16vec2 acc = fma(blo0[j], vlo0, fma(blo1[j], vlo1, fma(bhi0[j], vhi0, bhi1[j] * vhi1)));
+                    temp[j][n] = fma(d, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+                }
+            }
+        }
+    }
+#elif K_PER_ITER == 16
+    // 0x4800 has exp=18 (8.0, ULP=1/128): fp16(0x4800 | (q^0x80)) - 9.0 == q_signed / 128.0.
+    // Split 8 pairs into two 4-term FMA trees so max partial <= 4*|b| (safe for |b| <= 16,376)
+    // and promote all 4 scalar lanes to FLOAT_TYPE before reduction.
+    const f16vec2 c9 = f16vec2(-9.0);
+    const uint col_blk = col >> 5u;
+    const uint bi = col_blk & 7u;
+    const uint row_sb_stride = p.ncols >> 8u;
+    const uint sb_base = (a_offset >> 3u) + first_row * row_sb_stride + (col_blk >> 3u);
+
+    if (NUM_COLS == 1u) {
+        const uint bidx = (b_offset + iybs + iqs) >> 2u;
+        const B_TYPEV4 bv0 = data_b_v4[bidx     ];
+        const B_TYPEV4 bv1 = data_b_v4[bidx + 1u];
+        const B_TYPEV4 bv2 = data_b_v4[bidx + 2u];
+        const B_TYPEV4 bv3 = data_b_v4[bidx + 3u];
+        const f16vec2 b0 = f16vec2(bv0.xy);
+        const f16vec2 b1 = f16vec2(bv0.zw);
+        const f16vec2 b2 = f16vec2(bv1.xy);
+        const f16vec2 b3 = f16vec2(bv1.zw);
+        const f16vec2 b4 = f16vec2(bv2.xy);
+        const f16vec2 b5 = f16vec2(bv2.zw);
+        const f16vec2 b6 = f16vec2(bv3.xy);
+        const f16vec2 b7 = f16vec2(bv3.zw);
+        const uint qidx = (bi << 1u) | (iqs >> 4u);
+        uint sb = sb_base;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uvec4 qv = data_a_q8_sb8[sb].qs[qidx];
+            const FLOAT_TYPE d = FLOAT_TYPE(data_a_q8_sb8[sb].d[bi]) * FLOAT_TYPE(128.0);
+            sb += row_sb_stride;
+            f16vec2 v0, v1, v2, v3;
+            unpack_q8_uvec2(qv.xy, c9, v0, v1, v2, v3);
+            const f16vec2 acc0 = fma(b0, v0, fma(b1, v1, fma(b2, v2, b3 * v3)));
+            unpack_q8_uvec2(qv.zw, c9, v0, v1, v2, v3);
+            const f16vec2 acc1 = fma(b4, v0, fma(b5, v1, fma(b6, v2, b7 * v3)));
+            temp[0][n] = fma(d, (FLOAT_TYPE(acc0.x) + FLOAT_TYPE(acc0.y)) + (FLOAT_TYPE(acc1.x) + FLOAT_TYPE(acc1.y)), temp[0][n]);
+        }
+    } else if (NUM_COLS <= 4u) {
+        // 2-phase uvec2 (8 weights/phase) keeps live B at 4*NUM_COLS f16vec2 while preserving full NUM_ROWS B reuse.
+        const uint qidx2_base = (bi << 2u) | (iqs >> 3u);
+        [[dont_unroll]] for (uint phase = 0u; phase < 2u; ++phase) {
+            const uint b_off_p = b_offset + iybs + iqs + (phase << 3u);
+            f16vec2 b0[NUM_COLS], b1[NUM_COLS], b2[NUM_COLS], b3[NUM_COLS];
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint bidx = (j * p.batch_stride_b + b_off_p) >> 2u;
+                const B_TYPEV4 bv0 = data_b_v4[bidx     ];
+                const B_TYPEV4 bv1 = data_b_v4[bidx + 1u];
+                b0[j] = f16vec2(bv0.xy);
+                b1[j] = f16vec2(bv0.zw);
+                b2[j] = f16vec2(bv1.xy);
+                b3[j] = f16vec2(bv1.zw);
+            }
+            const uint qidx2 = qidx2_base + phase;
+            uint sb = sb_base;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uvec2 qv = data_a_q8_sb8_v2[sb].qs[qidx2];
+                const FLOAT_TYPE d = FLOAT_TYPE(data_a_q8_sb8_v2[sb].d[bi]) * FLOAT_TYPE(128.0);
+                sb += row_sb_stride;
+                f16vec2 v0, v1, v2, v3;
+                unpack_q8_uvec2(qv, c9, v0, v1, v2, v3);
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const f16vec2 acc = fma(b0[j], v0, fma(b1[j], v1, fma(b2[j], v2, b3[j] * v3)));
+                    temp[j][n] = fma(d, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+                }
+            }
+        }
+    } else {
+        // 4-phase uint (4 weights/phase) halves live B to 2*NUM_COLS f16vec2 so n=5..8 fits in 128 GRFs with full NUM_ROWS reuse.
+        const uint qidx1_base = (bi << 3u) | (iqs >> 2u);
+        [[dont_unroll]] for (uint phase = 0u; phase < 4u; ++phase) {
+            const uint b_off_p = b_offset + iybs + iqs + (phase << 2u);
+            f16vec2 b0[NUM_COLS], b1[NUM_COLS];
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint bidx = (j * p.batch_stride_b + b_off_p) >> 2u;
+                const B_TYPEV4 bv0 = data_b_v4[bidx];
+                b0[j] = f16vec2(bv0.xy);
+                b1[j] = f16vec2(bv0.zw);
+            }
+            const uint qidx1 = qidx1_base + phase;
+            uint sb = sb_base;
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uint qw = data_a_q8_sb8_v1[sb].qs[qidx1];
+                const FLOAT_TYPE d = FLOAT_TYPE(data_a_q8_sb8_v1[sb].d[bi]) * FLOAT_TYPE(128.0);
+                sb += row_sb_stride;
+                f16vec2 v0, v1;
+                unpack_q8_uint(qw, c9, v0, v1);
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const f16vec2 acc = fma(b0[j], v0, b1[j] * v1);
+                    temp[j][n] = fma(d, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+                }
+            }
+        }
+    }
+#elif K_PER_ITER == 8
 #if defined(DATA_A_Q8_0)
     f16vec2 b00[NUM_COLS], b01[NUM_COLS], b10[NUM_COLS], b11[NUM_COLS];
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -93,6 +368,25 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     }
     // 0x4800 has exp=18 (8.0, ULP=1/128): fp16(0x4800 | (q^0x80)) - 9.0 == q_signed / 128.0 (exact power of 2; safe up to |b| ~ 16,384).
     const f16vec2 c9 = f16vec2(-9.0);
+#if defined(Q8_0_SB8)
+    // Coalesced 64-bit uvec2 load across SB8 SoA keeps the 4x K-unroll and B register footprint of AoS.
+    const uint col_blk = col >> 5u;
+    const uint bi = col_blk & 7u;
+    const uint qidx2 = (bi << 2u) | (iqs >> 3u);
+    const uint row_sb_stride = p.ncols >> 8u;
+    uint sb = (a_offset >> 3u) + first_row * row_sb_stride + (col_blk >> 3u);
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uvec2 qv = data_a_q8_sb8_v2[sb].qs[qidx2];
+        const FLOAT_TYPE d = FLOAT_TYPE(data_a_q8_sb8_v2[sb].d[bi]) * FLOAT_TYPE(128.0);
+        sb += row_sb_stride;
+        f16vec2 v00, v01, v10, v11;
+        unpack_q8_uvec2(qv, c9, v00, v01, v10, v11);
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const f16vec2 acc = fma(b00[j], v00, fma(b01[j], v01, fma(b10[j], v10, b11[j] * v11)));
+            temp[j][n] = fma(d, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+        }
+    }
+#else
     uint ibi = first_row*p.ncols;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint ib = (ibi + col)/QUANT_K;
@@ -109,6 +403,37 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         const FLOAT_TYPE d = FLOAT_TYPE(data_a[a_offset + ib].d) * FLOAT_TYPE(128.0);
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             const f16vec2 acc = fma(b00[j], v00, fma(b01[j], v01, fma(b10[j], v10, b11[j] * v11)));
+            temp[j][n] = fma(d, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+        }
+    }
+#endif
+#elif defined(DATA_A_Q4_0) && defined(Q4_0_SB8)
+    // Coalesced 32-bit uint load per lane keeps 4x K-unroll and 4 f16vec2 B regs/col for NUM_COLS >= 2.
+    f16vec2 blo0[NUM_COLS], blo1[NUM_COLS], bhi0[NUM_COLS], bhi1[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint j_base = j * p.batch_stride_b + b_offset + iybs + iqs;
+        const B_TYPEV4 bv0 = data_b_v4[j_base >> 2u];
+        const B_TYPEV4 bv1 = data_b_v4[(j_base + 16u) >> 2u];
+        blo0[j] = f16vec2(bv0.xy);
+        blo1[j] = f16vec2(bv0.zw);
+        bhi0[j] = f16vec2(bv1.xy);
+        bhi1[j] = f16vec2(bv1.zw);
+    }
+    const f16vec2 c645 = f16vec2(-64.5);
+    const f16vec2 c45  = f16vec2(-4.5);
+    const uint col_blk = col >> 5u;
+    const uint bi = col_blk & 7u;
+    const uint qidx1 = (bi << 2u) | (iqs >> 2u);
+    const uint row_sb_stride = p.ncols >> 8u;
+    uint sb = (a_offset >> 3u) + first_row * row_sb_stride + (col_blk >> 3u);
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint qw = data_a_q4_sb8_v1[sb].qs[qidx1];
+        const FLOAT_TYPE d = FLOAT_TYPE(data_a_q4_sb8_v1[sb].d[bi]) * FLOAT_TYPE(16.0);
+        sb += row_sb_stride;
+        f16vec2 vlo0, vlo1, vhi0, vhi1;
+        unpack_q4_uint(qw, c645, c45, vlo0, vlo1, vhi0, vhi1);
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const f16vec2 acc = fma(blo0[j], vlo0, fma(blo1[j], vlo1, fma(bhi0[j], vhi0, bhi1[j] * vhi1)));
             temp[j][n] = fma(d, FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
         }
     }
@@ -315,10 +640,24 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     if (num_iters * K_PER_ITER * AGX_EFF_BS + K_PER_ITER*tid < p.ncols) {
         num_iters++;
     }
+    uint i = 0;
+#if K_PER_ITER == 16 || K_PER_ITER == 32
+    if (NUM_COLS == 1u) {
+        const uint unrolled_iters = num_iters & ~1u;
+        while (i < unrolled_iters) {
+            [[unroll]] for (uint k = 0; k < 2; ++k) {
+                iter(temp, first_row, num_rows, tid, i*K_PER_ITER, false);
+                i++;
+            }
+        }
+    }
+    while (i < num_iters) {
+        iter(temp, first_row, num_rows, tid, i*K_PER_ITER, true);
+        i++;
+    }
+#else
     int unroll_count = 4;
     uint unrolled_iters = num_iters & ~(unroll_count - 1);
-
-    uint i = 0;
 
 #if K_PER_ITER == 4
     // If the K dimension is odd, we need lastiter==true on the last iteration
@@ -395,6 +734,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 #if K_PER_ITER == 4
     }
 #endif
+#endif
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
@@ -408,7 +748,7 @@ void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 #endif
 
-#if (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || defined(DATA_A_Q4_0) || defined(DATA_A_IQ4_NL)
+#if (defined(DATA_A_MXFP4) && !defined(USE_OCP_FP4)) || (defined(DATA_A_Q4_0) && !defined(Q4_0_SB8)) || defined(DATA_A_IQ4_NL)
     init_agx_pair_lut();
 #elif defined(NEEDS_INIT_IQ_SHMEM)
     init_iq_shmem(gl_WorkGroupSize);

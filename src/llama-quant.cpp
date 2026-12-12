@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -224,7 +226,243 @@ struct tensor_metadata {
     std::string     remapped_imatrix_name;
     bool            allows_quantization;
     bool            requires_imatrix;
+    bool            hadamard_fold = false;
 };
+
+static bool is_hadamard_supported_arch(const llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_LFM3:
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_QWEN3:
+        case LLM_ARCH_QWEN3MOE:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN3NEXT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool is_hadamard_foldable_weight(const std::string & name) {
+    static const char * kinds[] = {
+        "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
+        "ffn_gate", "ffn_up", "ffn_down",
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
+        "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
+        "ssm_out",
+        "shortconv.in_proj", "shortconv.out_proj",
+    };
+    if (name == "output.weight") {
+        return true;
+    }
+    if (name.compare(0, 4, "blk.") != 0) {
+        return false;
+    }
+    size_t pos = 4;
+    while (pos < name.size() && std::isdigit((unsigned char) name[pos])) {
+        pos++;
+    }
+    if (pos == 4 || pos >= name.size() || name[pos] != '.') {
+        return false;
+    }
+    pos++;
+    for (const char * kind : kinds) {
+        const std::string suffix = std::string(kind) + ".weight";
+        if (name.compare(pos, std::string::npos, suffix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::string hadamard_scale_group_key(const std::string & name) {
+    if (name.compare(0, 4, "blk.") != 0) {
+        return name;
+    }
+    size_t pos = 4;
+    while (pos < name.size() && std::isdigit((unsigned char) name[pos])) {
+        pos++;
+    }
+    if (pos == 4 || pos >= name.size() || name[pos] != '.') {
+        return name;
+    }
+    pos++;
+    const std::string layer_prefix = name.substr(0, pos);
+    const std::string suffix = name.substr(pos);
+    if (suffix == "attn_q.weight" || suffix == "attn_k.weight" || suffix == "attn_v.weight" ||
+        suffix == "attn_qkv.weight" || suffix == "attn_gate.weight") {
+        return layer_prefix + "attn_in";
+    }
+    if (suffix == "ffn_gate.weight" || suffix == "ffn_up.weight") {
+        return layer_prefix + "ffn_in";
+    }
+    if (suffix == "ffn_gate_exps.weight" || suffix == "ffn_up_exps.weight" || suffix == "ffn_gate_up_exps.weight") {
+        return layer_prefix + "ffn_exps_in";
+    }
+    if (suffix == "ffn_gate_shexp.weight" || suffix == "ffn_up_shexp.weight") {
+        return layer_prefix + "ffn_shexp_in";
+    }
+    return name;
+}
+
+static void accumulate_col_sum2(
+    const float * f32_data,
+    const int64_t nrows,
+    const uint32_t width,
+    std::vector<double> & w2_acc,
+    std::vector<std::thread> & workers,
+    const int nthread
+) {
+    if (nrows <= 0 || width == 0) {
+        return;
+    }
+    const int use_threads = (nthread > 1 && nrows >= 256) ? std::min<int>(nthread, (int) (nrows / 64)) : 1;
+    if (use_threads <= 1) {
+        for (int64_t r = 0; r < nrows; ++r) {
+            const float * row = f32_data + r * (int64_t) width;
+            for (uint32_t j = 0; j < width; ++j) {
+                const double v = (double) row[j];
+                w2_acc[j] += v * v;
+            }
+        }
+        return;
+    }
+    std::vector<std::vector<double>> partial((size_t) use_threads, std::vector<double>(width, 0.0));
+    workers.clear();
+    const int64_t rows_per_thr = nrows / use_threads;
+    const int64_t rem = nrows % use_threads;
+    int64_t cur = 0;
+    for (int t = 0; t < use_threads; ++t) {
+        const int64_t cnt = rows_per_thr + (t < rem ? 1 : 0);
+        workers.emplace_back([&, t, cur, cnt]() {
+            auto & acc = partial[(size_t) t];
+            for (int64_t r = cur; r < cur + cnt; ++r) {
+                const float * row = f32_data + r * (int64_t) width;
+                for (uint32_t j = 0; j < width; ++j) {
+                    const double v = (double) row[j];
+                    acc[j] += v * v;
+                }
+            }
+        });
+        cur += cnt;
+    }
+    for (auto & w : workers) { w.join(); }
+    workers.clear();
+    for (int t = 0; t < use_threads; ++t) {
+        for (uint32_t j = 0; j < width; ++j) {
+            w2_acc[j] += partial[(size_t) t][j];
+        }
+    }
+}
+
+static std::vector<int32_t> make_hadamard_signs(const uint32_t width, const uint64_t seed) {
+    // Deterministic SplitMix64 Rademacher sign sequence (+1 / -1) keyed by (seed, width)
+    const uint64_t base_seed = seed != 0 ? seed : 0x53414E4452554E45ULL;
+    uint64_t state = base_seed ^ ((uint64_t) width * 0x9E3779B97F4A7C15ULL);
+    std::vector<int32_t> signs(width);
+    for (uint32_t i = 0; i < width; ++i) {
+        state += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z = z ^ (z >> 31);
+        signs[i] = (z >> 63) ? -1 : 1;
+    }
+    return signs;
+}
+
+static void hadamard_fold_rows_f32(
+    float * data,
+    const int64_t nrows,
+    const int64_t n_per_row,
+    const uint32_t block_size,
+    const double * fold_mult,
+    std::vector<std::thread> & workers,
+    const int nthread
+) {
+    GGML_ASSERT(block_size >= 2 && (block_size & (block_size - 1)) == 0);
+    GGML_ASSERT(n_per_row % (int64_t) block_size == 0);
+    GGML_ASSERT(fold_mult != nullptr);
+
+    const int64_t n_blocks = n_per_row / (int64_t) block_size;
+    const double inv_sqrt_b = 1.0 / std::sqrt((double) block_size);
+
+    auto process_range = [&](const int64_t row_begin, const int64_t row_end) {
+        std::vector<double> buf(block_size);
+        for (int64_t r = row_begin; r < row_end; ++r) {
+            float * row = data + r * n_per_row;
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                const int64_t base = b * (int64_t) block_size;
+                for (uint32_t i = 0; i < block_size; ++i) {
+                    buf[i] = (double) row[base + i] * fold_mult[base + i];
+                }
+                for (uint32_t h = 1; h < block_size; h <<= 1) {
+                    for (uint32_t j = 0; j < block_size; j += 2 * h) {
+                        for (uint32_t k = 0; k < h; ++k) {
+                            const double u = buf[j + k];
+                            const double v = buf[j + k + h];
+                            buf[j + k]     = u + v;
+                            buf[j + k + h] = u - v;
+                        }
+                    }
+                }
+                for (uint32_t i = 0; i < block_size; ++i) {
+                    row[base + i] = (float) (buf[i] * inv_sqrt_b);
+                }
+            }
+        }
+    };
+
+    const int use_threads = (nthread > 1 && nrows >= 64) ? std::min<int>(nthread, (int) nrows) : 1;
+    if (use_threads <= 1) {
+        process_range(0, nrows);
+        return;
+    }
+
+    workers.clear();
+    const int64_t rows_per_thr = nrows / use_threads;
+    const int64_t rem = nrows % use_threads;
+    int64_t cur = 0;
+    for (int t = 0; t < use_threads; ++t) {
+        const int64_t cnt = rows_per_thr + (t < rem ? 1 : 0);
+        workers.emplace_back(process_range, cur, cur + cnt);
+        cur += cnt;
+    }
+    for (auto & w : workers) { w.join(); }
+    workers.clear();
+}
+
+static std::vector<float> hadamard_rotate_imatrix(
+    const float * imatrix,
+    const int64_t n_per_row,
+    const int64_t n_slices,
+    const uint32_t block_size,
+    const float * inv_mult = nullptr
+) {
+    GGML_ASSERT(n_per_row % (int64_t) block_size == 0);
+    std::vector<float> out((size_t) n_slices * (size_t) n_per_row);
+    const int64_t n_blocks = n_per_row / (int64_t) block_size;
+    const double inv_b = 1.0 / (double) block_size;
+
+    for (int64_t s = 0; s < n_slices; ++s) {
+        const float * src_slice = imatrix + s * n_per_row;
+        float * dst_slice = out.data() + s * n_per_row;
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            const int64_t base = b * (int64_t) block_size;
+            double sum = 0.0;
+            for (uint32_t i = 0; i < block_size; ++i) {
+                const double m = inv_mult ? (double) inv_mult[base + i] : 1.0;
+                sum += (double) src_slice[base + i] * (m * m);
+            }
+            const float mean = std::max(1e-12f, (float) (sum * inv_b));
+            for (uint32_t i = 0; i < block_size; ++i) {
+                dst_slice[base + i] = mean;
+            }
+        }
+    }
+    return out;
+}
 
 // dequantization
 static void llama_tensor_dequantize_impl(ggml_type type,
@@ -1701,7 +1939,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
         cnif(wce_scores, 0.25f);
     }
 
-    // Outlier mitigation (simulate TurboQuant rotation)
+    // 4-sigma winsorization scoring heuristic for unrotated unclipped heavy-outlier candidates
     auto outlier_smoothing = [&](const std::vector<float>& src, std::vector<float>& dst, const int64_t n_rows, const int64_t len) {
         dst.resize(src.size());
         for (int64_t r = 0; r < n_rows; ++r) {
@@ -2201,8 +2439,17 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             }
         }
 
+        const uint32_t hdmd_b = qs.params->hadamard_block_size;
+        const bool use_hadamard_sample = hdmd_b > 0 && is_hadamard_foldable_weight(name) && (n_per_row % (int64_t) hdmd_b == 0);
+        if (use_hadamard_sample) {
+            std::vector<std::thread> no_workers;
+            const auto signs = make_hadamard_signs((uint32_t) n_per_row, qs.params->hadamard_seed);
+            const std::vector<double> fold_mult(signs.begin(), signs.end());
+            hadamard_fold_rows_f32(f32_sample.data(), (int64_t) (f32_sample.size() / (size_t) n_per_row), n_per_row, hdmd_b, fold_mult.data(), no_workers, 1);
+        }
+
         smoothed_sample.clear();
-        bool is_outlier_heavy = remapped_name.find("ffn_down") != std::string::npos;
+        bool is_outlier_heavy = !use_hadamard_sample && remapped_name.find("ffn_down") != std::string::npos;
         if (is_outlier_heavy) { outlier_smoothing(f32_sample, smoothed_sample, rows_to_sample * ne2, n_per_row); }
 
         // Prepare side data
@@ -2239,6 +2486,22 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
 
         prepare_broadcast(val_ptr, val_sz, val_cache, val_vec_ptr);
         prepare_broadcast(act_ptr, act_sz, act_cache, act_vec_ptr);
+        if (use_hadamard_sample) {
+            if (val_vec_ptr) {
+                val_cache = hadamard_rotate_imatrix(val_vec_ptr, n_per_row, ne2, hdmd_b);
+                val_vec_ptr = val_cache.data();
+            }
+            if (act_vec_ptr) {
+                if (act_cache.data() != act_vec_ptr) {
+                    act_cache.assign(act_vec_ptr, act_vec_ptr + (size_t) ne2 * n_per_row);
+                }
+                std::vector<std::thread> no_workers;
+                const auto signs = make_hadamard_signs((uint32_t) n_per_row, qs.params->hadamard_seed);
+                const std::vector<double> fold_mult(signs.begin(), signs.end());
+                hadamard_fold_rows_f32(act_cache.data(), ne2, n_per_row, hdmd_b, fold_mult.data(), no_workers, 1);
+                act_vec_ptr = act_cache.data();
+            }
+        }
 
         // Cap (winsorize) each row-slice at exp(med + 4 * 1.4826 * mad) of ln(val) to reduce noise and prevent skewness
         // Activation-side equivalent of the ±4 sigma weight clip in outlier_smoothing
@@ -3248,6 +3511,23 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     model->load_hparams(ml);
     model->load_stats  (ml);
 
+    if (params->hadamard_block_size != 0) {
+        const uint32_t b = params->hadamard_block_size;
+        if (b < 64 || b > 8192 || (b & (b - 1)) != 0) {
+            throw std::runtime_error(format("invalid hadamard_block_size %u: must be a power of 2 in [64, 8192]", b));
+        }
+        if (params->only_copy) {
+            throw std::runtime_error("prism.hadamard folding cannot be combined with COPY");
+        }
+        if (!is_hadamard_supported_arch(model->arch)) {
+            throw std::runtime_error(format("prism.hadamard folding is not verified for architecture '%s'", llm_arch_name(model->arch)));
+        }
+        uint32_t existing_hdmd_ver = 0;
+        if (ml.get_key(LLM_KV_PRISM_HADAMARD_VERSION, existing_hdmd_ver, false)) {
+            throw std::runtime_error(format("input model already carries prism.hadamard.version=%u; refusing double-folding", existing_hdmd_ver));
+        }
+    }
+
     quantize_state_impl qs(*model, params);
 
     if (params->only_copy) { ftype = ml.ftype; }
@@ -3572,6 +3852,213 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
     }
 
+    bool use_scaled_explicit = false;
+    std::vector<size_t> tensor_scale_group(tensors.size(), 0);
+    std::vector<std::vector<double>> group_fold_mult;
+    std::vector<std::vector<float>> group_inv_mult;
+    std::map<uint32_t, std::vector<double>> explicit_fold_mult;
+    if (params->hadamard_block_size > 0) {
+        if (params->keep_split && n_split > 1) {
+            throw std::runtime_error("prism.hadamard folding with --keep-split is not supported");
+        }
+        std::vector<size_t> hdmd_tensor_indices;
+        std::vector<std::string> hdmd_weight_names;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            const auto * tensor = tensors[i]->tensor;
+            if (!metadata[i].allows_quantization || unused_kv_tensors.count(metadata[i].name)) {
+                continue;
+            }
+            if (!ggml_is_quantized(metadata[i].target_type)) {
+                continue;
+            }
+            if (!is_hadamard_foldable_weight(metadata[i].name)) {
+                continue;
+            }
+            if (tensor->ne[0] % (int64_t) params->hadamard_block_size != 0) {
+                continue;
+            }
+            metadata[i].hadamard_fold = true;
+            hdmd_tensor_indices.push_back(i);
+            hdmd_weight_names.push_back(metadata[i].name);
+        }
+        if (hdmd_weight_names.empty()) {
+            throw std::runtime_error("prism.hadamard folding requested, but no eligible quantized weights matched");
+        }
+
+        std::vector<const char *> weight_name_ptrs;
+        weight_name_ptrs.reserve(hdmd_weight_names.size());
+        for (const auto & wn : hdmd_weight_names) {
+            weight_name_ptrs.push_back(wn.c_str());
+        }
+
+        gguf_context * meta_out = ctx_outs[0].get();
+        gguf_set_val_u32(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_VERSION).c_str(), 1u);
+        gguf_set_val_u32(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_BLOCK_SIZE).c_str(), params->hadamard_block_size);
+        gguf_set_val_str(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_TRANSFORM).c_str(), "normalized-sylvester-walsh-hadamard");
+        gguf_set_val_str(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_AXIS).c_str(), "input-last-dimension");
+        gguf_set_arr_str(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES).c_str(), weight_name_ptrs.data(), weight_name_ptrs.size());
+
+        use_scaled_explicit = (values_data != nullptr && !params->dry_run);
+        if (use_scaled_explicit) {
+            auto load_tensor_range = [&](const auto & wt, size_t offs, size_t size) -> const void * {
+                if (!ml.use_mmap && read_data.size() < size) {
+                    read_data.resize(size);
+                }
+                return ml.load_data_range(wt, offs, size, read_data.data());
+            };
+
+            std::map<std::pair<std::string, uint32_t>, uint32_t> group_map;
+            std::vector<uint32_t> group_widths;
+            std::vector<uint32_t> scale_groups;
+            std::vector<std::vector<size_t>> group_members;
+            scale_groups.reserve(hdmd_tensor_indices.size());
+
+            for (const size_t ti : hdmd_tensor_indices) {
+                const uint32_t width = (uint32_t) tensors[ti]->tensor->ne[0];
+                const auto gkey = std::make_pair(hadamard_scale_group_key(metadata[ti].name), width);
+                auto it_g = group_map.find(gkey);
+                uint32_t gid = 0;
+                if (it_g == group_map.end()) {
+                    gid = (uint32_t) group_widths.size();
+                    group_map.emplace(gkey, gid);
+                    group_widths.push_back(width);
+                    group_members.emplace_back();
+                } else {
+                    gid = it_g->second;
+                }
+                group_members[gid].push_back(ti);
+                scale_groups.push_back(gid);
+                tensor_scale_group[ti] = gid;
+            }
+
+            const size_t n_groups = group_widths.size();
+            group_fold_mult.resize(n_groups);
+            group_inv_mult.resize(n_groups);
+            std::vector<int32_t> scale_widths(n_groups);
+            std::vector<float> scale_values;
+
+            for (size_t g = 0; g < n_groups; ++g) {
+                const uint32_t width = group_widths[g];
+                scale_widths[g] = (int32_t) width;
+                std::vector<double> w2_acc(width, 0.0);
+                std::vector<double> s_acc(width, 0.0);
+                double w2_rows = 0.0;
+                double s_rows = 0.0;
+
+                for (const size_t ti : group_members[g]) {
+                    const auto & wt = *tensors[ti];
+                    const ggml_tensor * tensor = wt.tensor;
+                    const int64_t nrows_total = ggml_nrows(tensor);
+                    const size_t row_size_src = ggml_row_size(tensor->type, width);
+                    const size_t bytes_per_row = row_size_src + (tensor->type == GGML_TYPE_F32 ? 0 : (size_t) width * sizeof(float));
+                    const int64_t nrows_slab = std::max<int64_t>(1, std::min<int64_t>(nrows_total, (int64_t) (max_buf_size / bytes_per_row)));
+
+                    for (int64_t ir = 0; ir < nrows_total; ir += nrows_slab) {
+                        const int64_t nrows_cur = std::min(nrows_slab, nrows_total - ir);
+                        const int64_t nelements_cur = nrows_cur * (int64_t) width;
+                        const void * src = load_tensor_range(wt, (size_t) ir * row_size_src, (size_t) nrows_cur * row_size_src);
+                        const float * f32_data = nullptr;
+                        if (tensor->type == GGML_TYPE_F32) {
+                            f32_data = (const float *) src;
+                        } else {
+                            if (f32_conv_buf.size() < (size_t) nelements_cur) {
+                                f32_conv_buf.resize((size_t) nelements_cur);
+                            }
+                            llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, (size_t) nelements_cur, nthread);
+                            f32_data = (const float *) f32_conv_buf.data();
+                        }
+                        accumulate_col_sum2(f32_data, nrows_cur, width, w2_acc, workers, nthread);
+                        w2_rows += (double) nrows_cur;
+                    }
+
+                    const auto it_v = values_data->find(metadata[ti].remapped_imatrix_name);
+                    if (it_v != values_data->end()) {
+                        const int64_t n_slices = std::max<int64_t>(1, tensor->ne[2] * tensor->ne[3]);
+                        if (it_v->second.size() == (size_t) width * (size_t) n_slices) {
+                            const double inv_slices = 1.0 / (double) n_slices;
+                            for (uint32_t j = 0; j < width; ++j) {
+                                double s_sum = 0.0;
+                                for (int64_t sl = 0; sl < n_slices; ++sl) {
+                                    s_sum += (double) it_v->second[(size_t) sl * width + j];
+                                }
+                                s_acc[j] += (double) nrows_total * (s_sum * inv_slices);
+                            }
+                            s_rows += (double) nrows_total;
+                        }
+                    }
+                }
+
+                double w2_mean = 0.0;
+                double s_mean = 0.0;
+                if (w2_rows > 0.0) {
+                    for (uint32_t j = 0; j < width; ++j) {
+                        w2_mean += w2_acc[j] / w2_rows;
+                    }
+                    w2_mean /= (double) width;
+                }
+                if (s_rows > 0.0) {
+                    for (uint32_t j = 0; j < width; ++j) {
+                        s_mean += s_acc[j] / s_rows;
+                    }
+                    s_mean /= (double) width;
+                }
+
+                const auto signs = make_hadamard_signs(width, params->hadamard_seed ^ ((uint64_t) (g + 1) * 0x9E3779B97F4A7C15ULL));
+                group_inv_mult[g].resize(width);
+                group_fold_mult[g].resize(width);
+                const bool can_scale = (w2_rows > 0.0 && w2_mean > 0.0 && s_rows > 0.0 && s_mean > 0.0);
+                for (uint32_t j = 0; j < width; ++j) {
+                    double alpha = 1.0;
+                    if (can_scale) {
+                        const double s_norm = std::clamp((s_acc[j] / s_rows) / s_mean, 1e-4, 1e6);
+                        const double w2_norm = std::clamp((w2_acc[j] / w2_rows) / w2_mean, 1e-4, 1e6);
+                        alpha = std::clamp(std::pow(s_norm / w2_norm, 0.25), 1e-2, 1e2);
+                    }
+                    const float inv_m = (float) ((double) signs[j] / alpha);
+                    group_inv_mult[g][j] = inv_m;
+                    // Fold exact FP32 reciprocal so offline weights and runtime F32 multiply invert identically.
+                    group_fold_mult[g][j] = 1.0 / (double) inv_m;
+                }
+                scale_values.insert(scale_values.end(), group_inv_mult[g].begin(), group_inv_mult[g].end());
+            }
+
+            gguf_set_val_str(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_SIGN_MODE).c_str(), "scaled-explicit");
+            gguf_set_arr_data(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_SCALE_GROUPS).c_str(), GGUF_TYPE_UINT32, scale_groups.data(), scale_groups.size());
+            gguf_set_arr_data(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_SCALE_WIDTHS).c_str(), GGUF_TYPE_INT32, scale_widths.data(), scale_widths.size());
+            gguf_set_arr_data(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_SCALE_VALUES).c_str(), GGUF_TYPE_FLOAT32, scale_values.data(), scale_values.size());
+
+            LLAMA_LOG_INFO("%s: prism.hadamard folding block=%u seed=%" PRIu64 " mode=scaled-explicit weights=%zu groups=%zu\n",
+                    __func__, params->hadamard_block_size, (uint64_t) params->hadamard_seed,
+                    hdmd_weight_names.size(), n_groups);
+        } else {
+            std::map<uint32_t, std::vector<int32_t>> hdmd_signs_by_width;
+            for (const size_t ti : hdmd_tensor_indices) {
+                const uint32_t width = (uint32_t) tensors[ti]->tensor->ne[0];
+                if (!hdmd_signs_by_width.count(width)) {
+                    const auto signs = make_hadamard_signs(width, params->hadamard_seed);
+                    explicit_fold_mult.emplace(width, std::vector<double>(signs.begin(), signs.end()));
+                    hdmd_signs_by_width.emplace(width, std::move(signs));
+                }
+            }
+
+            std::vector<int32_t> sign_widths;
+            std::vector<int32_t> sign_values;
+            sign_widths.reserve(hdmd_signs_by_width.size());
+            for (const auto & [width, vec] : hdmd_signs_by_width) {
+                sign_widths.push_back((int32_t) width);
+                sign_values.insert(sign_values.end(), vec.begin(), vec.end());
+            }
+
+            gguf_set_val_str(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_SIGN_MODE).c_str(), "explicit");
+            gguf_set_arr_data(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_SIGN_WIDTHS).c_str(), GGUF_TYPE_INT32, sign_widths.data(), sign_widths.size());
+            gguf_set_arr_data(meta_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_SIGN_VALUES).c_str(), GGUF_TYPE_INT32, sign_values.data(), sign_values.size());
+
+            LLAMA_LOG_INFO("%s: prism.hadamard folding block=%u seed=%" PRIu64 " mode=explicit weights=%zu widths=%zu\n",
+                    __func__, params->hadamard_block_size, (uint64_t) params->hadamard_seed,
+                    hdmd_weight_names.size(), hdmd_signs_by_width.size());
+        }
+    }
+
     int cur_split = -1;
     std::ofstream fout;
     auto close_ofstream = [&]() {
@@ -3632,8 +4119,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         const ggml_type cur_type = tensor->type;
         const ggml_type new_type = tm.target_type;
 
-        // If we've decided to quantize to the same type the tensor is already in then there's nothing to do.
-        bool quantize = cur_type != new_type;
+        // If we've decided to quantize to the same type the tensor is already in and no Hadamard fold is pending, copy raw.
+        bool quantize = cur_type != new_type || tm.hadamard_fold;
 
         size_t new_size;
 
@@ -3699,18 +4186,37 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     throw std::runtime_error(format("requantizing from type %s is disabled", ggml_type_name(tensor->type)));
                 }
 
-                LLAMA_LOG_INFO("converting to %7s ", ggml_type_name(new_type));
+                LLAMA_LOG_INFO("converting to %7s%s ", ggml_type_name(new_type), tm.hadamard_fold ? " [H]" : "");
                 fflush(stdout);
 
                 const int64_t n_per_row = tensor->ne[0];
                 const int64_t nrows_per_expert = tensor->ne[1];
                 const int64_t nrows_total = ggml_nrows(tensor);
 
+                std::vector<float> rotated_imatrix;
+                const float * quant_imatrix = imatrix;
+                const double * fold_mult = nullptr;
+                if (tm.hadamard_fold) {
+                    const float * inv_mult = nullptr;
+                    if (use_scaled_explicit) {
+                        const size_t gid = tensor_scale_group[i];
+                        fold_mult = group_fold_mult[gid].data();
+                        inv_mult = group_inv_mult[gid].data();
+                    } else {
+                        fold_mult = explicit_fold_mult.at((uint32_t) n_per_row).data();
+                    }
+                    if (imatrix != nullptr) {
+                        const int64_t n_slices = std::max<int64_t>(1, tensor->ne[2] * tensor->ne[3]);
+                        rotated_imatrix = hadamard_rotate_imatrix(imatrix, n_per_row, n_slices, params->hadamard_block_size, inv_mult);
+                        quant_imatrix = rotated_imatrix.data();
+                    }
+                }
+
                 const size_t row_size_src = ggml_row_size(tensor->type, n_per_row);
                 const size_t row_size_dst = ggml_row_size(new_type,     n_per_row);
 
                 // process the rows in slabs, so that the buffers stay below max_buf_size
-                const size_t bytes_per_row = row_size_src + row_size_dst + (tensor->type == GGML_TYPE_F32 ? 0 : n_per_row*sizeof(float));
+                const size_t bytes_per_row = row_size_src + row_size_dst + (tensor->type == GGML_TYPE_F32 && !tm.hadamard_fold ? 0 : n_per_row*sizeof(float));
                 const int64_t nrows_slab = std::max<int64_t>(1, std::min<int64_t>(nrows_total, max_buf_size/bytes_per_row));
 
                 static constexpr int64_t min_chunk_size = 32 * 512;
@@ -3725,13 +4231,20 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const void * src = load_range(ir*row_size_src, nrows_cur*row_size_src);
 
                     const float * f32_data;
-                    if (tensor->type == GGML_TYPE_F32) {
+                    if (tensor->type == GGML_TYPE_F32 && !tm.hadamard_fold) {
                         f32_data = (const float *) src;
                     } else {
                         if (f32_conv_buf.size() < (size_t) nelements_cur) {
                             f32_conv_buf.resize(nelements_cur);
                         }
-                        llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, nthread);
+                        if (tensor->type == GGML_TYPE_F32) {
+                            std::memcpy((float *) f32_conv_buf.data(), src, (size_t) nelements_cur * sizeof(float));
+                        } else {
+                            llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, nthread);
+                        }
+                        if (tm.hadamard_fold) {
+                            hadamard_fold_rows_f32((float *) f32_conv_buf.data(), nrows_cur, n_per_row, params->hadamard_block_size, fold_mult, workers, nthread);
+                        }
                         f32_data = (const float *) f32_conv_buf.data();
                     }
 
@@ -3742,7 +4255,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const int64_t nchunk = (nelements_cur + chunk_size - 1)/chunk_size;
                     const int64_t nthread_use = nthread > 1 ? std::max((int64_t)1, std::min((int64_t)nthread, nchunk)) : 1;
 
-                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, workers, nthread_use);
+                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, quant_imatrix, workers, nthread_use);
 
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;
@@ -3804,7 +4317,9 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.state_file                  =*/ nullptr,
         /*.target_exclude              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
-        /*.abort_callback_data         =*/ nullptr
+        /*.abort_callback_data         =*/ nullptr,
+        /*.hadamard_block_size         =*/ 0,
+        /*.hadamard_seed               =*/ 0
     };
 
     return result;

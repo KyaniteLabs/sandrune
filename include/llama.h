@@ -475,6 +475,8 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        uint32_t hadamard_block_size;                               // 0 = disabled; power of 2 in [64, 8192] for prism.hadamard folding
+        uint64_t hadamard_seed;                                     // deterministic Rademacher sign seed (0 = default)
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {

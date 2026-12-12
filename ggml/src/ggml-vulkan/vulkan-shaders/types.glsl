@@ -436,6 +436,12 @@ struct block_q4_K_packed32
     uint32_t qs[QUANT_K_Q4_K/2/4];
 };
 
+struct block_q4_K_packed64
+{
+    uvec4 hdr;
+    uvec2 qs[QUANT_K_Q4_K/16];
+};
+
 struct block_q4_K_packed128
 {
     uvec4 q4k[9];
@@ -475,6 +481,13 @@ struct block_q5_K_packed32
     uint32_t scales[12/4];
     uint32_t qh[QUANT_K_Q5_K/8/4];
     uint32_t qs[QUANT_K_Q5_K/2/4];
+};
+
+struct block_q5_K_packed64
+{
+    uvec4 hdr;
+    uvec2 qh[QUANT_K_Q5_K/64];
+    uvec2 qs[QUANT_K_Q5_K/16];
 };
 
 struct block_q5_K_packed128

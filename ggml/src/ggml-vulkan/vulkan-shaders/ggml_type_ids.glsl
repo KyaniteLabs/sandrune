@@ -32,5 +32,11 @@
 #define GGML_TYPE_Q2_0     42u
 // Virtual shader-only MmTypeA ID for 8-block SoA superblock Q1_0 (144B aligned).
 #define GGML_TYPE_Q1_0_SB8 141u
+// Virtual shader-only MmTypeA ID for 8-block SoA superblock Q8_0 (272B aligned).
+#define GGML_TYPE_Q8_0_SB8 142u
+// Virtual shader-only MmTypeA ID for 8-block SoA superblock Q6_K (1680B aligned).
+#define GGML_TYPE_Q6_K_SB8 143u
+// Virtual shader-only MmTypeA ID for 8-block SoA superblock Q4_0 (144B aligned).
+#define GGML_TYPE_Q4_0_SB8 144u
 
 #endif // !defined(GGML_TYPE_IDS_COMP)

@@ -11,118 +11,279 @@ layout (push_constant) uniform parameter
     uint n_blocks;
 } p;
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
-layout(constant_id = 0) const uint NUM_PLANES = 8u;
+layout(constant_id = 0) const uint SG_SIZE    = 32u; // 16, 32, or 64
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint NUM_PLANES = 8u;  // 4, 6, or 8
 
-// Signed two's-complement bit-planes (zero-pcw!), transposed by 32-bit word:
-//   wplanes[word_j * 2 + 0] = uvec4(plane0, plane1, plane2, plane3) for word_j in 0..3
-//   wplanes[word_j * 2 + 1] = uvec4(plane4, plane5, plane6, plane7) for word_j in 0..3
-//   => mul_mat_vec loads all 8 planes for its word_j in TWO 128-bit uvec4 loads (instead of 8 strided loads!)
-// When NUM_PLANES is 4 or 6, quantizes symmetrically directly to [-7, 7]<<4 or [-31, 31]<<2 so
-// q' == q identically (zero truncation bias in sy_sq4) and skips unused low bit-plane ballots.
-struct q1_0_plane_block {
-    uvec4 wplanes[8];
-    float sy2;       // 2.0 * sy
-    float sy_sq4;    // sy * float(sq) * 0.25
-    float pad0;
-    float pad1;
-};
-
+// Signed two's-complement bit-planes (zero-pcw!), compacted by NUM_PLANES (16B-aligned uvec4):
+//   B=8 (144 B, stride 9 uvec4): w0..w3 interleaved (p03, p47) at [0..7], meta at [8]
+//   B=6 (112 B, stride 7 uvec4): w0..w3 p47 at [0..3], packed p23 at [4..5], meta at [6]
+//   B=4 ( 80 B, stride 5 uvec4): w0..w3 p47 at [0..3], meta at [4]
+// When NUM_PLANES is 4 or 6, quantizes symmetrically to [-7, 7]<<4 or [-31, 31]<<2 for zero truncation bias.
 layout (binding = 0) readonly  buffer A { float data_a[]; };
-layout (binding = 1) writeonly buffer D { q1_0_plane_block data_d[]; };
+layout (binding = 1) writeonly buffer D { uvec4 data_d[]; };
+
+int quant_val(const float y, const float isy) {
+    if (NUM_PLANES == 4u) {
+        return clamp(int(round(y * isy)), -7, 7) << 4;
+    } else if (NUM_PLANES == 6u) {
+        return clamp(int(round(y * isy)), -31, 31) << 2;
+    } else {
+        return clamp(int(round(y * isy)), -127, 127);
+    }
+}
+
+uint ballot16(const uint lo, const uint hi, const uint mask) {
+    const uint plo = subgroupBallot((lo & mask) != 0u).x & 0xFFFFu;
+    const uint phi = subgroupBallot((hi & mask) != 0u).x << 16u;
+    return plo | phi;
+}
+
+uvec4 ballot4_16(const uint lo, const uint hi, const uint b0) {
+    return uvec4(
+        ballot16(lo, hi, 1u << (b0 + 0u)),
+        ballot16(lo, hi, 1u << (b0 + 1u)),
+        ballot16(lo, hi, 1u << (b0 + 2u)),
+        ballot16(lo, hi, 1u << (b0 + 3u))
+    );
+}
+
+uvec4 ballot4_32(const uint u, const uint b0) {
+    return uvec4(
+        subgroupBallot((u & (1u << (b0 + 0u))) != 0u).x,
+        subgroupBallot((u & (1u << (b0 + 1u))) != 0u).x,
+        subgroupBallot((u & (1u << (b0 + 2u))) != 0u).x,
+        subgroupBallot((u & (1u << (b0 + 3u))) != 0u).x
+    );
+}
 
 void main() {
-    const uint lane = gl_SubgroupInvocationID;
+    const uint lane      = gl_SubgroupInvocationID;
+    const uint stride_v4 = (NUM_PLANES == 4u) ? 5u : ((NUM_PLANES == 6u) ? 7u : 9u);
+    const float amax_div = (NUM_PLANES == 4u) ? (1.0 / 112.0) : ((NUM_PLANES == 6u) ? (1.0 / 124.0) : (1.0 / 127.0));
+    const float q_max    = (NUM_PLANES == 4u) ? 7.0 : ((NUM_PLANES == 6u) ? 31.0 : 127.0);
 
     for (uint ib = gl_WorkGroupID.x; ib < p.n_blocks; ib += gl_NumWorkGroups.x) {
         const uint y_base = ib * 128u;
-        const float y0 = data_a[y_base +  0u + lane];
-        const float y1 = data_a[y_base + 32u + lane];
-        const float y2 = data_a[y_base + 64u + lane];
-        const float y3 = data_a[y_base + 96u + lane];
-
-        float amax = max(max(abs(y0), abs(y1)), max(abs(y2), abs(y3)));
-        amax = subgroupMax(amax);
-
-        int q0, q1, q2, q3;
+        const uint d_base = ib * stride_v4;
         float sy;
-        if (NUM_PLANES == 4u) {
-            sy = amax > 0.0 ? (amax * (1.0 / 112.0)) : 0.0;
-            const float isy = amax > 0.0 ? (7.0 / amax) : 0.0;
-            q0 = clamp(int(round(y0 * isy)), -7, 7) << 4;
-            q1 = clamp(int(round(y1 * isy)), -7, 7) << 4;
-            q2 = clamp(int(round(y2 * isy)), -7, 7) << 4;
-            q3 = clamp(int(round(y3 * isy)), -7, 7) << 4;
-        } else if (NUM_PLANES == 6u) {
-            sy = amax > 0.0 ? (amax * (1.0 / 124.0)) : 0.0;
-            const float isy = amax > 0.0 ? (31.0 / amax) : 0.0;
-            q0 = clamp(int(round(y0 * isy)), -31, 31) << 2;
-            q1 = clamp(int(round(y1 * isy)), -31, 31) << 2;
-            q2 = clamp(int(round(y2 * isy)), -31, 31) << 2;
-            q3 = clamp(int(round(y3 * isy)), -31, 31) << 2;
-        } else {
-            sy = amax > 0.0 ? (amax * (1.0 / 127.0)) : 0.0;
-            const float isy = amax > 0.0 ? (127.0 / amax) : 0.0;
-            q0 = clamp(int(round(y0 * isy)), -127, 127);
-            q1 = clamp(int(round(y1 * isy)), -127, 127);
-            q2 = clamp(int(round(y2 * isy)), -127, 127);
-            q3 = clamp(int(round(y3 * isy)), -127, 127);
-        }
+        int sq;
 
-        const int sq = subgroupAdd(q0 + q1 + q2 + q3);
+        if (SG_SIZE == 16u) {
+            const float y0 = data_a[y_base +   0u + lane];
+            const float y1 = data_a[y_base +  16u + lane];
+            const float y2 = data_a[y_base +  32u + lane];
+            const float y3 = data_a[y_base +  48u + lane];
+            const float y4 = data_a[y_base +  64u + lane];
+            const float y5 = data_a[y_base +  80u + lane];
+            const float y6 = data_a[y_base +  96u + lane];
+            const float y7 = data_a[y_base + 112u + lane];
 
-        // Two's-complement bit representation: bit 7 has weight -128, bits 0..6 have +2^b
-        const uint u0 = uint(q0);
-        const uint u1 = uint(q1);
-        const uint u2 = uint(q2);
-        const uint u3 = uint(q3);
+            float amax = max(
+                max(max(abs(y0), abs(y1)), max(abs(y2), abs(y3))),
+                max(max(abs(y4), abs(y5)), max(abs(y6), abs(y7)))
+            );
+            amax = subgroupMax(amax);
+            sy = amax > 0.0 ? (amax * amax_div) : 0.0;
+            const float isy = amax > 0.0 ? (q_max / amax) : 0.0;
 
-        uint p0[8], p1[8], p2[8], p3[8];
-        [[unroll]] for (uint b = 4u; b < 8u; ++b) {
-            const uint mask = 1u << b;
-            p0[b] = subgroupBallot((u0 & mask) != 0u).x;
-            p1[b] = subgroupBallot((u1 & mask) != 0u).x;
-            p2[b] = subgroupBallot((u2 & mask) != 0u).x;
-            p3[b] = subgroupBallot((u3 & mask) != 0u).x;
-        }
-        if (NUM_PLANES > 4u) {
-            [[unroll]] for (uint b = 2u; b < 4u; ++b) {
-                const uint mask = 1u << b;
-                p0[b] = subgroupBallot((u0 & mask) != 0u).x;
-                p1[b] = subgroupBallot((u1 & mask) != 0u).x;
-                p2[b] = subgroupBallot((u2 & mask) != 0u).x;
-                p3[b] = subgroupBallot((u3 & mask) != 0u).x;
+            const int q0 = quant_val(y0, isy);
+            const int q1 = quant_val(y1, isy);
+            const int q2 = quant_val(y2, isy);
+            const int q3 = quant_val(y3, isy);
+            const int q4 = quant_val(y4, isy);
+            const int q5 = quant_val(y5, isy);
+            const int q6 = quant_val(y6, isy);
+            const int q7 = quant_val(y7, isy);
+            sq = subgroupAdd((q0 + q1) + (q2 + q3) + (q4 + q5) + (q6 + q7));
+
+            const uint u0 = uint(q0), u1 = uint(q1), u2 = uint(q2), u3 = uint(q3);
+            const uint u4 = uint(q4), u5 = uint(q5), u6 = uint(q6), u7 = uint(q7);
+
+            const uvec4 w0_hi = ballot4_16(u0, u1, 4u);
+            const uvec4 w1_hi = ballot4_16(u2, u3, 4u);
+            const uvec4 w2_hi = ballot4_16(u4, u5, 4u);
+            const uvec4 w3_hi = ballot4_16(u6, u7, 4u);
+
+            if (NUM_PLANES == 8u) {
+                const uvec4 w0_lo = ballot4_16(u0, u1, 0u);
+                const uvec4 w1_lo = ballot4_16(u2, u3, 0u);
+                const uvec4 w2_lo = ballot4_16(u4, u5, 0u);
+                const uvec4 w3_lo = ballot4_16(u6, u7, 0u);
+                if (lane == 0u) {
+                    data_d[d_base + 0u] = w0_lo;
+                    data_d[d_base + 1u] = w0_hi;
+                    data_d[d_base + 2u] = w1_lo;
+                    data_d[d_base + 3u] = w1_hi;
+                    data_d[d_base + 4u] = w2_lo;
+                    data_d[d_base + 5u] = w2_hi;
+                    data_d[d_base + 6u] = w3_lo;
+                    data_d[d_base + 7u] = w3_hi;
+                }
+            } else if (NUM_PLANES == 6u) {
+                const uvec4 p23_01 = uvec4(
+                    ballot16(u0, u1, 4u), ballot16(u0, u1, 8u),
+                    ballot16(u2, u3, 4u), ballot16(u2, u3, 8u)
+                );
+                const uvec4 p23_23 = uvec4(
+                    ballot16(u4, u5, 4u), ballot16(u4, u5, 8u),
+                    ballot16(u6, u7, 4u), ballot16(u6, u7, 8u)
+                );
+                if (lane == 0u) {
+                    data_d[d_base + 0u] = w0_hi;
+                    data_d[d_base + 1u] = w1_hi;
+                    data_d[d_base + 2u] = w2_hi;
+                    data_d[d_base + 3u] = w3_hi;
+                    data_d[d_base + 4u] = p23_01;
+                    data_d[d_base + 5u] = p23_23;
+                }
+            } else {
+                if (lane == 0u) {
+                    data_d[d_base + 0u] = w0_hi;
+                    data_d[d_base + 1u] = w1_hi;
+                    data_d[d_base + 2u] = w2_hi;
+                    data_d[d_base + 3u] = w3_hi;
+                }
+            }
+        } else if (SG_SIZE == 32u) {
+            const float y0 = data_a[y_base +  0u + lane];
+            const float y1 = data_a[y_base + 32u + lane];
+            const float y2 = data_a[y_base + 64u + lane];
+            const float y3 = data_a[y_base + 96u + lane];
+
+            float amax = max(max(abs(y0), abs(y1)), max(abs(y2), abs(y3)));
+            amax = subgroupMax(amax);
+            sy = amax > 0.0 ? (amax * amax_div) : 0.0;
+            const float isy = amax > 0.0 ? (q_max / amax) : 0.0;
+
+            const int q0 = quant_val(y0, isy);
+            const int q1 = quant_val(y1, isy);
+            const int q2 = quant_val(y2, isy);
+            const int q3 = quant_val(y3, isy);
+            sq = subgroupAdd(q0 + q1 + q2 + q3);
+
+            const uint u0 = uint(q0), u1 = uint(q1), u2 = uint(q2), u3 = uint(q3);
+            const uvec4 w0_hi = ballot4_32(u0, 4u);
+            const uvec4 w1_hi = ballot4_32(u1, 4u);
+            const uvec4 w2_hi = ballot4_32(u2, 4u);
+            const uvec4 w3_hi = ballot4_32(u3, 4u);
+
+            if (NUM_PLANES == 8u) {
+                const uvec4 w0_lo = ballot4_32(u0, 0u);
+                const uvec4 w1_lo = ballot4_32(u1, 0u);
+                const uvec4 w2_lo = ballot4_32(u2, 0u);
+                const uvec4 w3_lo = ballot4_32(u3, 0u);
+                if (lane == 0u) {
+                    data_d[d_base + 0u] = w0_lo;
+                    data_d[d_base + 1u] = w0_hi;
+                    data_d[d_base + 2u] = w1_lo;
+                    data_d[d_base + 3u] = w1_hi;
+                    data_d[d_base + 4u] = w2_lo;
+                    data_d[d_base + 5u] = w2_hi;
+                    data_d[d_base + 6u] = w3_lo;
+                    data_d[d_base + 7u] = w3_hi;
+                }
+            } else if (NUM_PLANES == 6u) {
+                const uvec4 p23_01 = uvec4(
+                    subgroupBallot((u0 & 4u) != 0u).x, subgroupBallot((u0 & 8u) != 0u).x,
+                    subgroupBallot((u1 & 4u) != 0u).x, subgroupBallot((u1 & 8u) != 0u).x
+                );
+                const uvec4 p23_23 = uvec4(
+                    subgroupBallot((u2 & 4u) != 0u).x, subgroupBallot((u2 & 8u) != 0u).x,
+                    subgroupBallot((u3 & 4u) != 0u).x, subgroupBallot((u3 & 8u) != 0u).x
+                );
+                if (lane == 0u) {
+                    data_d[d_base + 0u] = w0_hi;
+                    data_d[d_base + 1u] = w1_hi;
+                    data_d[d_base + 2u] = w2_hi;
+                    data_d[d_base + 3u] = w3_hi;
+                    data_d[d_base + 4u] = p23_01;
+                    data_d[d_base + 5u] = p23_23;
+                }
+            } else {
+                if (lane == 0u) {
+                    data_d[d_base + 0u] = w0_hi;
+                    data_d[d_base + 1u] = w1_hi;
+                    data_d[d_base + 2u] = w2_hi;
+                    data_d[d_base + 3u] = w3_hi;
+                }
             }
         } else {
-            p0[2] = p0[3] = p1[2] = p1[3] = p2[2] = p2[3] = p3[2] = p3[3] = 0u;
-        }
-        if (NUM_PLANES > 6u) {
-            [[unroll]] for (uint b = 0u; b < 2u; ++b) {
-                const uint mask = 1u << b;
-                p0[b] = subgroupBallot((u0 & mask) != 0u).x;
-                p1[b] = subgroupBallot((u1 & mask) != 0u).x;
-                p2[b] = subgroupBallot((u2 & mask) != 0u).x;
-                p3[b] = subgroupBallot((u3 & mask) != 0u).x;
+            const float y0 = data_a[y_base +  0u + lane];
+            const float y1 = data_a[y_base + 64u + lane];
+
+            float amax = subgroupMax(max(abs(y0), abs(y1)));
+            sy = amax > 0.0 ? (amax * amax_div) : 0.0;
+            const float isy = amax > 0.0 ? (q_max / amax) : 0.0;
+
+            const int q0 = quant_val(y0, isy);
+            const int q1 = quant_val(y1, isy);
+            sq = subgroupAdd(q0 + q1);
+
+            const uint u0 = uint(q0), u1 = uint(q1);
+            const uvec4 b4_lo = subgroupBallot((u0 & 0x10u) != 0u);
+            const uvec4 b5_lo = subgroupBallot((u0 & 0x20u) != 0u);
+            const uvec4 b6_lo = subgroupBallot((u0 & 0x40u) != 0u);
+            const uvec4 b7_lo = subgroupBallot((u0 & 0x80u) != 0u);
+            const uvec4 b4_hi = subgroupBallot((u1 & 0x10u) != 0u);
+            const uvec4 b5_hi = subgroupBallot((u1 & 0x20u) != 0u);
+            const uvec4 b6_hi = subgroupBallot((u1 & 0x40u) != 0u);
+            const uvec4 b7_hi = subgroupBallot((u1 & 0x80u) != 0u);
+
+            const uvec4 w0_hi = uvec4(b4_lo.x, b5_lo.x, b6_lo.x, b7_lo.x);
+            const uvec4 w1_hi = uvec4(b4_lo.y, b5_lo.y, b6_lo.y, b7_lo.y);
+            const uvec4 w2_hi = uvec4(b4_hi.x, b5_hi.x, b6_hi.x, b7_hi.x);
+            const uvec4 w3_hi = uvec4(b4_hi.y, b5_hi.y, b6_hi.y, b7_hi.y);
+
+            if (NUM_PLANES == 8u) {
+                const uvec4 b0_lo = subgroupBallot((u0 & 0x01u) != 0u);
+                const uvec4 b1_lo = subgroupBallot((u0 & 0x02u) != 0u);
+                const uvec4 b2_lo = subgroupBallot((u0 & 0x04u) != 0u);
+                const uvec4 b3_lo = subgroupBallot((u0 & 0x08u) != 0u);
+                const uvec4 b0_hi = subgroupBallot((u1 & 0x01u) != 0u);
+                const uvec4 b1_hi = subgroupBallot((u1 & 0x02u) != 0u);
+                const uvec4 b2_hi = subgroupBallot((u1 & 0x04u) != 0u);
+                const uvec4 b3_hi = subgroupBallot((u1 & 0x08u) != 0u);
+                if (lane == 0u) {
+                    data_d[d_base + 0u] = uvec4(b0_lo.x, b1_lo.x, b2_lo.x, b3_lo.x);
+                    data_d[d_base + 1u] = w0_hi;
+                    data_d[d_base + 2u] = uvec4(b0_lo.y, b1_lo.y, b2_lo.y, b3_lo.y);
+                    data_d[d_base + 3u] = w1_hi;
+                    data_d[d_base + 4u] = uvec4(b0_hi.x, b1_hi.x, b2_hi.x, b3_hi.x);
+                    data_d[d_base + 5u] = w2_hi;
+                    data_d[d_base + 6u] = uvec4(b0_hi.y, b1_hi.y, b2_hi.y, b3_hi.y);
+                    data_d[d_base + 7u] = w3_hi;
+                }
+            } else if (NUM_PLANES == 6u) {
+                const uvec4 b2_lo = subgroupBallot((u0 & 0x04u) != 0u);
+                const uvec4 b3_lo = subgroupBallot((u0 & 0x08u) != 0u);
+                const uvec4 b2_hi = subgroupBallot((u1 & 0x04u) != 0u);
+                const uvec4 b3_hi = subgroupBallot((u1 & 0x08u) != 0u);
+                if (lane == 0u) {
+                    data_d[d_base + 0u] = w0_hi;
+                    data_d[d_base + 1u] = w1_hi;
+                    data_d[d_base + 2u] = w2_hi;
+                    data_d[d_base + 3u] = w3_hi;
+                    data_d[d_base + 4u] = uvec4(b2_lo.x, b3_lo.x, b2_lo.y, b3_lo.y);
+                    data_d[d_base + 5u] = uvec4(b2_hi.x, b3_hi.x, b2_hi.y, b3_hi.y);
+                }
+            } else {
+                if (lane == 0u) {
+                    data_d[d_base + 0u] = w0_hi;
+                    data_d[d_base + 1u] = w1_hi;
+                    data_d[d_base + 2u] = w2_hi;
+                    data_d[d_base + 3u] = w3_hi;
+                }
             }
-        } else {
-            p0[0] = p0[1] = p1[0] = p1[1] = p2[0] = p2[1] = p3[0] = p3[1] = 0u;
         }
 
         if (lane == 0u) {
-            if (NUM_PLANES > 4u) {
-                data_d[ib].wplanes[0] = uvec4(p0[0], p0[1], p0[2], p0[3]);
-                data_d[ib].wplanes[2] = uvec4(p1[0], p1[1], p1[2], p1[3]);
-                data_d[ib].wplanes[4] = uvec4(p2[0], p2[1], p2[2], p2[3]);
-                data_d[ib].wplanes[6] = uvec4(p3[0], p3[1], p3[2], p3[3]);
-            }
-            data_d[ib].wplanes[1] = uvec4(p0[4], p0[5], p0[6], p0[7]);
-            data_d[ib].wplanes[3] = uvec4(p1[4], p1[5], p1[6], p1[7]);
-            data_d[ib].wplanes[5] = uvec4(p2[4], p2[5], p2[6], p2[7]);
-            data_d[ib].wplanes[7] = uvec4(p3[4], p3[5], p3[6], p3[7]);
-            data_d[ib].sy2    = 2.0 * sy;
-            data_d[ib].sy_sq4 = sy * float(sq) * 0.25;
-            data_d[ib].pad0   = 0.0;
-            data_d[ib].pad1   = 0.0;
+            data_d[d_base + (stride_v4 - 1u)] = uvec4(
+                floatBitsToUint(2.0 * sy),
+                floatBitsToUint(sy * float(sq) * 0.25),
+                0u,
+                0u
+            );
         }
     }
 }

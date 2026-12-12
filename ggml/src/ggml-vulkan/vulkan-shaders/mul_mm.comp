@@ -32,8 +32,10 @@
 #endif
 
 #ifdef MULMAT_QUANT
+#extension GL_EXT_shader_8bit_storage : require
 #include "ggml_type_ids.glsl"
 layout (constant_id = 12) const uint MmTypeA = 0;
+layout (constant_id = 16) const bool MM_WIDE_P16 = true;
 #endif
 
 #include "types.glsl"
@@ -55,21 +57,23 @@ layout (constant_id = 11) const uint ALIGNED = 0;
 
 uint mm_load_vec_a() {
     switch (MmTypeA) {
-    case GGML_TYPE_Q1_0:
-    case GGML_TYPE_Q1_0_SB8:
-    case GGML_TYPE_Q4_0:
-    case GGML_TYPE_Q4_1:
-    case GGML_TYPE_Q5_1:
-        return 8u;
+    case GGML_TYPE_TQ1_0:
+        return 2u;
+    case GGML_TYPE_Q3_K:
+    case GGML_TYPE_Q6_K:
+    case GGML_TYPE_Q6_K_SB8:
+    case GGML_TYPE_TQ2_0:
+        return MM_WIDE_P16 ? 8u : 2u;
     case GGML_TYPE_Q2_0:
     case GGML_TYPE_Q5_0:
     case GGML_TYPE_Q8_0:
     case GGML_TYPE_Q2_K:
-    case GGML_TYPE_Q4_K:
-    case GGML_TYPE_Q5_K:
-        return 4u;
+        return MM_WIDE_P16 ? 8u : 4u;
+    case GGML_TYPE_Q1_0_SB8:
+    case GGML_TYPE_Q4_0_SB8:
+        return 16u;
     default:
-        return 2u;
+        return 8u;
     }
 }
 #endif
@@ -97,14 +101,36 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
 #if defined(A_TYPE_PACKED32)
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
+#if defined(DATA_A_IQ4_XS)
+layout (constant_id = 17) const uint IQ4_XS_SB2 = 0u;
+struct block_iq4_xs_sb2_v1 {
+    uint32_t qs[64];
+    uvec2    meta[2];
+};
+layout (binding = 0) readonly buffer A_IQ4_SB2 { block_iq4_xs_sb2_v1 data_a_iq4_sb2_v1[]; };
+#endif
 #else
 // Unpacked struct aliases
 struct block_q1_0_sb8 {
-    uint      qs[32];
+    uint16_t  qs[64];
+    float16_t d[8];
+};
+struct block_q4_0_sb8 {
+    uvec2     qs[16];
+    float16_t d[8];
+};
+struct block_q8_0_sb8 {
+    uvec2     qs[32];
     float16_t d[8];
 };
 layout (binding = 0) readonly buffer BUF_Q1_0     { block_q1_0 data[];     } a_q1_0;
 layout (binding = 0) readonly buffer BUF_Q1_0_SB8 { block_q1_0_sb8 data[]; } a_q1_0_sb8;
+layout (binding = 0) readonly buffer BUF_Q4_0_SB8 { block_q4_0_sb8 data[]; } a_q4_0_sb8;
+layout (binding = 0) readonly buffer BUF_Q8_0_SB8 { block_q8_0_sb8 data[]; } a_q8_0_sb8;
+layout (binding = 0) readonly buffer BUF_Q6_K_SB8_U64 { uvec2     data[]; } a_q6_k_sb8_u64;
+layout (binding = 0) readonly buffer BUF_Q6_K_SB8_U16 { uint16_t  data[]; } a_q6_k_sb8_u16;
+layout (binding = 0) readonly buffer BUF_Q6_K_SB8_I8  { int8_t    data[]; } a_q6_k_sb8_i8;
+layout (binding = 0) readonly buffer BUF_Q6_K_SB8_F16 { float16_t data[]; } a_q6_k_sb8_f16;
 layout (binding = 0) readonly buffer BUF_Q2_0     { block_q2_0 data[];     } a_q2_0;
 layout (binding = 0) readonly buffer BUF_Q2_K     { block_q2_K data[];     } a_q2_k;
 layout (binding = 0) readonly buffer BUF_Q3_K     { block_q3_K data[];     } a_q3_k;
@@ -114,17 +140,21 @@ layout (binding = 0) readonly buffer BUF_Q6_K     { block_q6_K data[];     } a_q
 layout (binding = 0) readonly buffer BUF_TQ1_0    { block_tq1_0 data[];    } a_tq1_0;
 layout (binding = 0) readonly buffer BUF_TQ2_0    { block_tq2_0 data[];    } a_tq2_0;
 // Packed16 aliases
+layout (binding = 0) readonly buffer BUF_Q2_0_P16   { block_q2_0_packed16 data[];   } a_q2_0_p16;
 layout (binding = 0) readonly buffer BUF_Q4_0_P16   { block_q4_0_packed16 data[];   } a_q4_0_p16;
 layout (binding = 0) readonly buffer BUF_Q5_0_P16   { block_q5_0_packed16 data[];   } a_q5_0_p16;
 layout (binding = 0) readonly buffer BUF_Q8_0_P16   { block_q8_0_packed16 data[];   } a_q8_0_p16;
 layout (binding = 0) readonly buffer BUF_Q3_K_P16   { block_q3_K_packed16 data[];   } a_q3_k_p16;
 layout (binding = 0) readonly buffer BUF_Q6_K_P16   { block_q6_K_packed16 data[];   } a_q6_k_p16;
-// Packed32 aliases
+layout (binding = 0) readonly buffer BUF_TQ2_0_P16  { block_tq2_0_packed16 data[];  } a_tq2_0_p16;
+// Packed32 / Packed64 / Packed128 aliases
 layout (binding = 0) readonly buffer BUF_Q4_1_P32   { block_q4_1_packed32 data[];   } a_q4_1_p32;
 layout (binding = 0) readonly buffer BUF_Q5_1_P32   { block_q5_1_packed32 data[];   } a_q5_1_p32;
 layout (binding = 0) readonly buffer BUF_Q2_K_P32   { block_q2_K_packed32 data[];   } a_q2_k_p32;
 layout (binding = 0) readonly buffer BUF_Q4_K_P32   { block_q4_K_packed32 data[];   } a_q4_k_p32;
 layout (binding = 0) readonly buffer BUF_Q5_K_P32   { block_q5_K_packed32 data[];   } a_q5_k_p32;
+layout (binding = 0) readonly buffer BUF_Q4_K_P64   { block_q4_K_packed64 data[];   } a_q4_k_p64;
+layout (binding = 0) readonly buffer BUF_Q5_K_P64   { block_q5_K_packed64 data[];   } a_q5_k_p64;
 layout (binding = 0) readonly buffer BUF_Q4_K_P128  { block_q4_K_packed128 data[];  } a_q4_k_p128;
 layout (binding = 0) readonly buffer BUF_Q5_K_P128  { block_q5_K_packed128 data[];  } a_q5_k_p128;
 #endif
@@ -421,27 +451,36 @@ void main() {
     }
 #endif
 
+    const uint max_col_a = min(BM - 1u, p.M - 1u - ir * BM);
+#ifndef MUL_MAT_ID
+    const uint max_col_b = min(BN - 1u, p.N - 1u - ic * BN);
+#endif
+
     for (uint block = start_k; block < end_k; block += BK) {
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             if (loadc_a + l < BM) {
-                load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
+                const uint dst_col_a = loadc_a + l;
+                const uint src_col_a = min(dst_col_a, max_col_a);
+                load_a_to_shmem(pos_a, loadr_a, dst_col_a, src_col_a, ir * BM + dst_col_a, block, end_k);
             }
         }
-        #ifdef MUL_MAT_ID
+#ifdef MUL_MAT_ID
         if (gl_LocalInvocationID.x < required_work_items) {
-        #endif
+            [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
+                if (loadc_b + l < _ne1) {
+                    load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);
+                }
+            }
+        }
+#else
         [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
             if (loadc_b + l < BN) {
-#if !defined(MUL_MAT_ID)
-                load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN + loadc_b + l, block, end_k);
-#else
-                load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);
-#endif
+                const uint dst_col_b = loadc_b + l;
+                const uint src_col_b = min(dst_col_b, max_col_b);
+                load_b_to_shmem(pos_b, loadr_b, dst_col_b, src_col_b, ic * BN + dst_col_b, block, end_k);
             }
         }
-        #ifdef MUL_MAT_ID
-        }
-        #endif
+#endif
 
         barrier();
 

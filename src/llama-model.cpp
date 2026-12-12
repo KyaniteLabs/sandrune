@@ -2232,13 +2232,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         if (axis != "input-last-dimension") {
             throw std::runtime_error(format("unsupported prism.hadamard.axis: %s", axis.c_str()));
         }
-        if (sign_mode != "identity" && sign_mode != "explicit") {
+        if (sign_mode != "identity" && sign_mode != "explicit" && sign_mode != "scaled-explicit") {
             throw std::runtime_error(format("unsupported prism.hadamard.sign_mode: %s", sign_mode.c_str()));
         }
         if (weight_names.empty()) {
             throw std::runtime_error("prism.hadamard.weight_names is empty");
         }
 
+        std::vector<uint32_t> scale_groups;
         if (sign_mode == "explicit") {
             std::vector<int32_t> sign_widths;
             std::vector<int32_t> sign_values;
@@ -2267,6 +2268,39 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             }
             if (off != sign_values.size()) {
                 throw std::runtime_error("prism.hadamard.sign_values length mismatch");
+            }
+        } else if (sign_mode == "scaled-explicit") {
+            std::vector<int32_t> scale_widths;
+            std::vector<float> scale_values;
+            ml.get_arr(LLM_KV_PRISM_HADAMARD_SCALE_GROUPS, scale_groups);
+            ml.get_arr(LLM_KV_PRISM_HADAMARD_SCALE_WIDTHS, scale_widths);
+            ml.get_arr(LLM_KV_PRISM_HADAMARD_SCALE_VALUES, scale_values);
+            if (scale_groups.size() != weight_names.size()) {
+                throw std::runtime_error("prism.hadamard.scale_groups length mismatch with weight_names");
+            }
+            if (scale_widths.empty()) {
+                throw std::runtime_error("prism.hadamard.sign_mode is scaled-explicit but scale_widths is empty");
+            }
+            for (const uint32_t g : scale_groups) {
+                if (g >= scale_widths.size()) {
+                    throw std::runtime_error(format("prism.hadamard scale group out of bounds: %u", g));
+                }
+            }
+            size_t off = 0;
+            for (const int32_t width : scale_widths) {
+                if (width <= 0 || (uint32_t) width % block_size != 0 || off + (size_t) width > scale_values.size()) {
+                    throw std::runtime_error(format("invalid prism.hadamard scale width: %d", width));
+                }
+                hdmd.scale_data.emplace_back(scale_values.begin() + off, scale_values.begin() + off + width);
+                for (const float v : hdmd.scale_data.back()) {
+                    if (!std::isfinite(v) || std::fabs(v) == 0.0f) {
+                        throw std::runtime_error("prism.hadamard scale values must be finite and non-zero");
+                    }
+                }
+                off += (size_t) width;
+            }
+            if (off != scale_values.size()) {
+                throw std::runtime_error("prism.hadamard.scale_values length mismatch");
             }
         }
 
@@ -2322,13 +2356,17 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             return false;
         };
 
-        for (const auto & weight_name : weight_names) {
+        for (size_t wi = 0; wi < weight_names.size(); ++wi) {
+            const auto & weight_name = weight_names[wi];
             if (!is_foldable_weight(weight_name)) {
                 throw std::runtime_error(format(
                     "prism.hadamard: weight '%s' is not on a verified Hadamard-aware matmul path", weight_name.c_str()));
             }
             if (!hdmd.weight_blocks.emplace(weight_name, block_size).second) {
                 throw std::runtime_error(format("duplicate prism.hadamard weight: %s", weight_name.c_str()));
+            }
+            if (!scale_groups.empty()) {
+                hdmd.weight_scale_group.emplace(weight_name, scale_groups[wi]);
             }
         }
 
@@ -2376,6 +2414,45 @@ void llama_model_base::load_tensors_hadamard() {
 
     std::vector<hadamard_rotation> rotations;
     std::map<std::pair<uint32_t, ggml_backend_buffer_type_t>, ggml_tensor *> sign_tensors;
+    std::map<std::pair<uint32_t, ggml_backend_buffer_type_t>, ggml_tensor *> scale_tensors;
+
+    auto get_or_alloc_vec = [&](
+        std::map<std::pair<uint32_t, ggml_backend_buffer_type_t>, ggml_tensor *> & cache,
+        uint32_t id,
+        ggml_backend_buffer_type_t buft,
+        const char * prefix,
+        const std::vector<float> & values) -> ggml_tensor * {
+        const auto key = std::make_pair(id, buft);
+        auto it_v = cache.find(key);
+        if (it_v != cache.end()) {
+            return it_v->second;
+        }
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        if (!ctx) {
+            throw std::runtime_error("failed to create Hadamard vector context");
+        }
+        ggml_tensor * vec = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, (int64_t) values.size());
+        char vec_name[GGML_MAX_NAME];
+        snprintf(vec_name, sizeof(vec_name), "%s.%u", prefix, id);
+        ggml_set_name(vec, vec_name);
+
+        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+        if (!buffer) {
+            throw std::runtime_error(format("unable to allocate %s Hadamard vector buffer", ggml_backend_buft_name(buft)));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(vec, values.data(), 0, values.size() * sizeof(float));
+
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+        return cache.emplace(key, vec).first->second;
+    };
 
     const std::pair<const std::unordered_map<std::string, uint32_t> *, llama_hadamard_rotations *> groups[] = {
         { &hdmd.weight_blocks,  &hdmd.rot },
@@ -2469,49 +2546,32 @@ void llama_model_base::load_tensors_hadamard() {
             }
 
             ggml_tensor * sign_tensor = nullptr;
-            if (!hdmd.sign_data.empty()) {
+            if (!hdmd.scale_data.empty() && target == &hdmd.rot) {
+                const auto it_g = hdmd.weight_scale_group.find(weight_name);
+                if (it_g == hdmd.weight_scale_group.end()) {
+                    throw std::runtime_error(format(
+                        "prism.hadamard has no scale group for weight %s", weight_name.c_str()));
+                }
+                const uint32_t group_id = it_g->second;
+                const auto & svec = hdmd.scale_data.at(group_id);
+                if (svec.size() != (size_t) weight->ne[0]) {
+                    throw std::runtime_error(format(
+                        "prism.hadamard scale vector width mismatch for %s (%zu vs %lld)",
+                        weight_name.c_str(), svec.size(), (long long) weight->ne[0]));
+                }
+                sign_tensor = get_or_alloc_vec(scale_tensors, group_id, buft, "prism.hadamard.scale", svec);
+            } else if (!hdmd.sign_data.empty()) {
                 const uint32_t width = (uint32_t) weight->ne[0];
                 const auto sd = hdmd.sign_data.find(width);
                 if (sd == hdmd.sign_data.end()) {
                     throw std::runtime_error(format(
                         "prism.hadamard has no sign vector for width %u (%s)", width, weight_name.c_str()));
                 }
-                const auto key = std::make_pair(width, buft);
-                auto st = sign_tensors.find(key);
-                if (st == sign_tensors.end()) {
-                    ggml_init_params params = {
-                        /*.mem_size   =*/ ggml_tensor_overhead(),
-                        /*.mem_buffer =*/ NULL,
-                        /*.no_alloc   =*/ true,
-                    };
-                    ggml_context_ptr ctx { ggml_init(params) };
-                    if (!ctx) {
-                        throw std::runtime_error("failed to create Hadamard sign context");
-                    }
-
-                    ggml_tensor * signs = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, width);
-                    char sign_name[GGML_MAX_NAME];
-                    snprintf(sign_name, sizeof(sign_name), "prism.hadamard.signs.%u", width);
-                    ggml_set_name(signs, sign_name);
-
-                    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
-                    if (!buffer) {
-                        throw std::runtime_error(format("unable to allocate %s Hadamard sign buffer", ggml_backend_buft_name(buft)));
-                    }
-                    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-
-                    std::vector<float> data(width);
-                    for (uint32_t i = 0; i < width; ++i) {
-                        data[i] = (float) sd->second[i];
-                    }
-                    ggml_backend_tensor_set(signs, data.data(), 0, data.size() * sizeof(float));
-
-                    std::vector<ggml_backend_buffer_ptr> buffers;
-                    buffers.emplace_back(std::move(buffer));
-                    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
-                    st = sign_tensors.emplace(key, signs).first;
+                std::vector<float> data(width);
+                for (uint32_t i = 0; i < width; ++i) {
+                    data[i] = (float) sd->second[i];
                 }
-                sign_tensor = st->second;
+                sign_tensor = get_or_alloc_vec(sign_tensors, width, buft, "prism.hadamard.signs", data);
             }
 
             llama_hadamard_transform transform { it->tensor, sign_tensor };
@@ -2524,8 +2584,8 @@ void llama_model_base::load_tensors_hadamard() {
         }
     }
 
-    LLAMA_LOG_INFO("%s: loaded %zu Hadamard-folded weight(s) (%zu inverse-lookup) using %zu rotation(s) and %zu sign vector(s)\n",
-            __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
+    LLAMA_LOG_INFO("%s: loaded %zu Hadamard-folded weight(s) (%zu inverse-lookup) using %zu rotation(s) and %zu sign/scale vector(s)\n",
+            __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size() + scale_tensors.size());
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {

@@ -4,7 +4,32 @@
 
 #include "types.glsl"
 
-#if defined(DATA_A_Q2_0)
+#if defined(DATA_A_Q4_0) && defined(Q4_0_SB8)
+struct block_q4_0_sb8_v4 {
+    uvec4     qs[8];
+    float16_t d[8];
+};
+struct block_q4_0_sb8_v1 {
+    uint      qs[32];
+    float16_t d[8];
+};
+layout (binding = 0) readonly buffer ASb8Q4V4 { block_q4_0_sb8_v4 data_a_q4_sb8[]; };
+layout (binding = 0) readonly buffer ASb8Q4V1 { block_q4_0_sb8_v1 data_a_q4_sb8_v1[]; };
+
+FLOAT_TYPE get_dm(uint ib) {
+    return FLOAT_TYPE(data_a_q4_sb8[ib >> 3u].d[ib & 7u]);
+}
+#elif defined(DATA_A_Q8_0) && defined(Q8_0_SB8)
+struct block_q8_0_sb8_v4 {
+    uvec4     qs[16];
+    float16_t d[8];
+};
+layout (binding = 0) readonly buffer ASb8Q8V4 { block_q8_0_sb8_v4 data_a_q8_sb8[]; };
+
+FLOAT_TYPE get_dm(uint ib) {
+    return FLOAT_TYPE(data_a_q8_sb8[ib >> 3u].d[ib & 7u]);
+}
+#elif defined(DATA_A_Q2_0)
 FLOAT_TYPE get_dm(uint ib) {
     return FLOAT_TYPE(data_a[ib / 2].d);
 }
@@ -56,6 +81,15 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const i
 #endif
 
 #if defined(DATA_A_Q4_0)
+#if defined(Q4_0_SB8_K8)
+i32vec2 repack(uint ib, uint iqs) {
+    const uint sb = ib >> 3u;
+    const uint bi = ib & 7u;
+    const uint32_t vui = data_a_q4_sb8_v1[sb].qs[(bi << 2u) | iqs];
+    return i32vec2( vui       & 0x0F0F0F0F,
+                   (vui >> 4) & 0x0F0F0F0F);
+}
+#elif !defined(Q4_0_SB8)
 // 2-byte loads for Q4_0 blocks (18 bytes)
 i32vec2 repack(uint ib, uint iqs) {
     const u16vec2 quants = u16vec2(data_a_packed16[ib].qs[iqs * 2    ],
@@ -64,6 +98,7 @@ i32vec2 repack(uint ib, uint iqs) {
     return i32vec2( vui       & 0x0F0F0F0F,
                    (vui >> 4) & 0x0F0F0F0F);
 }
+#endif
 
 FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {
     return FLOAT_TYPE(da * (float(q_sum) * dsb.x - (8 / sum_divisor) * dsb.y));
@@ -126,11 +161,19 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const vec2 dma, const vec2 dsb, const i
 #endif
 
 #if defined(DATA_A_Q8_0)
+#if defined(Q8_0_SB8)
+i32vec4 repack4(uint ib, uint iqs) {
+    const uint sb = ib >> 3u;
+    const uint bi = ib & 7u;
+    return i32vec4(data_a_q8_sb8[sb].qs[(bi << 1u) | iqs]);
+}
+#else
 // 2-byte loads for Q8_0 blocks (34 bytes)
 int32_t repack(uint ib, uint iqs) {
     return pack32(i16vec2(data_a_packed16[ib].qs[iqs * 2    ],
                           data_a_packed16[ib].qs[iqs * 2 + 1]));
 }
+#endif
 
 FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {
     return FLOAT_TYPE(float(q_sum) * da * dsb.x);
@@ -157,7 +200,31 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const i
 }
 #endif
 
-#if defined(DATA_A_Q2_0)
+#if defined(DATA_A_Q4_0) && defined(Q4_0_SB8) && !defined(Q4_0_SB8_K8)
+struct a_tile {
+    uvec4      qs;
+    FLOAT_TYPE dm;
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint sb = ib_a >> 3u;
+    const uint bi = ib_a & 7u;
+    return a_tile(data_a_q4_sb8[sb].qs[bi], FLOAT_TYPE(data_a_q4_sb8[sb].d[bi]));
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    q_sum += dotPacked4x8EXT(int32_t( t.qs.x        & 0x0F0F0F0Fu), cache_b_qs[0]);
+    q_sum += dotPacked4x8EXT(int32_t( t.qs.y        & 0x0F0F0F0Fu), cache_b_qs[1]);
+    q_sum += dotPacked4x8EXT(int32_t( t.qs.z        & 0x0F0F0F0Fu), cache_b_qs[2]);
+    q_sum += dotPacked4x8EXT(int32_t( t.qs.w        & 0x0F0F0F0Fu), cache_b_qs[3]);
+    q_sum += dotPacked4x8EXT(int32_t((t.qs.x >> 4u) & 0x0F0F0F0Fu), cache_b_qs[4]);
+    q_sum += dotPacked4x8EXT(int32_t((t.qs.y >> 4u) & 0x0F0F0F0Fu), cache_b_qs[5]);
+    q_sum += dotPacked4x8EXT(int32_t((t.qs.z >> 4u) & 0x0F0F0F0Fu), cache_b_qs[6]);
+    q_sum += dotPacked4x8EXT(int32_t((t.qs.w >> 4u) & 0x0F0F0F0Fu), cache_b_qs[7]);
+    return mul_q8_1(q_sum, t.dm, cache_b_ds, 1);
+}
+#elif defined(DATA_A_Q2_0) || (defined(DATA_A_Q8_0) && defined(Q8_0_SB8))
 struct a_tile {
     i32vec4 qs;
     FLOAT_TYPE dm;
@@ -419,6 +486,55 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 #endif
 
 #if defined(DATA_A_Q6_K)
+#ifdef Q6_K_SB8
+layout (binding = 0) readonly buffer ASb8Q6V4  { uvec4     data_a_q6_sb8_v4[];  };
+layout (binding = 0) readonly buffer ASb8Q6I8  { int8_t    data_a_q6_sb8_i8[];  };
+layout (binding = 0) readonly buffer ASb8Q6F16 { float16_t data_a_q6_sb8_f16[]; };
+
+i32vec4 repack4(uint ib, uint iqs) {
+    const uint ib_k = ib >> 3u;
+    const uint sb = ib_k >> 3u;
+    const uint bi = ib_k & 7u;
+    const uint body_v4 = sb * 105u + bi * 13u;
+    const uint iqs_k = ((ib & 7u) << 3u) | iqs;
+
+    const uint ql_idx = ((iqs_k >> 5u) << 4u) | (iqs_k & 15u);
+    const uint ql_shift = ((iqs_k >> 4u) & 1u) << 2u;
+
+    const uint qh_idx = ((iqs_k >> 5u) << 3u) | iqs;
+    const uint qh_shift = ((iqs_k >> 3u) & 3u) << 1u;
+
+    const uvec4 ql = data_a_q6_sb8_v4[body_v4 + (ql_idx >> 2u)];
+    const uvec4 qh = data_a_q6_sb8_v4[body_v4 + 8u + (qh_idx >> 2u)];
+
+    const uint vals0 = (( ql.x >> ql_shift) & 0x0F0F0F0Fu) |
+                       (((qh.x >> qh_shift) & 0x03030303u) << 4u);
+    const uint vals1 = (( ql.y >> ql_shift) & 0x0F0F0F0Fu) |
+                       (((qh.y >> qh_shift) & 0x03030303u) << 4u);
+    const uint vals2 = (( ql.z >> ql_shift) & 0x0F0F0F0Fu) |
+                       (((qh.z >> qh_shift) & 0x03030303u) << 4u);
+    const uint vals3 = (( ql.w >> ql_shift) & 0x0F0F0F0Fu) |
+                       (((qh.w >> qh_shift) & 0x03030303u) << 4u);
+
+    return i32vec4(int32_t(((vals0 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u),
+                   int32_t(((vals1 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u),
+                   int32_t(((vals2 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u),
+                   int32_t(((vals3 ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u));
+}
+
+float get_d_scale(uint ib, uint iqs) {
+    const uint ib_k = ib >> 3u;
+    const uint sb = ib_k >> 3u;
+    const uint bi = ib_k & 7u;
+    const uint sb_v4 = sb * 105u;
+    const uint body_v4 = sb_v4 + bi * 13u;
+    const uint iqs_k = ((ib & 7u) << 3u) | iqs;
+    const uint is = iqs_k >> 2u;
+    const int32_t sc = int32_t(data_a_q6_sb8_i8[(body_v4 << 4u) + 192u + is]);
+    const float d = float(data_a_q6_sb8_f16[((sb_v4 + 104u) << 3u) | bi]);
+    return d * float(sc);
+}
+#else
 // 2-byte loads for Q6_K blocks (210 bytes)
 i32vec4 repack4(uint ib, uint iqs) {
     const uint ib_k = ib / 8;
@@ -470,6 +586,7 @@ float get_d_scale(uint ib, uint iqs) {
     const uint iqs_k = (ib % 8) * 8 + iqs;
     return float(data_a[ib_k].d) * float(data_a[ib_k].scales[iqs_k / 4]);
 }
+#endif
 
 struct a_tile {
     i32vec4 qs;
@@ -498,6 +615,29 @@ struct a_tile {
     float d;
 };
 
+#ifdef IQ4_XS_SB2
+struct block_iq4_xs_sb2_v4 {
+    uvec4 qs[16];
+    uvec2 meta[2];
+};
+layout (binding = 0) readonly buffer ASb2Iq4V4 { block_iq4_xs_sb2_v4 data_a_iq4_sb2[]; };
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint ib = ib_a >> 3u;
+    const uint ib32 = ib_a & 7u;
+    const uint sb = ib >> 1u;
+    const uint bi = ib & 1u;
+
+    a_tile t;
+    t.qs = data_a_iq4_sb2[sb].qs[(bi << 3u) | ib32];
+    const uvec2 m = data_a_iq4_sb2[sb].meta[bi];
+    const uint sl = (m.y >> (4u * ib32)) & 0xFu;
+    const uint sh = (m.x >> (16u + 2u * ib32)) & 3u;
+    t.d = unpackHalf2x16(m.x).x * float(int(sl | (sh << 4u)) - 32);
+
+    return t;
+}
+#else
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
     const uint ib = ib_a / 8;
     const uint ib32 = ib_a % 8;
@@ -514,6 +654,7 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
 
     return t;
 }
+#endif
 
 FLOAT_TYPE dot_a_tile(const a_tile t) {
     int32_t q_sum = 0;

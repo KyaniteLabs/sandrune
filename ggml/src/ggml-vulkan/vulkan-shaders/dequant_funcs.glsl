@@ -63,6 +63,28 @@ vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
 #endif
 
 #if defined(DATA_A_Q4_0)
+#if defined(Q4_0_SB8)
+struct block_q4_0_sb8_bytes {
+    uint8_t   qs[128];
+    float16_t d[8];
+};
+layout (binding = 0) readonly buffer ASb8Q4Bytes { block_q4_0_sb8_bytes data_a_q4_sb8_b[]; };
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib;
+    const uint sb  = idx >> 3u;
+    const uint bi  = idx & 7u;
+    const uint vui = uint(data_a_q4_sb8_b[sb].qs[bi * 16u + iqs]);
+    return (vec2(vui & 0xFu, vui >> 4u) - 8.0f);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib;
+    const uint sb  = idx >> 3u;
+    const uint bi  = idx & 7u;
+    const uint off = bi * 16u + iqs;
+    const uint vui = uint(data_a_q4_sb8_b[sb].qs[off]) | (uint(data_a_q4_sb8_b[sb].qs[off + 1u]) << 8u);
+    return (vec4(vui & 0xFu, (vui >> 4u) & 0xFu, (vui >> 8u) & 0xFu, vui >> 12u) - 8.0f);
+}
+#else
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint vui = uint(data_a[a_offset + ib].qs[iqs]);
     return (vec2(vui & 0xF, vui >> 4) - 8.0f);
@@ -71,6 +93,7 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const uint vui = uint(data_a_packed16[a_offset + ib].qs[iqs/2]);
     return (vec4(vui & 0xF, (vui >> 4) & 0xF, (vui >> 8) & 0xF, vui >> 12) - 8.0f);
 }
+#endif
 #endif
 
 #if defined(DATA_A_Q4_1)
@@ -117,6 +140,31 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 #endif
 
 #if defined(DATA_A_Q8_0)
+#if defined(Q8_0_SB8)
+struct block_q8_0_sb8_bytes {
+    int8_t    qs[256];
+    float16_t d[8];
+};
+layout (binding = 0) readonly buffer ASb8Q8Bytes { block_q8_0_sb8_bytes data_a_q8_sb8_b[]; };
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib;
+    const uint sb  = idx >> 3u;
+    const uint bi  = idx & 7u;
+    const uint off = bi * 32u + iqs;
+    return vec2(int(data_a_q8_sb8_b[sb].qs[off]), int(data_a_q8_sb8_b[sb].qs[off + 1u]));
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib;
+    const uint sb  = idx >> 3u;
+    const uint bi  = idx & 7u;
+    const uint off = bi * 32u + iqs;
+    return vec4(
+        int(data_a_q8_sb8_b[sb].qs[off     ]),
+        int(data_a_q8_sb8_b[sb].qs[off + 1u]),
+        int(data_a_q8_sb8_b[sb].qs[off + 2u]),
+        int(data_a_q8_sb8_b[sb].qs[off + 3u]));
+}
+#else
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     return vec2(int(data_a[a_offset + ib].qs[iqs]), int(data_a[a_offset + ib].qs[iqs + 1]));
 }
@@ -125,6 +173,7 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const i8vec2 v1 = unpack8(int32_t(data_a_packed16[a_offset + ib].qs[iqs/2 + 1])).xy;
     return vec4(v0.x, v0.y, v1.x, v1.y);
 }
+#endif
 #endif
 
 #if defined(DATA_A_Q1_0)
@@ -477,6 +526,54 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 #endif
 
 #if defined(DATA_A_IQ4_XS)
+#ifdef IQ4_XS_SB2
+struct block_iq4_xs_sb2_bytes {
+    uint8_t qs[256];
+    uvec2   meta[2];
+};
+struct block_iq4_xs_sb2_v1 {
+    uint32_t qs[64];
+    uvec2    meta[2];
+};
+layout (binding = 0) readonly buffer ASb2Iq4Bytes { block_iq4_xs_sb2_bytes data_a_iq4_sb2_b[]; };
+layout (binding = 0) readonly buffer ASb2Iq4V1    { block_iq4_xs_sb2_v1    data_a_iq4_sb2_v1[]; };
+
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib;
+    const uint sb = idx >> 1u;
+    const uint bi = idx & 1u;
+    const uint ib32 = iqs / 32u;
+    const uint qoff = (bi << 7u) + 16u * ib32 + (iqs % 16u);
+
+    const uvec2 m = data_a_iq4_sb2_b[sb].meta[bi];
+    const uint sl = (m.y >> (4u * ib32)) & 0xFu;
+    const uint sh = (m.x >> (16u + 2u * ib32)) & 3u;
+    const uint qshift = (iqs & 16u) >> 2u;
+    u8vec2 qs = u8vec2(data_a_iq4_sb2_b[sb].qs[qoff], data_a_iq4_sb2_b[sb].qs[qoff + 1u]);
+    qs = (qs >> qshift) & uint8_t(0xF);
+
+    const float dl = float(int(sl | (sh << 4u)) - 32);
+    return dl * vec2(kvalues_iq4nl[qs.x], kvalues_iq4nl[qs.y]);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint idx = a_offset + ib;
+    const uint sb = idx >> 1u;
+    const uint bi = idx & 1u;
+    const uint ib32 = iqs / 32u;
+    const uint iq = 16u * ib32 + (iqs % 16u);
+
+    const uvec2 m = data_a_iq4_sb2_v1[sb].meta[bi];
+    const uint sl = (m.y >> (4u * ib32)) & 0xFu;
+    const uint sh = (m.x >> (16u + 2u * ib32)) & 3u;
+    const uint qshift = (iqs & 16u) >> 2u;
+    const u8vec4 qs = unpack8((data_a_iq4_sb2_v1[sb].qs[(bi << 5u) | (iq >> 2u)] >> qshift) & 0x0F0F0F0Fu);
+
+    const float dl = float(int(sl | (sh << 4u)) - 32);
+    return dl * vec4(
+        kvalues_iq4nl[qs.x], kvalues_iq4nl[qs.y],
+        kvalues_iq4nl[qs.z], kvalues_iq4nl[qs.w]);
+}
+#else
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint ib32 = iqs / 32;
     const uint iq = 16 * ib32 + (iqs % 16);
@@ -504,6 +601,7 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
         kvalues_iq4nl[qs.x], kvalues_iq4nl[qs.y],
         kvalues_iq4nl[qs.z], kvalues_iq4nl[qs.w]);
 }
+#endif
 #endif
 
 #if defined(DATA_A_IQ4_NL)
@@ -613,7 +711,22 @@ vec2 get_dm(uint ib, uint a_offset) {
 }
 #endif
 
-#if defined(DATA_A_Q2_0) || defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
+#if defined(DATA_A_Q4_0) && defined(Q4_0_SB8)
+vec2 get_dm(uint ib, uint a_offset) {
+    const uint idx = a_offset + ib;
+    return vec2(float(data_a_q4_sb8_b[idx >> 3u].d[idx & 7u]), 0);
+}
+#elif defined(DATA_A_Q8_0) && defined(Q8_0_SB8)
+vec2 get_dm(uint ib, uint a_offset) {
+    const uint idx = a_offset + ib;
+    return vec2(float(data_a_q8_sb8_b[idx >> 3u].d[idx & 7u]), 0);
+}
+#elif defined(DATA_A_IQ4_XS) && defined(IQ4_XS_SB2)
+vec2 get_dm(uint ib, uint a_offset) {
+    const uint idx = a_offset + ib;
+    return vec2(unpackHalf2x16(data_a_iq4_sb2_b[idx >> 1u].meta[idx & 1u].x).x, 0);
+}
+#elif defined(DATA_A_Q2_0) || defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a[a_offset + ib].d), 0);
 }
@@ -795,6 +908,38 @@ vec2 get_dm(uint ib, uint a_offset) {
 #endif
 
 #if defined(DATA_A_Q6_K)
+#ifdef Q6_K_SB8
+struct q6_k_body_bytes {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t  scales[16];
+};
+struct block_q6_K_sb8_bytes {
+    q6_k_body_bytes b[8];
+    float16_t       d[8];
+};
+layout (binding = 0) readonly buffer ASb8Q6Bytes { block_q6_K_sb8_bytes data_a_q6_sb8_b[]; };
+
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    iqs /= 2;
+    const uint n = iqs / 64;                    // 0,1
+    const uint b = (iqs % 64) / 32;             // 0,1
+    const uint is_b = (iqs % 16) / 8;           // 0,1
+    const uint qhshift = ((iqs % 64) / 16) * 2; // 0,2,4,6
+    const uint is = 8 * n + qhshift + is_b;     // 0..15
+    const uint qsi = n * 64 + (iqs % 32) * 2;   // 0,2,4..126
+    const uint qhi = n * 32 + (iqs % 16) * 2;   // 0,2,4..62
+
+    const uint idx = a_offset + ib;
+    const uint sb = idx >> 3u;
+    const uint bi = idx & 7u;
+    const float d_f = float(data_a_q6_sb8_b[sb].d[bi]);
+    const float dscale = d_f * float(data_a_q6_sb8_b[sb].b[bi].scales[is]);
+
+    return vec2(dscale * float(int8_t(((data_a_q6_sb8_b[sb].b[bi].ql[qsi    ] >> (b * 4)) & 0xF) | (((data_a_q6_sb8_b[sb].b[bi].qh[qhi    ] >> qhshift) & 3) << 4)) - 32),
+                dscale * float(int8_t(((data_a_q6_sb8_b[sb].b[bi].ql[qsi + 1] >> (b * 4)) & 0xF) | (((data_a_q6_sb8_b[sb].b[bi].qh[qhi + 1] >> qhshift) & 3) << 4)) - 32));
+}
+#else
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     iqs /= 2;
     const uint n = iqs / 64;                    // 0,1
@@ -810,6 +955,7 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     return vec2(dscale * float(int8_t(((data_a[a_offset + ib].ql[qsi    ] >> (b * 4)) & 0xF) | (((data_a[a_offset + ib].qh[qhi    ] >> qhshift) & 3) << 4)) - 32),
                 dscale * float(int8_t(((data_a[a_offset + ib].ql[qsi + 1] >> (b * 4)) & 0xF) | (((data_a[a_offset + ib].qh[qhi + 1] >> qhshift) & 3) << 4)) - 32));
 }
+#endif
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(1, 0);
 }

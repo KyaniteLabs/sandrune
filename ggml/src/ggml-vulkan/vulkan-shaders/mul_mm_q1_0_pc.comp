@@ -18,14 +18,6 @@ struct block_q1_0_sb8_v4 {
     float16_t d[8];   //  16 bytes (total = 144 bytes, 144 % 16 == 0!)
 };
 
-struct q1_0_plane_block {
-    uvec4 wplanes[8]; // wplanes[word_j * 2 + 0] = (p0..p3), wplanes[word_j * 2 + 1] = (p4..p7)
-    float sy2;
-    float sy_sq4;
-    float pad0;
-    float pad1;
-};
-
 layout (push_constant) uniform parameter
 {
     uint M;
@@ -44,7 +36,7 @@ layout (push_constant) uniform parameter
 
 layout (binding = 0) readonly  buffer A    { block_q1_0_packed16 data_a[];     };
 layout (binding = 0) readonly  buffer ASb8 { block_q1_0_sb8_v4   data_a_sb8[]; };
-layout (binding = 1) readonly  buffer B    { q1_0_plane_block    data_b[];     };
+layout (binding = 1) readonly  buffer B    { uvec4               data_b_v4[];  };
 layout (binding = 2) writeonly buffer D    { float               data_d[];     };
 
 // BK=1 low-shmem layout (3.5 KiB for BN=16, 5.5 KiB for BN=32) + 128-bit uvec4 shmem reads => 52.35 t/s pp512!
@@ -106,7 +98,9 @@ void main() {
         }
     }
 
-    const uint total_b_vecs = BN * 8u;
+    const uint vecs_per_blk = (NUM_PLANES == 4u) ? 4u : ((NUM_PLANES == 6u) ? 6u : 8u);
+    const uint stride_v4    = vecs_per_blk + 1u;
+    const uint total_b_vecs = BN * vecs_per_blk;
 
     for (uint ib = 0u; ib < nb; ++ib) {
         if (tid < 64u) {
@@ -134,20 +128,17 @@ void main() {
         }
 
         for (uint idx = tid; idx < total_b_vecs; idx += 128u) {
-            const uint c  = idx >> 3u;
-            const uint wv = idx & 7u;
-            if (NUM_PLANES == 4u && (wv & 1u) == 0u) {
-                continue;
-            }
+            const uint c     = idx / vecs_per_blk;
+            const uint wv    = idx - c * vecs_per_blk;
             const uint g_col = wg_n + c;
-            sh_p[c][wv] = (g_col < p.N) ? data_b[b_batch + g_col * nb + ib].wplanes[wv] : uvec4(0u);
+            sh_p[c][wv] = (g_col < p.N) ? data_b_v4[(b_batch + g_col * nb + ib) * stride_v4 + wv] : uvec4(0u);
         }
         if (tid < BN) {
             const uint g_col = wg_n + tid;
             if (g_col < p.N) {
-                const uint b_ib = b_batch + g_col * nb + ib;
-                sh_sy2[tid]   = data_b[b_ib].sy2;
-                sh_sy_sq[tid] = data_b[b_ib].sy_sq4 * 4.0;
+                const uvec4 meta = data_b_v4[(b_batch + g_col * nb + ib) * stride_v4 + vecs_per_blk];
+                sh_sy2[tid]   = uintBitsToFloat(meta.x);
+                sh_sy_sq[tid] = uintBitsToFloat(meta.y) * 4.0;
             } else {
                 sh_sy2[tid]   = 0.0;
                 sh_sy_sq[tid] = 0.0;
@@ -171,32 +162,32 @@ void main() {
             int t0 = 0, t1 = 0, t2 = 0, t3 = 0;
 
             {
-                const uvec4 p47 = sh_p[col_idx][1u];
-                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][0u] : uvec4(0u);
+                const uvec4 p47 = (NUM_PLANES == 8u) ? sh_p[col_idx][1u] : sh_p[col_idx][0u];
+                const uvec4 p03 = (NUM_PLANES == 8u) ? sh_p[col_idx][0u] : ((NUM_PLANES == 6u) ? uvec4(0u, 0u, sh_p[col_idx][4u].xy) : uvec4(0u));
                 t0 += dot_word(w0.x, p03, p47);
                 t1 += dot_word(w1.x, p03, p47);
                 t2 += dot_word(w2.x, p03, p47);
                 t3 += dot_word(w3.x, p03, p47);
             }
             {
-                const uvec4 p47 = sh_p[col_idx][3u];
-                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][2u] : uvec4(0u);
+                const uvec4 p47 = (NUM_PLANES == 8u) ? sh_p[col_idx][3u] : sh_p[col_idx][1u];
+                const uvec4 p03 = (NUM_PLANES == 8u) ? sh_p[col_idx][2u] : ((NUM_PLANES == 6u) ? uvec4(0u, 0u, sh_p[col_idx][4u].zw) : uvec4(0u));
                 t0 += dot_word(w0.y, p03, p47);
                 t1 += dot_word(w1.y, p03, p47);
                 t2 += dot_word(w2.y, p03, p47);
                 t3 += dot_word(w3.y, p03, p47);
             }
             {
-                const uvec4 p47 = sh_p[col_idx][5u];
-                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][4u] : uvec4(0u);
+                const uvec4 p47 = (NUM_PLANES == 8u) ? sh_p[col_idx][5u] : sh_p[col_idx][2u];
+                const uvec4 p03 = (NUM_PLANES == 8u) ? sh_p[col_idx][4u] : ((NUM_PLANES == 6u) ? uvec4(0u, 0u, sh_p[col_idx][5u].xy) : uvec4(0u));
                 t0 += dot_word(w0.z, p03, p47);
                 t1 += dot_word(w1.z, p03, p47);
                 t2 += dot_word(w2.z, p03, p47);
                 t3 += dot_word(w3.z, p03, p47);
             }
             {
-                const uvec4 p47 = sh_p[col_idx][7u];
-                const uvec4 p03 = (NUM_PLANES > 4u) ? sh_p[col_idx][6u] : uvec4(0u);
+                const uvec4 p47 = (NUM_PLANES == 8u) ? sh_p[col_idx][7u] : sh_p[col_idx][3u];
+                const uvec4 p03 = (NUM_PLANES == 8u) ? sh_p[col_idx][6u] : ((NUM_PLANES == 6u) ? uvec4(0u, 0u, sh_p[col_idx][5u].zw) : uvec4(0u));
                 t0 += dot_word(w0.w, p03, p47);
                 t1 += dot_word(w1.w, p03, p47);
                 t2 += dot_word(w2.w, p03, p47);

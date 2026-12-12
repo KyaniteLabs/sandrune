@@ -789,6 +789,8 @@ struct llama_hadamard {
     std::unordered_map<std::string, uint32_t> inverse_blocks;
 
     std::map<uint32_t, std::vector<int32_t>> sign_data;
+    std::unordered_map<std::string, uint32_t> weight_scale_group;
+    std::vector<std::vector<float>> scale_data;
 
     bool gdn_v_grouped = false;
     bool tied_output = false;

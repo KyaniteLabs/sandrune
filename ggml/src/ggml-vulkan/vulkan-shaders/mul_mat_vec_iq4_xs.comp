@@ -19,6 +19,160 @@ const float16_t KVALS_IQ4NL_INIT[16] = float16_t[16](
 );
 shared f16vec2 sh_kvals2[256]; // 1 KB: sh_kvals2[b] = (KVALS[b & 15], KVALS[b >> 4])
 
+#ifdef IQ4_XS_SB2
+struct block_iq4_xs_sb2_v2 {
+    uvec2 qs[32];
+    uvec2 meta[2];
+};
+layout (binding = 0) readonly buffer ASb2Iq4V2 { block_iq4_xs_sb2_v2 data_a_iq4_sb2_v2[]; };
+
+void calc_superblock_sb2(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint ib32 = itid >> 1u;
+    const uint l0 = (itid & 1u) * 2u;
+    const uint y_idx = i * QUANT_K + 32u * ib32;
+    const uint base_b_0 = (b_offset + y_idx) >> 2u;
+
+    const uint row_sb_stride = num_blocks_per_row >> 1u;
+    const uint bi = i & 1u;
+    const uint qidx2 = (bi << 4u) | itid;
+    uint sb = (a_offset >> 1u) + first_row * row_sb_stride + (i >> 1u);
+    const uint sl_shift = 4u * ib32;
+    const uint sh_shift = 16u + 2u * ib32;
+
+    if (NUM_COLS <= 2u) {
+        // Regime 1 (NUM_COLS <= 2): preload B[NUM_COLS][2] first, issue pure back-to-back qs+meta loads, then compute.
+        f16vec2 bp0[NUM_COLS][2], bp1[NUM_COLS][2], bp2[NUM_COLS][2], bp3[NUM_COLS][2];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const uint base_b = base_b_0 + ((j * p.batch_stride_b) >> 2u);
+            [[unroll]] for (uint ll = 0; ll < 2u; ++ll) {
+                const uint l = l0 + ll;
+                const vec4 b0 = vec4(data_b_v4[base_b + l]);
+                const vec4 b1 = vec4(data_b_v4[base_b + 4u + l]);
+                bp0[j][ll] = f16vec2(b0.x, b1.x);
+                bp1[j][ll] = f16vec2(b0.y, b1.y);
+                bp2[j][ll] = f16vec2(b0.z, b1.z);
+                bp3[j][ll] = f16vec2(b0.w, b1.w);
+            }
+        }
+
+        uvec2 qvs[NUM_ROWS];
+        uvec2 ms[NUM_ROWS];
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            qvs[n] = data_a_iq4_sb2_v2[sb].qs[qidx2];
+            ms[n]  = data_a_iq4_sb2_v2[sb].meta[bi];
+            sb += row_sb_stride;
+        }
+
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uvec2 m = ms[n];
+            const float d = unpackHalf2x16(m.x).x;
+            const uint sl = (m.y >> sl_shift) & 0xFu;
+            const uint sh = (m.x >> sh_shift) & 3u;
+            const FLOAT_TYPE ds = FLOAT_TYPE(d * 16.0 * float(int(sl | (sh << 4u)) - 32));
+            FLOAT_TYPE sum[NUM_COLS];
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                sum[j] = FLOAT_TYPE(0.0);
+            }
+            [[unroll]] for (uint ll = 0; ll < 2u; ++ll) {
+                const uint w = (ll == 0u) ? qvs[n].x : qvs[n].y;
+                const f16vec2 q0 = sh_kvals2[w & 0xFFu];
+                const f16vec2 q1 = sh_kvals2[(w >> 8u)  & 0xFFu];
+                const f16vec2 q2 = sh_kvals2[(w >> 16u) & 0xFFu];
+                const f16vec2 q3 = sh_kvals2[w >> 24u];
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const f16vec2 acc = fma(bp0[j][ll], q0,
+                                        fma(bp1[j][ll], q1,
+                                        fma(bp2[j][ll], q2,
+                                            bp3[j][ll] * q3)));
+                    sum[j] += FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y);
+                }
+            }
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                temp[j][n] = fma(ds, sum[j], temp[j][n]);
+            }
+        }
+    } else {
+        // Shared back-to-back qs+meta loads and deferred scale decode for NUM_COLS >= 3.
+        uvec2 qvs[NUM_ROWS];
+        uvec2 ms[NUM_ROWS];
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            qvs[n] = data_a_iq4_sb2_v2[sb].qs[qidx2];
+            ms[n]  = data_a_iq4_sb2_v2[sb].meta[bi];
+            sb += row_sb_stride;
+        }
+
+        FLOAT_TYPE dscales[NUM_ROWS];
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uvec2 m = ms[n];
+            const float d = unpackHalf2x16(m.x).x;
+            const uint sl = (m.y >> sl_shift) & 0xFu;
+            const uint sh = (m.x >> sh_shift) & 3u;
+            dscales[n] = FLOAT_TYPE(d * 16.0 * float(int(sl | (sh << 4u)) - 32));
+        }
+
+        if (NUM_COLS <= 4u) {
+            // Regime 2 (3 <= NUM_COLS <= 4): hold B[NUM_COLS] across num_rows per uvec2 phase.
+            [[unroll]] for (uint ll = 0; ll < 2u; ++ll) {
+                const uint l = l0 + ll;
+                f16vec2 bp0[NUM_COLS], bp1[NUM_COLS], bp2[NUM_COLS], bp3[NUM_COLS];
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const uint base_b = base_b_0 + ((j * p.batch_stride_b) >> 2u);
+                    const vec4 b0 = vec4(data_b_v4[base_b + l]);
+                    const vec4 b1 = vec4(data_b_v4[base_b + 4u + l]);
+                    bp0[j] = f16vec2(b0.x, b1.x);
+                    bp1[j] = f16vec2(b0.y, b1.y);
+                    bp2[j] = f16vec2(b0.z, b1.z);
+                    bp3[j] = f16vec2(b0.w, b1.w);
+                }
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    const uint w = (ll == 0u) ? qvs[n].x : qvs[n].y;
+                    const f16vec2 q0 = sh_kvals2[w & 0xFFu];
+                    const f16vec2 q1 = sh_kvals2[(w >> 8u)  & 0xFFu];
+                    const f16vec2 q2 = sh_kvals2[(w >> 16u) & 0xFFu];
+                    const f16vec2 q3 = sh_kvals2[w >> 24u];
+                    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                        const f16vec2 acc = fma(bp0[j], q0,
+                                            fma(bp1[j], q1,
+                                            fma(bp2[j], q2,
+                                                bp3[j] * q3)));
+                        temp[j][n] = fma(dscales[n], FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+                    }
+                }
+            }
+        } else {
+            // Regime 3 (NUM_COLS >= 5): hold unpacked q[NUM_ROWS] and stream B columns to avoid spills.
+            [[unroll]] for (uint ll = 0; ll < 2u; ++ll) {
+                const uint l = l0 + ll;
+                f16vec2 q0[NUM_ROWS], q1[NUM_ROWS], q2[NUM_ROWS], q3[NUM_ROWS];
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    const uint w = (ll == 0u) ? qvs[n].x : qvs[n].y;
+                    q0[n] = sh_kvals2[w & 0xFFu];
+                    q1[n] = sh_kvals2[(w >> 8u)  & 0xFFu];
+                    q2[n] = sh_kvals2[(w >> 16u) & 0xFFu];
+                    q3[n] = sh_kvals2[w >> 24u];
+                }
+                [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                    const uint base_b = base_b_0 + ((j * p.batch_stride_b) >> 2u);
+                    const vec4 b0 = vec4(data_b_v4[base_b + l]);
+                    const vec4 b1 = vec4(data_b_v4[base_b + 4u + l]);
+                    const f16vec2 bp0 = f16vec2(b0.x, b1.x);
+                    const f16vec2 bp1 = f16vec2(b0.y, b1.y);
+                    const f16vec2 bp2 = f16vec2(b0.z, b1.z);
+                    const f16vec2 bp3 = f16vec2(b0.w, b1.w);
+                    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                        const f16vec2 acc = fma(bp0, q0[n],
+                                            fma(bp1, q1[n],
+                                            fma(bp2, q2[n],
+                                                bp3 * q3[n])));
+                        temp[j][n] = fma(dscales[n], FLOAT_TYPE(acc.x) + FLOAT_TYPE(acc.y), temp[j][n]);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
 void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
     const uint ib32 = itid >> 1u;
     const uint half_id = itid & 1u; // 0 -> l=0,1; 1 -> l=2,3
@@ -102,7 +256,11 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     }
 
     for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
+#ifdef IQ4_XS_SB2
+        calc_superblock_sb2(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+#else
         calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+#endif
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
